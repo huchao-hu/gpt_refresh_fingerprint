@@ -72,6 +72,10 @@ impl GuardPaths {
         self.codex_dir.join("state_5.sqlite")
     }
 
+    pub fn codex_sqlite_db(&self) -> PathBuf {
+        self.codex_dir.join("sqlite").join("codex.db")
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         self.codex_dir.join("cache")
     }

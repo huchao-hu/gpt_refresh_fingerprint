@@ -673,4 +673,97 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().contains("_prev_"));
         assert!(!has_prev);
     }
+
+    #[test]
+    fn test_deep_clean_global_state_and_codex_sqlite_preserves_local_data() {
+        let (_tmp, paths) = build_sandbox();
+
+        // 1. 构造含跨账号残留的 .codex-global-state.sqlite
+        let gs_conn = Connection::open(paths.global_state_db()).unwrap();
+        gs_conn
+            .execute_batch(
+                "CREATE TABLE settings (scope TEXT, key TEXT, value TEXT);
+                 INSERT INTO settings VALUES ('electron-owner-atoms:aaa', 'k1', 'v1');
+                 INSERT INTO settings VALUES ('global', 'electron-owner-atoms:bbb', '{}');
+                 INSERT INTO settings VALUES ('global', 'electron-owner-value:selected-project:ccc', '{}');
+                 INSERT INTO settings VALUES ('global', 'electron-renderer-content-owner', '\"ccc\"');
+                 INSERT INTO settings VALUES ('global', 'client-session-enabled', 'true');",
+            )
+            .unwrap();
+        drop(gs_conn);
+
+        // 2. 构造含跨账号残留的 .codex-global-state.json
+        fs::write(
+            paths.global_state_json(),
+            serde_json::json!({
+                "client-session-enabled": true,
+                "electron-renderer-content-owner": "deadbeef",
+                "electron-owner-atoms:aaa": {},
+                "electron-owner-value:active-workspace-roots:aaa": ["G:\\demo"],
+                "electron-account-remote-preference:foo:aaa": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. 构造含跨账号残留的 sqlite/codex.db
+        fs::create_dir_all(paths.codex_sqlite_db().parent().unwrap()).unwrap();
+        let cdb = Connection::open(paths.codex_sqlite_db()).unwrap();
+        cdb.execute_batch(
+            "CREATE TABLE active_chat_turns (profile TEXT, account_id TEXT, user_id TEXT, thread_id TEXT, launch_id TEXT, observed_at_ms INTEGER);
+             CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT);
+             CREATE TABLE local_thread_catalog_sync_state (host_id TEXT PRIMARY KEY, watermark_updated_at REAL);
+             CREATE TABLE local_thread_catalog_history_coverage (host_id TEXT, scope TEXT, cursor TEXT, complete INTEGER);
+             CREATE TABLE local_thread_catalog_scan_checkpoints (host_id TEXT PRIMARY KEY, checkpoint TEXT, failed_at INTEGER);
+             CREATE TABLE local_thread_catalog_scan_entries (host_id TEXT, thread_id TEXT, removed INTEGER);
+             CREATE TABLE local_thread_catalog (host_id TEXT, thread_id TEXT, display_title TEXT);
+             INSERT INTO active_chat_turns VALUES ('p', 'ws1', 'user-bad', 't1', 'l1', 1);
+             INSERT INTO local_thread_catalog_hosts VALUES ('local', 'local');
+             INSERT INTO local_thread_catalog_hosts VALUES ('chatgpt:ws1:user-bad', 'chatgpt');
+             INSERT INTO local_thread_catalog_sync_state VALUES ('local', 1.0);
+             INSERT INTO local_thread_catalog_sync_state VALUES ('chatgpt:ws1:user-bad', 2.0);
+             INSERT INTO local_thread_catalog_history_coverage VALUES ('chatgpt:ws1:user-bad', 'history', NULL, 1);
+             INSERT INTO local_thread_catalog_scan_checkpoints VALUES ('chatgpt:ws1:user-bad', '{}', NULL);
+             INSERT INTO local_thread_catalog_scan_entries VALUES ('chatgpt:ws1:user-bad', 't2', 0);
+             INSERT INTO local_thread_catalog VALUES ('local', 't-local', '本地重要会话');",
+        )
+        .unwrap();
+        drop(cdb);
+
+        // 4. 执行跨账号共享状态深度清洗
+        storage::clean_shared_cross_account_state(&paths);
+
+        // 5. 断言：所有跨账号残留全部清空，且本地正常配置与会话目录 100% 完好
+        let gs_conn = Connection::open(paths.global_state_db()).unwrap();
+        let remaining_gs: i64 = gs_conn
+            .query_row("SELECT COUNT(*) FROM settings", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_gs, 1);
+
+        let gs_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(paths.global_state_json()).unwrap()).unwrap();
+        assert_eq!(gs_json.as_object().unwrap().len(), 1);
+        assert_eq!(
+            gs_json.get("client-session-enabled"),
+            Some(&serde_json::json!(true))
+        );
+
+        let cdb = Connection::open(paths.codex_sqlite_db()).unwrap();
+        let act_cnt: i64 = cdb
+            .query_row("SELECT COUNT(*) FROM active_chat_turns", [], |r| r.get(0))
+            .unwrap();
+        let host_cnt: i64 = cdb
+            .query_row("SELECT COUNT(*) FROM local_thread_catalog_hosts", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let local_cat_cnt: i64 = cdb
+            .query_row("SELECT COUNT(*) FROM local_thread_catalog", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(act_cnt, 0);
+        assert_eq!(host_cnt, 1);
+        assert_eq!(local_cat_cnt, 1);
+    }
 }

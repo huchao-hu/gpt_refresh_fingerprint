@@ -21,7 +21,33 @@ const GLOBAL_STATE_EXACT_KEYS: &[&str] = &[
     "client-session-checkpoint",
     "environment-catalog-cache-v1",
     "environment-catalog-cache-v2",
+    "electron-renderer-content-owner",
 ];
+
+/// .codex-global-state 中需要清理的跨账号键前缀集合
+const GLOBAL_STATE_KEY_PREFIXES: &[&str] = &[
+    "electron-account-remote-preference:",
+    "electron-owner-atoms:",
+    "electron-owner-value:",
+];
+
+/// ~/.codex/sqlite/codex.db 中仅清理跨账号云端同步与活跃轮次残留的 SQL 列表（绝不动本地会话目录）
+const CODEX_SQLITE_CLEANUP_SQLS: &[&str] = &[
+    "DELETE FROM active_chat_turns",
+    "DELETE FROM local_thread_catalog_hosts WHERE host_id LIKE 'chatgpt:%'",
+    "DELETE FROM local_thread_catalog_sync_state WHERE host_id LIKE 'chatgpt:%'",
+    "DELETE FROM local_thread_catalog_history_coverage WHERE host_id LIKE 'chatgpt:%'",
+    "DELETE FROM local_thread_catalog_scan_checkpoints WHERE host_id LIKE 'chatgpt:%'",
+    "DELETE FROM local_thread_catalog_scan_entries WHERE host_id LIKE 'chatgpt:%'",
+];
+
+/// 判断 global-state 键是否属于跨账号共享残留键
+fn is_cross_account_global_state_key(key: &str) -> bool {
+    GLOBAL_STATE_EXACT_KEYS.contains(&key)
+        || GLOBAL_STATE_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
 
 /// ~/.codex/cache 下按账号哈希沉淀的缓存子目录
 const ACCOUNT_HASH_CACHE_DIRS: &[&str] = &[
@@ -316,9 +342,9 @@ pub fn list_archived_profile_keys(paths: &GuardPaths) -> Vec<String> {
     keys
 }
 
-/// 清理跨账号共享状态（绝对不动 threads / projects / sessions / memories 等用户数据）
+/// 清理跨账号共享状态（绝对不动 threads / projects / sessions / memories / local_thread_catalog 等用户数据）
 pub fn clean_shared_cross_account_state(paths: &GuardPaths) {
-    // 1. 清理 .codex-global-state.sqlite
+    // 1. 清理 .codex-global-state.sqlite（覆盖 scope='electron-owner-atoms:*' 与 scope='global' 下全部历史账号键）
     let gs_db = paths.global_state_db();
     if gs_db.exists() {
         for _ in 0..3 {
@@ -332,9 +358,12 @@ pub fn clean_shared_cross_account_state(paths: &GuardPaths) {
                              'electron-local-remote-control-environment-id',
                              'client-session-checkpoint',
                              'environment-catalog-cache-v1',
-                             'environment-catalog-cache-v2'
+                             'environment-catalog-cache-v2',
+                             'electron-renderer-content-owner'
                            )
-                        OR key LIKE 'electron-account-remote-preference:%'",
+                        OR key LIKE 'electron-account-remote-preference:%'
+                        OR key LIKE 'electron-owner-atoms:%'
+                        OR key LIKE 'electron-owner-value:%'",
                     [],
                 );
                 break;
@@ -343,16 +372,12 @@ pub fn clean_shared_cross_account_state(paths: &GuardPaths) {
         }
     }
 
-    // 2. 清理 .codex-global-state.json
+    // 2. 清理 .codex-global-state.json（同步清理 electron-owner-value:* 与 electron-renderer-content-owner）
     let gs_json = paths.global_state_json();
     if gs_json.exists() {
         if let Ok(raw) = fs::read_to_string(&gs_json) {
             if let Ok(Value::Object(mut map)) = serde_json::from_str::<Value>(&raw) {
-                map.retain(|k, _| {
-                    !GLOBAL_STATE_EXACT_KEYS.contains(&k.as_str())
-                        && !k.starts_with("electron-account-remote-preference:")
-                        && !k.starts_with("electron-owner-atoms:")
-                });
+                map.retain(|k, _| !is_cross_account_global_state_key(k));
                 if let Ok(pretty) = serde_json::to_string_pretty(&Value::Object(map)) {
                     let _ = fs::write(&gs_json, pretty);
                 }
@@ -373,7 +398,22 @@ pub fn clean_shared_cross_account_state(paths: &GuardPaths) {
         }
     }
 
-    // 4. 清理多账号哈希缓存子目录
+    // 4. 清理 sqlite/codex.db 中的跨账号 active_chat_turns 与 chatgpt:* 同步宿主残留（保留 local 本地会话目录）
+    let codex_db = paths.codex_sqlite_db();
+    if codex_db.exists() {
+        for _ in 0..3 {
+            if let Ok(conn) = Connection::open(&codex_db) {
+                let _ = conn.busy_timeout(Duration::from_secs(5));
+                for sql in CODEX_SQLITE_CLEANUP_SQLS {
+                    let _ = conn.execute(sql, []);
+                }
+                break;
+            }
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    // 5. 清理多账号哈希缓存子目录
     for sub in ACCOUNT_HASH_CACHE_DIRS {
         let sub_path = paths.cache_dir().join(sub);
         if sub_path.is_dir() {
