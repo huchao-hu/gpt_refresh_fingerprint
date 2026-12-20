@@ -1,0 +1,344 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+
+use gpt_refresh_core::domain::paths::GuardPaths;
+use gpt_refresh_core::infra::process::WindowsProcessController;
+use gpt_refresh_core::infra::singleton::{
+    acquire_named_mutex, stop_legacy_python_guard, SingletonAcquire, SingletonGuard,
+    DEFAULT_MUTEX_NAME,
+};
+use gpt_refresh_core::infra::storage::DashboardSnapshot;
+use gpt_refresh_core::service::engine::FingerprintGuardEngine;
+use gpt_refresh_core::service::watcher::spawn_auth_watcher;
+
+/// 全局 Tauri 托管应用状态
+struct AppRuntimeState {
+    engine: Arc<FingerprintGuardEngine<WindowsProcessController>>,
+    watcher_enabled: Arc<AtomicBool>,
+    shutdown_flag: Arc<AtomicBool>,
+    mutex_holder: Mutex<Option<SingletonGuard>>,
+    singleton_conflict: AtomicBool,
+    legacy_python_pid: Mutex<Option<u32>>,
+}
+
+impl AppRuntimeState {
+    fn snapshot(&self) -> DashboardSnapshot {
+        let legacy_pid = self.legacy_python_pid.lock().ok().and_then(|g| *g);
+        self.engine.build_snapshot(
+            self.watcher_enabled.load(Ordering::SeqCst),
+            self.singleton_conflict.load(Ordering::SeqCst),
+            legacy_pid,
+        )
+    }
+
+    fn emit_refresh(&self, app: &AppHandle) {
+        let _ = app.emit("guard-state-changed", self.snapshot());
+    }
+}
+
+/// 获取仪表盘全量实时快照
+#[tauri::command]
+fn get_dashboard_snapshot(state: State<'_, Arc<AppRuntimeState>>) -> DashboardSnapshot {
+    state.snapshot()
+}
+
+/// 切换后台守护运行/暂停状态
+#[tauri::command]
+fn toggle_guard_watcher(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+) -> Result<DashboardSnapshot, String> {
+    if state.singleton_conflict.load(Ordering::SeqCst) {
+        return Err(
+            "检测到旧版守护正在运行，请先点击【停止旧版并接管】后再开启本程序守护。".to_string(),
+        );
+    }
+    let prev = state.watcher_enabled.load(Ordering::SeqCst);
+    let next = !prev;
+    state.watcher_enabled.store(next, Ordering::SeqCst);
+    state.engine.logger().info(if next {
+        "[桌面端] 用户已开启后台指纹隔离守护"
+    } else {
+        "[桌面端] 用户已暂停后台指纹隔离守护"
+    });
+    let snap = state.snapshot();
+    let _ = app.emit("guard-state-changed", &snap);
+    Ok(snap)
+}
+
+/// 一键停止旧版 Python 守护并接管全局互斥锁（仅由用户主动点击触发）
+#[tauri::command]
+fn takeover_legacy_guard(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+) -> Result<DashboardSnapshot, String> {
+    let pid_file = state.engine.paths().legacy_pid_file();
+    let _ = stop_legacy_python_guard(&pid_file);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+
+    match acquire_named_mutex(DEFAULT_MUTEX_NAME, Some(&pid_file)) {
+        SingletonAcquire::Acquired(guard) => {
+            if let Ok(mut holder) = state.mutex_holder.lock() {
+                *holder = Some(guard);
+            }
+            state.singleton_conflict.store(false, Ordering::SeqCst);
+            if let Ok(mut lp) = state.legacy_python_pid.lock() {
+                *lp = None;
+            }
+            state.watcher_enabled.store(true, Ordering::SeqCst);
+            state
+                .engine
+                .logger()
+                .info("[桌面端] 已停止旧版守护并成功接管后台指纹隔离守护");
+            let snap = state.snapshot();
+            let _ = app.emit("guard-state-changed", &snap);
+            Ok(snap)
+        }
+        SingletonAcquire::AlreadyRunning { legacy_python_pid } => {
+            if let Ok(mut lp) = state.legacy_python_pid.lock() {
+                *lp = legacy_python_pid;
+            }
+            Err("仍检测到另一个守护实例持有互斥锁，请先关闭其他同名程序实例。".to_string())
+        }
+    }
+}
+
+/// 强制归档当前账号并初始化全新空白指纹，随后启动干净的 Codex 登录页
+#[tauri::command]
+fn force_fresh_fingerprint(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+) -> Result<String, String> {
+    let new_id = state.engine.force_fresh_and_launch()?;
+    state.emit_refresh(&app);
+    Ok(new_id)
+}
+
+/// 定点作废指定降智账号旧指纹（自动识别在线或已归档）
+#[tauri::command]
+fn retire_account_fingerprint(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+    account_key: String,
+) -> Result<String, String> {
+    let msg = state.engine.retire_account(&account_key)?;
+    state.emit_refresh(&app);
+    Ok(msg)
+}
+
+/// 彻底清理 _retired 中的单条历史作废记录
+#[tauri::command]
+fn delete_retired_entry(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+    folder_name: String,
+) -> Result<(), String> {
+    state.engine.delete_retired_folder(&folder_name)?;
+    state.emit_refresh(&app);
+    Ok(())
+}
+
+/// 手动启动最新版 Codex App
+#[tauri::command]
+fn launch_codex_app_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+) -> Result<String, String> {
+    let path = state.engine.launch_codex_manually()?;
+    state.emit_refresh(&app);
+    Ok(path)
+}
+
+/// 一键修复 Cockpit 防抢跑开关
+#[tauri::command]
+fn fix_cockpit_switch_cmd(
+    app: AppHandle,
+    state: State<'_, Arc<AppRuntimeState>>,
+) -> Result<(), String> {
+    state.engine.fix_cockpit_switch()?;
+    state.emit_refresh(&app);
+    Ok(())
+}
+
+/// 打开 ~/.codex 或 _retired 目录
+#[tauri::command]
+fn open_codex_folder_cmd(
+    state: State<'_, Arc<AppRuntimeState>>,
+    target: String,
+) -> Result<(), String> {
+    let dir = match target.as_str() {
+        "retired" => state.engine.paths().retired_root(),
+        "profiles" => state.engine.paths().profiles_root(),
+        _ => state.engine.paths().codex_dir.clone(),
+    };
+    state.engine.open_directory(&dir)
+}
+
+/// 唤起并置顶主窗口
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+/// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与关闭缩进托盘）
+pub fn run() {
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let paths = GuardPaths::default_system();
+    let engine = Arc::new(FingerprintGuardEngine::new(
+        paths.clone(),
+        WindowsProcessController,
+    ));
+
+    let (holder, conflict, legacy_pid, initial_enabled) =
+        match acquire_named_mutex(DEFAULT_MUTEX_NAME, Some(&paths.legacy_pid_file())) {
+            SingletonAcquire::Acquired(guard) => {
+                engine.logger().info(&format!(
+                    "[Rust 桌面端 v{}] 单实例互斥锁就绪，自动启动后台指纹隔离守护",
+                    env!("CARGO_PKG_VERSION")
+                ));
+                (Some(guard), false, None, true)
+            }
+            SingletonAcquire::AlreadyRunning { legacy_python_pid } => {
+                engine.logger().warn(
+                    "[Rust 桌面端] 检测到已有守护实例运行中，以只读观望模式打开主界面避免冲突",
+                );
+                (None, true, legacy_python_pid, false)
+            }
+        };
+
+    let runtime = Arc::new(AppRuntimeState {
+        engine: Arc::clone(&engine),
+        watcher_enabled: Arc::new(AtomicBool::new(initial_enabled)),
+        shutdown_flag: Arc::new(AtomicBool::new(false)),
+        mutex_holder: Mutex::new(holder),
+        singleton_conflict: AtomicBool::new(conflict),
+        legacy_python_pid: Mutex::new(legacy_pid),
+    });
+
+    let runtime_for_setup = Arc::clone(&runtime);
+    let runtime_for_exit = Arc::clone(&runtime);
+
+    tauri::Builder::default()
+        .manage(Arc::clone(&runtime))
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard_snapshot,
+            toggle_guard_watcher,
+            takeover_legacy_guard,
+            force_fresh_fingerprint,
+            retire_account_fingerprint,
+            delete_retired_entry,
+            launch_codex_app_cmd,
+            fix_cockpit_switch_cmd,
+            open_codex_folder_cmd,
+        ])
+        .setup(move |app| {
+            // 若携带 --minimized 启动参数，则直接隐身进托盘
+            if start_minimized {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+
+            // 构建原生系统托盘菜单
+            let item_show = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
+            let item_toggle =
+                MenuItem::with_id(app, "toggle", "暂停 / 恢复后台守护", true, None::<&str>)?;
+            let item_fresh =
+                MenuItem::with_id(app, "fresh", "强制初始化全新指纹并登录", true, None::<&str>)?;
+            let item_launch =
+                MenuItem::with_id(app, "launch", "启动最新版 Codex App", true, None::<&str>)?;
+            let item_quit = MenuItem::with_id(app, "quit", "彻底退出守护程序", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &item_show,
+                    &item_toggle,
+                    &item_fresh,
+                    &item_launch,
+                    &item_quit,
+                ],
+            )?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("Codex 指纹隔离守护 · GPT Refresh Fingerprint")
+                .on_menu_event(|app, event| {
+                    let state = app.state::<Arc<AppRuntimeState>>();
+                    match event.id.as_ref() {
+                        "show" => show_main_window(app),
+                        "toggle" => {
+                            if !state.singleton_conflict.load(Ordering::SeqCst) {
+                                let next = !state.watcher_enabled.load(Ordering::SeqCst);
+                                state.watcher_enabled.store(next, Ordering::SeqCst);
+                                state.emit_refresh(app);
+                            } else {
+                                show_main_window(app);
+                            }
+                        }
+                        "fresh" => {
+                            let _ = state.engine.force_fresh_and_launch();
+                            state.emit_refresh(app);
+                        }
+                        "launch" => {
+                            let _ = state.engine.launch_codex_manually();
+                            state.emit_refresh(app);
+                        }
+                        "quit" => {
+                            state.shutdown_flag.store(true, Ordering::SeqCst);
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
+
+            // 启动后台监听线程并绑定实时事件推送
+            let app_handle = app.handle().clone();
+            let state_for_cb = Arc::clone(&runtime_for_setup);
+            spawn_auth_watcher(
+                Arc::clone(&runtime_for_setup.engine),
+                Arc::clone(&runtime_for_setup.watcher_enabled),
+                Arc::clone(&runtime_for_setup.shutdown_flag),
+                move || {
+                    state_for_cb.emit_refresh(&app_handle);
+                },
+            );
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // 点击右上角关闭按钮默认隐藏到系统托盘，保持静默后台守护
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("构建 Tauri 应用失败")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::ExitRequested { .. } = event {
+                runtime_for_exit.shutdown_flag.store(true, Ordering::SeqCst);
+            }
+        });
+}

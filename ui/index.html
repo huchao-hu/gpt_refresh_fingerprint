@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Codex 指纹隔离守护 · GPT Refresh Fingerprint</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell" id="appShell">
+    <!-- 左侧经典导航栏（仿 Cockpit Tools 可折叠侧栏） -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" fill="none">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="7" fill="url(#brandBg)" stroke="rgba(52,211,153,0.45)" stroke-width="1.2"/>
+            <path d="M14 5.5L20.5 8.2V13.6C20.5 17.8 17.7 21.1 14 22.5C10.3 21.1 7.5 17.8 7.5 13.6V8.2L14 5.5Z" fill="rgba(16,185,129,0.18)" stroke="#34D399" stroke-width="1.6" stroke-linejoin="round"/>
+            <path d="M11.4 13.8C11.4 12.3 12.6 11.1 14 11.1C15.4 11.1 16.6 12.3 16.6 13.8" stroke="#A7F3D0" stroke-width="1.4" stroke-linecap="round"/>
+            <circle cx="14" cy="14.6" r="1.2" fill="#34D399"/>
+            <defs>
+              <linearGradient id="brandBg" x1="2" y1="2" x2="26" y2="26" gradientUnits="userSpaceOnUse">
+                <stop stop-color="#0F172A"/>
+                <stop offset="1" stop-color="#132A2E"/>
+              </linearGradient>
+            </defs>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title">Codex Guard</div>
+          <div class="brand-sub" id="appVersionBadge">v1.0.0 · 指纹隔离</div>
+        </div>
+        <button class="icon-btn collapse-btn" id="btnToggleSidebar" title="折叠 / 展开侧边栏">
+          <svg viewBox="0 0 20 20" fill="none"><path d="M12.5 5L7.5 10L12.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+      </div>
+
+      <nav class="sidebar-nav" aria-label="主导航">
+        <button class="nav-item active" data-tab="overview">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><rect x="3" y="3" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="3" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="3" y="11" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.6"/><rect x="11" y="11" width="6" height="6" rx="1.6" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span class="nav-label">总览仪表盘</span>
+        </button>
+        <button class="nav-item" data-tab="accounts">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><rect x="2.8" y="4.2" width="14.4" height="11.6" rx="2.2" stroke="currentColor" stroke-width="1.6"/><circle cx="7.4" cy="9.5" r="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M11.5 8.5H14.8M11.5 11.5H14.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span class="nav-label">账号房卡柜</span>
+          <span class="nav-badge" id="badgeAccounts">0</span>
+        </button>
+        <button class="nav-item" data-tab="retired">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M4.5 6H15.5M8 6V4.5C8 4 8.4 3.6 8.9 3.6H11.1C11.6 3.6 12 4 12 4.5V6M6 6L6.7 15.2C6.8 15.9 7.3 16.4 8 16.4H12C12.7 16.4 13.2 15.9 13.3 15.2L14 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="nav-label">作废档案库</span>
+          <span class="nav-badge muted" id="badgeRetired">0</span>
+        </button>
+        <button class="nav-item" data-tab="logs">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M4 5.5H16M4 10H13M4 14.5H10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+          <span class="nav-label">实时审计日志</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="guard-pill" id="btnToggleWatcher" title="点击暂停或恢复后台切号自动隔离守护">
+          <span class="pulse-dot" id="guardDot"></span>
+          <span class="guard-pill-text" id="guardPillText">守护运行中</span>
+        </button>
+
+        <div class="footer-controls">
+          <button class="mini-toggle" id="btnTogglePrivacy" title="一键切换完整邮箱 / 隐私打码显示">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M2.5 10C4.2 6.8 6.9 5.2 10 5.2C13.1 5.2 15.8 6.8 17.5 10C15.8 13.2 13.1 14.8 10 14.8C6.9 14.8 4.2 13.2 2.5 10Z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2.3" stroke="currentColor" stroke-width="1.5"/></svg>
+            <span id="privacyLabel">完整邮箱</span>
+          </button>
+          <button class="mini-toggle" id="btnToggleTheme" title="切换暗黑 / 浅色主题">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M15.6 12.7A6.2 6.2 0 0 1 7.3 4.4A6.4 6.4 0 1 0 15.6 12.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+            <span id="themeLabel">暗黑</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <main class="main-area">
+      <!-- 顶部操作栏 -->
+      <header class="topbar">
+        <div class="topbar-title-group">
+          <h1 class="page-title" id="pageTitle">总览仪表盘</h1>
+          <p class="page-subtitle" id="pageSubtitle">双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号，点关闭自动缩进系统托盘</p>
+        </div>
+
+        <div class="topbar-actions">
+          <div class="search-box" id="searchBox">
+            <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            <input type="text" id="searchInput" placeholder="搜索邮箱、acct_ID 或日志..." />
+          </div>
+
+          <div class="segmented" id="viewModeGroup" style="display:none;">
+            <button class="seg-btn active" data-view="grid" title="网格卡片视图">网格</button>
+            <button class="seg-btn" data-view="list" title="紧凑列表视图">列表</button>
+          </div>
+
+          <button class="btn btn-ghost" id="btnRefresh" title="立即刷新最新状态">
+            <svg viewBox="0 0 20 20" fill="none"><path d="M15.8 10A5.8 5.8 0 1 1 14.1 5.9M15.8 4.2V6.8H13.2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>刷新</span>
+          </button>
+
+          <button class="btn btn-secondary" id="btnLaunchCodex" title="直接启动最新版 Codex App">
+            <span>启动 Codex</span>
+          </button>
+
+          <button class="btn btn-primary" id="btnForceFresh" title="归档当前健康号后初始化全新空白指纹并打开登录页">
+            <span>强制全新指纹</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- 单实例互斥冲突横幅（仅检测到旧版守护运行时出现） -->
+      <div class="conflict-banner" id="conflictBanner" style="display:none;">
+        <div class="conflict-left">
+          <span class="conflict-icon">⚠</span>
+          <div>
+            <div class="conflict-title">检测到已有守护进程在运行（防双守护冲突，当前以只读观望模式打开）</div>
+            <div class="conflict-desc" id="conflictDesc">点击右侧按钮可安全停止旧版 Python 守护并由本桌面端无缝接管。</div>
+          </div>
+        </div>
+        <button class="btn btn-amber" id="btnTakeover">停止旧版并接管</button>
+      </div>
+
+      <!-- 页面内容容器 -->
+      <div class="content-scroll">
+        <!-- 1. 总览仪表盘 -->
+        <section class="tab-panel active" id="panel-overview">
+          <div class="metrics-grid">
+            <div class="metric-card">
+              <div class="metric-label">守护运行状态</div>
+              <div class="metric-value-row">
+                <span class="metric-value" id="mGuardState">运行中</span>
+                <span class="status-chip ok" id="mGuardChip">双通道监听</span>
+              </div>
+              <div class="metric-foot">0.4s 轻量轮询 · 1.0s 防抖</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">Codex App 进程</div>
+              <div class="metric-value-row">
+                <span class="metric-value" id="mCodexState">未运行</span>
+                <span class="status-chip muted" id="mCodexChip">待机</span>
+              </div>
+              <div class="metric-foot">自动匹配 WindowsApps 最新版</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">已隔离健康档案</div>
+              <div class="metric-value-row">
+                <span class="metric-value tabular" id="mAccountCount">0</span>
+                <span class="status-chip info">永不过期</span>
+              </div>
+              <div class="metric-foot">每号 1:1 专属指纹，互不连坐</div>
+            </div>
+            <div class="metric-card">
+              <div class="metric-label">已作废降智指纹</div>
+              <div class="metric-value-row">
+                <span class="metric-value tabular" id="mRetiredCount">0</span>
+                <span class="status-chip danger-soft">_retired</span>
+              </div>
+              <div class="metric-foot">已隔离封存，重登自动发新指纹</div>
+            </div>
+          </div>
+
+          <div class="overview-two-col">
+            <!-- 当前在线账号高亮卡 -->
+            <div class="surface-card active-session-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">当前活跃指纹槽位</h2>
+                  <p class="card-desc">实时同步自 <code>~/.codex/auth.json</code> 与本机设备标识</p>
+                </div>
+                <span class="status-chip ok" id="ovSlotBadge">fresh_pending</span>
+              </div>
+
+              <div class="kv-list">
+                <div class="kv-row">
+                  <span class="kv-key">当前登录邮箱</span>
+                  <span class="kv-val strong" id="ovEmail">暂无在线账号（全新空白指纹待认领）</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">账号唯一隔离键</span>
+                  <span class="kv-val mono" id="ovAccountKey">fresh_pending</span>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">installation_id</span>
+                  <div class="kv-copy-wrap">
+                    <span class="kv-val mono" id="ovInstallId">-</span>
+                    <button class="copy-btn" data-copy-target="ovInstallId">复制</button>
+                  </div>
+                </div>
+                <div class="kv-row">
+                  <span class="kv-key">statsig-stable-id</span>
+                  <div class="kv-copy-wrap">
+                    <span class="kv-val mono" id="ovStatsigId">-</span>
+                    <button class="copy-btn" data-copy-target="ovStatsigId">复制</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button class="btn btn-ghost-sm" id="btnOpenCodexDir">打开 ~/.codex 目录</button>
+                <button class="btn btn-danger-ghost" id="btnRetireOnlineQuick" style="display:none;">作废当前在线降智指纹</button>
+              </div>
+            </div>
+
+            <!-- 环境健康自检卡 -->
+            <div class="surface-card">
+              <div class="card-header">
+                <div>
+                  <h2 class="card-title">环境健康自检</h2>
+                  <p class="card-desc">实时核验防抢跑开关、配置文件与多号残留</p>
+                </div>
+              </div>
+              <div class="check-list" id="envCheckList"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. 账号房卡柜 -->
+        <section class="tab-panel" id="panel-accounts">
+          <div class="info-callout">
+            <span class="callout-dot"></span>
+            <span><strong>房卡柜机制：</strong>正常账号的专属指纹<strong>永不过期</strong>，无论隔多久切回都稳定复用老设备；<strong>未出现在列表中的账号本机无旧指纹</strong>，下次登录自动分配全新指纹。如某号确认降智，点击其右侧「作废旧指纹」即可零误伤隔离。</span>
+          </div>
+          <div class="accounts-container grid" id="accountsContainer"></div>
+        </section>
+
+        <!-- 3. 作废档案库 -->
+        <section class="tab-panel" id="panel-retired">
+          <div class="panel-toolbar">
+            <div class="info-callout compact">
+              <span class="callout-dot danger"></span>
+              <span>以下为已作废封存至 <code>account_profiles/_retired/</code> 的旧降智指纹。对应账号恢复正常后再次登录时，将自动分配全新指纹。</span>
+            </div>
+            <button class="btn btn-ghost-sm" id="btnOpenRetiredDir">打开 _retired 目录</button>
+          </div>
+          <div class="accounts-container list" id="retiredContainer"></div>
+        </section>
+
+        <!-- 4. 实时审计日志 -->
+        <section class="tab-panel" id="panel-logs">
+          <div class="surface-card log-card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">实时守护审计日志</h2>
+                <p class="card-desc" id="logPathHint">~/.codex/fingerprint_guard.log（最多展示最近 80 条）</p>
+              </div>
+              <div class="card-header-btns">
+                <button class="btn btn-ghost-sm" id="btnCopyLogs">复制日志</button>
+                <button class="btn btn-ghost-sm" id="btnOpenLogDir">打开日志目录</button>
+              </div>
+            </div>
+            <div class="log-terminal" id="logTerminal"></div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 二次确认模态框（防误触） -->
+  <div class="modal-backdrop" id="confirmModal" style="display:none;">
+    <div class="modal-card">
+      <h3 class="modal-title" id="modalTitle">确认操作</h3>
+      <p class="modal-body" id="modalBody"></p>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="btnModalCancel">取消</button>
+        <button class="btn btn-danger" id="btnModalConfirm">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右下角 Toast 容器 -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

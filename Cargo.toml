@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/guard-core",
+    "src-tauri",
+]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

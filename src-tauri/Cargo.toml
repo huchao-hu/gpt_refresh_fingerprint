@@ -1,0 +1,24 @@
+[package]
+name = "gpt-refresh-fingerprint"
+version = "1.0.0"
+description = "Codex 账号指纹隔离守护桌面端（Rust + Tauri v2）"
+authors = ["goelia"]
+edition = "2021"
+rust-version = "1.78"
+
+[lib]
+name = "gpt_refresh_fingerprint_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "gpt-refresh-fingerprint"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+gpt-refresh-core = { path = "../crates/guard-core" }
+tauri = { version = "2", features = ["custom-protocol", "tray-icon", "image-png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

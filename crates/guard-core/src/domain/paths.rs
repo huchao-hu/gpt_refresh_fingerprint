@@ -1,0 +1,102 @@
+use std::path::PathBuf;
+
+/// 守护程序涉及的全部本地路径配置（100% 兼容现有 ~/.codex 档案结构）
+#[derive(Debug, Clone)]
+pub struct GuardPaths {
+    /// ~/.codex 根目录
+    pub codex_dir: PathBuf,
+    /// %APPDATA%\Codex\web\Codex 目录
+    pub roaming_web_dir: PathBuf,
+    /// ~/.antigravity_cockpit/config.json 路径（用于环境自检与防抢跑开关修复）
+    pub cockpit_config_file: PathBuf,
+}
+
+impl GuardPaths {
+    /// 获取当前 Windows 用户的默认系统路径
+    pub fn default_system() -> Self {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(dirs::config_dir)
+            .unwrap_or_else(|| home.join("AppData").join("Roaming"));
+
+        Self {
+            codex_dir: home.join(".codex"),
+            roaming_web_dir: appdata.join("Codex").join("web").join("Codex"),
+            cockpit_config_file: home.join(".antigravity_cockpit").join("config.json"),
+        }
+    }
+
+    /// 构造自定义沙箱路径（用于 100% 隔离单元测试，绝不触碰真实目录）
+    pub fn custom(
+        codex_dir: PathBuf,
+        roaming_web_dir: PathBuf,
+        cockpit_config_file: PathBuf,
+    ) -> Self {
+        Self {
+            codex_dir,
+            roaming_web_dir,
+            cockpit_config_file,
+        }
+    }
+
+    pub fn auth_file(&self) -> PathBuf {
+        self.codex_dir.join("auth.json")
+    }
+
+    pub fn cockpit_auth_marker(&self) -> PathBuf {
+        self.codex_dir.join(".cockpit_codex_auth.json")
+    }
+
+    pub fn installation_id_file(&self) -> PathBuf {
+        self.codex_dir.join("installation_id")
+    }
+
+    pub fn config_toml_file(&self) -> PathBuf {
+        self.codex_dir.join("config.toml")
+    }
+
+    pub fn models_cache_file(&self) -> PathBuf {
+        self.codex_dir.join("models_cache.json")
+    }
+
+    pub fn global_state_db(&self) -> PathBuf {
+        self.codex_dir.join(".codex-global-state.sqlite")
+    }
+
+    pub fn global_state_json(&self) -> PathBuf {
+        self.codex_dir.join(".codex-global-state.json")
+    }
+
+    pub fn state_db(&self) -> PathBuf {
+        self.codex_dir.join("state_5.sqlite")
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.codex_dir.join("cache")
+    }
+
+    pub fn profiles_root(&self) -> PathBuf {
+        self.codex_dir.join("account_profiles")
+    }
+
+    pub fn retired_root(&self) -> PathBuf {
+        self.profiles_root().join("_retired")
+    }
+
+    pub fn active_account_file(&self) -> PathBuf {
+        self.codex_dir.join(".active_fingerprint_account")
+    }
+
+    pub fn active_meta_file(&self) -> PathBuf {
+        self.codex_dir.join(".active_fingerprint_meta.json")
+    }
+
+    pub fn legacy_pid_file(&self) -> PathBuf {
+        self.codex_dir.join(".fingerprint_guard.pid")
+    }
+
+    pub fn log_file(&self) -> PathBuf {
+        self.codex_dir.join("fingerprint_guard.log")
+    }
+}

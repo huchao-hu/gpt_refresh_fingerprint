@@ -1,0 +1,29 @@
+[package]
+name = "gpt-refresh-core"
+version = "1.0.0"
+description = "Codex 账号指纹隔离守护核心引擎（纯 Rust，零 GUI 依赖，支持全离线单元测试）"
+authors = ["goelia"]
+edition = "2021"
+rust-version = "1.78"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+base64 = "0.22"
+sha2 = "0.10"
+hex = "0.4"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+thiserror = "2"
+dirs = "5"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
