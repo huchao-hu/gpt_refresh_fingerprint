@@ -274,9 +274,14 @@ pub fn safe_move_dir(src: &Path, dst: &Path) -> StorageResult<()> {
     Ok(())
 }
 
+/// 判断目录名是否为内部作废目录或历史备份目录（屏蔽 _retired、_prev_* 及旧版脚本残留的 *_prev_*）
+fn is_internal_or_backup_profile_dir(name: &str) -> bool {
+    name.starts_with('_') || name.contains("_prev_")
+}
+
 /// 检查目标账号是否已存在归档专属指纹（正常账号永不过期）
 pub fn has_saved_profile(paths: &GuardPaths, account_key: &str) -> bool {
-    if account_key.is_empty() || account_key.starts_with('_') {
+    if account_key.is_empty() || is_internal_or_backup_profile_dir(account_key) {
         return false;
     }
     paths
@@ -286,7 +291,7 @@ pub fn has_saved_profile(paths: &GuardPaths, account_key: &str) -> bool {
         .exists()
 }
 
-/// 列出全部活跃归档账号键（自动过滤 _retired 等内部目录）
+/// 列出全部活跃归档账号键（自动过滤 _retired 与 *_prev_* 历史备份目录）
 pub fn list_archived_profile_keys(paths: &GuardPaths) -> Vec<String> {
     let root = paths.profiles_root();
     let Ok(entries) = fs::read_dir(&root) else {
@@ -296,7 +301,7 @@ pub fn list_archived_profile_keys(paths: &GuardPaths) -> Vec<String> {
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            if name.starts_with('_') {
+            if is_internal_or_backup_profile_dir(&name) {
                 return None;
             }
             let p = e.path();
@@ -487,7 +492,7 @@ pub fn retire_archived_profile(
     reason: &str,
 ) -> StorageResult<Option<(String, PathBuf)>> {
     let src_dir = paths.profiles_root().join(account_key);
-    if !src_dir.is_dir() || account_key.starts_with('_') {
+    if !src_dir.is_dir() || is_internal_or_backup_profile_dir(account_key) {
         return Ok(None);
     }
     fs::create_dir_all(paths.retired_root())?;
@@ -608,15 +613,36 @@ pub fn list_retired_cards(paths: &GuardPaths) -> Vec<RetiredCardDto> {
     cards
 }
 
-/// 组装当前全部活跃账号卡片（在线账号排首位 + 全部已归档账号）
+/// 组装当前全部活跃账号卡片（在线账号排首位 + 已去重的离线归档账号，严格 1 账号 1 卡）
 pub fn list_account_cards(paths: &GuardPaths) -> Vec<AccountCardDto> {
     let mut cards = Vec::new();
     let owner = read_slot_owner(paths);
+    let active_key_opt = match &owner {
+        SlotOwner::Account(key) => Some(key.as_str()),
+        SlotOwner::FreshPending => None,
+    };
 
-    if let SlotOwner::Account(ref active_key) = owner {
-        let (email, masked) = resolve_current_online_email(paths, active_key);
+    if let Some(active_key) = active_key_opt {
+        let (mut email, mut masked) = resolve_current_online_email(paths, active_key);
+        if email.is_empty() {
+            let meta_path = paths
+                .profiles_root()
+                .join(active_key)
+                .join("profile_meta.json");
+            if let Some(meta) = fs::read_to_string(meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<ProfileMeta>(&s).ok())
+            {
+                email = meta
+                    .email
+                    .clone()
+                    .or(meta.masked_email.clone())
+                    .unwrap_or_default();
+                masked = meta.masked_email.unwrap_or_else(|| mask_email_hint(&email));
+            }
+        }
         cards.push(AccountCardDto {
-            account_key: active_key.clone(),
+            account_key: active_key.to_string(),
             email: if email.is_empty() {
                 "未知邮箱".to_string()
             } else {
@@ -635,6 +661,10 @@ pub fn list_account_cards(paths: &GuardPaths) -> Vec<AccountCardDto> {
     }
 
     for key in list_archived_profile_keys(paths) {
+        // 严格按 account_key 去重：当前在线账号只展示首张绿色在线卡，不再重复展示同名归档快照
+        if active_key_opt == Some(key.as_str()) {
+            continue;
+        }
         let dir = paths.profiles_root().join(&key);
         let meta = fs::read_to_string(dir.join("profile_meta.json"))
             .ok()

@@ -920,22 +920,31 @@ code, .mono {
 
 .account-top {
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.account-subrow {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
 }
 
 .account-email {
   font-size: 14px;
   font-weight: 700;
   color: var(--text-primary);
-  word-break: break-all;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   user-select: text;
 }
 
 .account-key-pill {
   display: inline-block;
-  margin-top: 4px;
   padding: 2px 7px;
   border-radius: 6px;
   background: var(--bg-elevated);
@@ -943,6 +952,10 @@ code, .mono {
   font-family: var(--font-mono);
   font-size: 11px;
   user-select: text;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 
 .account-meta {

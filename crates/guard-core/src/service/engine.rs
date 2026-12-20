@@ -2,8 +2,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use chrono::Local;
-
 use crate::domain::identity::{extract_auth_identity, AuthReadResult, UserIdentity};
 use crate::domain::paths::GuardPaths;
 use crate::domain::state::{classify_transition, ObservedAuth, SlotOwner, TransitionDecision};
@@ -74,39 +72,48 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         }
     }
 
-    /// 空白新指纹认领（同时兼容 App 原生登录无缝认领与 Cockpit 首次切号自动拉起）
+    /// 空白新指纹认领：
+    /// - 老号（已有归档档案）：无论通过 Cockpit 还是 Codex App 登录，一律还原其原有专属老指纹，绝不产生第 2 台指纹；
+    /// - 新号（或已作废旧指纹的降智号）：认领当前全新空白指纹。
     fn handle_claim_fresh(&self, target: &str, email: &str) -> Result<Option<String>, String> {
-        if self.process.is_codex_running() {
-            // 原生登录页刚完成 OAuth 登录：不打断窗口，直接永久认领当前全新指纹
-            if storage::has_saved_profile(&self.paths, target) {
-                let old_dir = self.paths.profiles_root().join(target);
-                let bak_dir = self.paths.profiles_root().join(format!(
-                    "_prev_{target}_{}",
-                    Local::now().format("%Y%m%d_%H%M%S")
-                ));
-                let _ = storage::safe_move_dir(&old_dir, &bak_dir);
+        // 规则 1：老号优先严格还原专属旧指纹（哪怕当前 Codex App 空白登录页已打开，也先切回老指纹再重启进入）
+        if storage::has_saved_profile(&self.paths, target) {
+            if self.process.is_codex_running() {
+                self.process.stop_codex_processes()?;
             }
+            let restored_id =
+                storage::restore_account_profile(&self.paths, target).map_err(|e| e.to_string())?;
+            storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
+                .map_err(|e| e.to_string())?;
+            storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
+            let launched = self.process.launch_codex_app()?;
+            self.logger.info(&format!(
+                "[空白槽还原老号] 账号 {target} ({email}) 已还原专属老指纹并启动 Codex App (installation_id={restored_id}, path={launched})"
+            ));
+            return Ok(Some("claim_fresh_restore_existing".to_string()));
+        }
+
+        // 规则 2：全新账号（或已作废旧指纹的降智号）-> 绑定当前全新空白指纹
+        if self.process.is_codex_running() {
+            // 原生登录页刚完成 OAuth 登录：不打断窗口，直接无缝认领当前全新指纹
             storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
                 .map_err(|e| e.to_string())?;
             storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
             let inst_id = storage::read_installation_id(&self.paths);
             self.logger.info(&format!(
-                "[原生登录认领] 账号 {target} ({email}) 已无缝绑定全新指纹 (installation_id={inst_id})"
+                "[原生登录认领新号] 账号 {target} ({email}) 已无缝绑定全新指纹 (installation_id={inst_id})"
             ));
             return Ok(Some("claim_fresh_live".to_string()));
         }
 
-        // Codex 未运行（Cockpit 首次切号）：老号还原专属档案，新号沿用空白新指纹，随后自动启动
-        if storage::has_saved_profile(&self.paths, target) {
-            storage::restore_account_profile(&self.paths, target).map_err(|e| e.to_string())?;
-        }
+        // Codex 未运行（Cockpit 首次切入新号）：沿用全新空白指纹并自动拉起 Codex App
         storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
             .map_err(|e| e.to_string())?;
         storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
         let launched = self.process.launch_codex_app()?;
         let inst_id = storage::read_installation_id(&self.paths);
         self.logger.info(&format!(
-            "[首次切号启动] 账号 {target} ({email}) 就绪并自动拉起 Codex App (installation_id={inst_id}, path={launched})"
+            "[首次切号启动新号] 账号 {target} ({email}) 就绪并自动拉起 Codex App (installation_id={inst_id}, path={launched})"
         ));
         Ok(Some("claim_fresh_launch".to_string()))
     }
@@ -577,5 +584,93 @@ mod tests {
         drop(first);
         let third = acquire_named_mutex(&test_mutex, None);
         assert!(matches!(third, SingletonAcquire::Acquired(_)));
+    }
+
+    #[test]
+    fn test_account_cards_dedup_and_filter_prev_backups() {
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+
+        // 1. 账号 A 登录 -> 切账号 B -> 再切回账号 A（此时 A 既当前在线，又存在历史归档目录）
+        write_fake_auth(&paths.auth_file(), "user-DUP-A", "ws-1", "alpha@icloud.com");
+        let auth_a = extract_auth_identity(&paths.auth_file());
+        let key_a = hash_identity_key("user-DUP-A");
+        engine.process_observed_auth(&auth_a).unwrap();
+
+        write_fake_auth(&paths.auth_file(), "user-DUP-B", "ws-2", "beta@icloud.com");
+        let auth_b = extract_auth_identity(&paths.auth_file());
+        let key_b = hash_identity_key("user-DUP-B");
+        engine.process_observed_auth(&auth_b).unwrap();
+
+        write_fake_auth(&paths.auth_file(), "user-DUP-A", "ws-1", "alpha@icloud.com");
+        engine.process_observed_auth(&auth_a).unwrap();
+
+        // 2. 模拟旧版 Python 脚本残留的 *_prev_* 与新版 _prev_* 备份目录
+        let legacy_prev = paths
+            .profiles_root()
+            .join(format!("{key_b}_prev_20261220_163452"));
+        fs::create_dir_all(&legacy_prev).unwrap();
+        fs::write(legacy_prev.join("installation_id"), "old-backup-uuid-1").unwrap();
+
+        let new_prev = paths
+            .profiles_root()
+            .join(format!("_prev_{key_b}_20261220_163500"));
+        fs::create_dir_all(&new_prev).unwrap();
+        fs::write(new_prev.join("installation_id"), "old-backup-uuid-2").unwrap();
+
+        // 3. 断言：房卡柜严格 1 账号 1 卡（仅在线 A + 归档 B，共 2 张），无重复卡且不暴露任何 _prev_ 目录
+        let cards = storage::list_account_cards(&paths);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].account_key, key_a);
+        assert!(cards[0].is_online);
+        assert_eq!(cards[1].account_key, key_b);
+        assert!(!cards[1].is_online);
+        assert!(cards.iter().all(|c| !c.account_key.contains("_prev_")));
+    }
+
+    #[test]
+    fn test_old_account_always_restores_original_fingerprint_even_when_codex_open() {
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+
+        // 1. 老号 A 首次登录并拿专属指纹 uuid_a
+        write_fake_auth(&paths.auth_file(), "user-OLD-A", "ws-a", "old_a@icloud.com");
+        let auth_a = extract_auth_identity(&paths.auth_file());
+        let key_a = hash_identity_key("user-OLD-A");
+        engine.process_observed_auth(&auth_a).unwrap();
+        let uuid_a = storage::read_installation_id(&paths);
+
+        // 2. 切入降智号 X 并定点作废 X -> 槽位进入 fresh_pending（生成空白指纹 uuid_blank）
+        write_fake_auth(&paths.auth_file(), "user-DEG-X", "ws-x", "deg_x@icloud.com");
+        let auth_x = extract_auth_identity(&paths.auth_file());
+        let key_x = hash_identity_key("user-DEG-X");
+        engine.process_observed_auth(&auth_x).unwrap();
+        engine.retire_account(&key_x).unwrap();
+        let uuid_blank = storage::read_installation_id(&paths);
+        assert_ne!(uuid_blank, uuid_a);
+
+        // 3. 模拟用户此时已经手动打开了 Codex App 空白登录页，并在其中登录了老号 A
+        engine.process.running.store(true, Ordering::SeqCst);
+        let stops_before = engine.process.stops.load(Ordering::SeqCst);
+        write_fake_auth(&paths.auth_file(), "user-OLD-A", "ws-a", "old_a@icloud.com");
+        let act = engine.process_observed_auth(&auth_a).unwrap();
+
+        // 4. 断言：绝不分配第 2 台指纹！自动停止空白窗口 -> 还原 uuid_a -> 重启进入
+        assert_eq!(act.as_deref(), Some("claim_fresh_restore_existing"));
+        assert_eq!(storage::read_installation_id(&paths), uuid_a);
+        assert_eq!(storage::read_slot_owner(&paths), SlotOwner::Account(key_a));
+        assert!(engine.process.stops.load(Ordering::SeqCst) > stops_before);
+        // 确认没有任何 _prev_ 备份目录产生
+        let has_prev = fs::read_dir(paths.profiles_root())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("_prev_"));
+        assert!(!has_prev);
     }
 }

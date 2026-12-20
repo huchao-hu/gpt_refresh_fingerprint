@@ -242,11 +242,11 @@ function renderAccounts(accounts) {
       return `
         <div class="account-card ${acc.isOnline ? "online" : ""}">
           <div class="account-top">
-            <div style="min-width:0;">
-              <div class="account-email">${escapeHtml(emailDisplay)}</div>
+            <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+            <div class="account-subrow">
               <span class="account-key-pill">${escapeHtml(acc.accountKey)}</span>
+              ${badge}
             </div>
-            ${badge}
           </div>
 
           <div class="account-meta">
@@ -303,11 +303,11 @@ function renderRetired(retired) {
       return `
         <div class="account-card">
           <div class="account-top">
-            <div style="min-width:0;">
-              <div class="account-email">${escapeHtml(emailDisplay)}</div>
+            <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+            <div class="account-subrow">
               <span class="account-key-pill">${escapeHtml(r.accountKey)} · ${escapeHtml(r.reason)}</span>
+              <span class="status-chip danger-soft">已作废</span>
             </div>
-            <span class="status-chip danger-soft">已作废</span>
           </div>
           <div class="account-meta">
             <div class="meta-line">
