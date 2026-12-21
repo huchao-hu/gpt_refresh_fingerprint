@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const source = readFileSync(join(__dirname, "../ui/app.js"), "utf8");
 
-function dashboard(hidden = false, event) {
+function dashboard(hidden = false, event, saved = new Map()) {
   const timers = new Set();
   const requests = [];
   const versions = [];
@@ -18,7 +18,10 @@ function dashboard(hidden = false, event) {
     addEventListener(name, handler) { this[name] = handler; },
   };
   const page = vm.createContext({
-    localStorage: { getItem: () => null },
+    localStorage: {
+      getItem: key => saved.get(key) ?? null,
+      setItem: (key, value) => saved.set(key, value),
+    },
     document, renders,
     setInterval(callback, delay) {
       assert.equal(delay, 5000);
@@ -247,13 +250,51 @@ test("分页切片覆盖全部结果，末页减少时回到最后一个有效�
   }
 });
 
+test("房卡柜沿用已有视图，档案库独立切换并在重开后恢复，其他页面隐藏切换器", () => {
+  const saved = new Map([["cg_view_mode", "list"]]);
+  function open() {
+    const { page, document } = dashboard(false, undefined, saved);
+    const controls = { logTerminal: { replaceChildren() {} } };
+    const buttons = ["list", "grid"].map(view => ({
+      dataset: { view }, setAttribute(key, value) { this[key] = value; },
+    }));
+    document.getElementById = id => controls[id] ??= { id, style: {} };
+    document.querySelectorAll = selector => selector === "#viewModeGroup .seg-btn" ? buttons : [];
+    document.querySelector = () => ({ getAnimations: () => [] });
+    page.matchMedia = () => ({ matches: true });
+    function check(tab, view) {
+      page.switchTab(tab);
+      assert.equal(controls.viewModeGroup.style.display, view ? "flex" : "none");
+      if (!view) return;
+      assert.equal(controls[tab + "Container"].className, "accounts-container " + view);
+      for (const btn of buttons) {
+        assert.equal(btn["aria-controls"], tab + "Container");
+        assert.equal(btn["aria-pressed"], String(btn.dataset.view === view));
+      }
+    }
+    return { page, check };
+  }
+  const { page, check } = open();
+  check("accounts", "list");
+  check("retired", "grid");
+  page.changeCardView("list");
+  check("accounts", "list");
+  page.changeCardView("grid");
+  check("retired", "list");
+  assert.equal(saved.get("cg_view_mode"), "grid");
+  assert.equal(saved.get("cg_retired_view_mode"), "list");
+  const reopened = open();
+  reopened.check("retired", "list");
+  reopened.check("accounts", "grid");
+  for (const tab of ["overview", "logs", "settings"]) reopened.check(tab);
+});
+
 test("两页独立保留分页状态，切换每页条数后原页首仍在当前页", () => {
-  const { page, document } = dashboard();
   const saved = new Map();
+  const { page, document } = dashboard(false, undefined, saved);
   const controls = {};
   document.getElementById = id => controls[id] ??= {};
   document.querySelector = () => ({ scrollTop: 0 });
-  page.localStorage.setItem = (key, value) => saved.set(key, value);
   const data = Array.from({ length: 101 }, (_, i) => i + 1);
   vm.runInContext('uiState.tab = "accounts"', page);
   page.changeCardPage(4);

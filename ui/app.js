@@ -11,37 +11,31 @@ const TAB_META = {
     title: "总览仪表盘",
     subtitle: "双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号，点关闭自动缩进系统托盘",
     showSearch: false,
-    showViewMode: false,
   },
   accounts: {
     title: "账号房卡柜",
     subtitle: "每号 1:1 专属持久化指纹，正常号永不过期；确认降智时一键定点作废，零误伤其他账号",
     showSearch: true,
-    showViewMode: true,
   },
   retired: {
     title: "作废档案库",
     subtitle: "已隔离封存在 _retired/ 的降智旧指纹历史，对应账号冷静恢复后重登自动分配全新指纹",
     showSearch: true,
-    showViewMode: false,
   },
   logs: {
     title: "实时审计日志",
     subtitle: "本地落盘记录每次切号归档、指纹初始化与定点作废行为（不含任何 Token 或密码）",
     showSearch: true,
-    showViewMode: false,
   },
   settings: {
     title: "设置",
     subtitle: "通用",
     showSearch: false,
-    showViewMode: false,
   },
 };
 
 const uiState = {
   tab: "overview",
-  viewMode: localStorage.getItem("cg_view_mode") || "grid",
   privacyMode: localStorage.getItem("cg_privacy") === "1",
   search: "",
   snapshot: null,
@@ -112,14 +106,6 @@ function pickDisplayEmail(email, masked) {
 function applyDisplayPrefs() {
   $("btnTogglePrivacy").classList.toggle("active", uiState.privacyMode);
   $("privacyLabel").textContent = uiState.privacyMode ? "隐私打码" : "完整邮箱";
-
-  document.querySelectorAll("#viewModeGroup .seg-btn").forEach((btn) => {
-    btn.setAttribute("aria-pressed", String(btn.dataset.view === uiState.viewMode));
-  });
-  const container = $("accountsContainer");
-  if (container) {
-    container.className = `accounts-container ${uiState.viewMode}`;
-  }
 }
 
 function switchTab(tabName) {
@@ -155,7 +141,7 @@ function switchTab(tabName) {
   $("pageTitle").textContent = meta.title;
   $("pageSubtitle").textContent = meta.subtitle;
   $("searchBox").style.display = meta.showSearch ? "flex" : "none";
-  $("viewModeGroup").style.display = meta.showViewMode ? "flex" : "none";
+  applyCardView();
 
   renderSnapshot();
 }
@@ -351,6 +337,7 @@ class CardList {
       }
       this.wrapper.innerHTML = this.markup(item);
       const node = this.wrapper.firstElementChild;
+      window.planBadges?.paint(node.querySelector(".plan-badge"));
       if (old) old.node.replaceWith(node);
       else this.box.insertBefore(node, cursor);
       this.nodes.set(i, { item, node, privacy });
@@ -365,13 +352,40 @@ function clearCards() {
   $("cardPagination").hidden = true;
 }
 
-// 两个列表各自记住每页条数。页码仅在本次打开期间保留。
+// 两页独立保存视图和每页条数，房卡柜沿用原有的视图偏好键。页码仅在本次打开期间保留。
 const PAGE_SIZES = [20, 50, 100];
 const cardPages = {};
 for (const tab of ["accounts", "retired"]) {
-  const key = "cg_" + tab + "_page_size";
-  const saved = Number(localStorage.getItem(key));
-  cardPages[tab] = { key, page: 1, size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0] };
+  const sizeKey = "cg_" + tab + "_page_size";
+  const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
+  const saved = Number(localStorage.getItem(sizeKey));
+  cardPages[tab] = {
+    sizeKey, viewKey, page: 1,
+    size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0],
+    view: localStorage.getItem(viewKey) === "list" ? "list" : "grid",
+  };
+}
+
+function applyCardView() {
+  const state = cardPages[uiState.tab];
+  $("viewModeGroup").style.display = state ? "flex" : "none";
+  if (!state) return;
+
+  const container = $(uiState.tab + "Container");
+  container.className = `accounts-container ${state.view}`;
+  document.querySelectorAll("#viewModeGroup .seg-btn").forEach((btn) => {
+    btn.setAttribute("aria-controls", container.id);
+    btn.setAttribute("aria-pressed", String(btn.dataset.view === state.view));
+  });
+}
+
+function changeCardView(view) {
+  const state = cardPages[uiState.tab];
+  if (!state || state.view === view || (view !== "grid" && view !== "list")) return;
+  state.view = view;
+  localStorage.setItem(state.viewKey, view);
+  applyCardView();
+  renderTab();
 }
 
 function pageBounds(total, requested, size) {
@@ -389,7 +403,7 @@ function changeCardPage(delta, size) {
     // 让原来页首的记录留在新的一页中。
     state.page = Math.floor((state.page - 1) * state.size / size) + 1;
     state.size = size;
-    localStorage.setItem(state.key, String(size));
+    localStorage.setItem(state.sizeKey, String(size));
   } else {
     state.page += delta;
   }
@@ -456,6 +470,14 @@ const trashIcon = `
     <path d="M3 6h18M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M5 6v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6M10 10v8M14 10v8"/>
   </svg>`;
 
+function cardHeading(emailDisplay, accountKey) {
+  const email = escapeHtml(emailDisplay);
+  return `<div class="account-heading">
+    <div class="account-email" title="${email}">${email}</div>
+    <span class="plan-badge" data-plan-key="${escapeHtml(accountKey)}" title="套餐未知">—</span>
+  </div>`;
+}
+
 function accountsMarkup(acc) {
   const emailDisplay = pickDisplayEmail(acc.email, acc.maskedEmail);
   const badge = acc.isOnline
@@ -464,7 +486,7 @@ function accountsMarkup(acc) {
   return `
     <div class="account-card ${acc.isOnline ? "online" : ""}">
       <div class="account-top">
-        <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+        ${cardHeading(emailDisplay, acc.accountKey)}
         <div class="account-subrow">
           <span class="account-key-pill">${escapeHtml(acc.accountKey)}</span>
           ${badge}
@@ -507,28 +529,31 @@ function renderRetired(retired) {
 
 function retiredMarkup(r) {
   const emailDisplay = pickDisplayEmail(r.email, r.maskedEmail);
+  const archiveLabel = `${escapeHtml(r.accountKey)} · ${escapeHtml(r.reason)}`;
+  const installationId = escapeHtml(r.installationId);
+  const folderName = escapeHtml(r.folderName);
   return `
     <div class="account-card">
       <div class="account-top">
-        <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+        ${cardHeading(emailDisplay, r.accountKey)}
         <div class="account-subrow">
-          <span class="account-key-pill">${escapeHtml(r.accountKey)} · ${escapeHtml(r.reason)}</span>
+          <span class="account-key-pill" title="${archiveLabel}">${archiveLabel}</span>
           <span class="status-chip danger-soft">已作废</span>
         </div>
       </div>
       <div class="account-meta">
         <div class="meta-line">
           <span class="meta-k">原 installation_id</span>
-          <span class="meta-v mono">${escapeHtml(r.installationId)}</span>
+          <span class="meta-v mono" title="${installationId}">${installationId}</span>
         </div>
         <div class="meta-line">
           <span class="meta-k">封存目录</span>
-          <span class="meta-v mono">${escapeHtml(r.folderName)}</span>
+          <span class="meta-v mono" title="${folderName}">${folderName}</span>
         </div>
       </div>
       <div class="account-foot">
         <span class="account-time">作废于 ${escapeHtml(r.retiredAt)}</span>
-        <button type="button" class="btn card-remove" aria-label="彻底删除备份" data-delete-retired="${escapeHtml(r.folderName)}">
+        <button type="button" class="btn card-remove" aria-label="彻底删除备份" data-delete-retired="${folderName}">
           ${trashIcon}
         </button>
       </div>
@@ -590,6 +615,9 @@ function applySnapshot(snapshot, version = null) {
   }
   uiState.snapshot = snapshot;
   renderSnapshot(previous);
+  if (snapshot.accounts !== previous?.accounts || snapshot.retired !== previous?.retired) {
+    window.planBadges?.setCards(snapshot.accounts, snapshot.retired);
+  }
 }
 
 async function fetchSnapshot(silent = true) {
@@ -613,6 +641,33 @@ async function fetchSnapshot(silent = true) {
   }
 }
 
+async function openCodexApp({ currentTarget: button }) {
+  if (button.disabled) return;
+  button.disabled = true;
+  button.setAttribute("aria-busy", "true");
+  try {
+    const result = await tauriCore.invoke("launch_codex_app_cmd");
+    switch (result) {
+      case "foreground":
+        showToast("已打开 Codex App");
+        break;
+      case "background":
+        showToast("Codex 已在运行，请从任务栏打开窗口。", "info");
+        break;
+      case "noWindow":
+        showToast("Codex 正在运行，暂未找到可显示的窗口。", "info");
+        break;
+      default:
+        showToast("尚未确认 Codex App 已打开，请稍后查看。", "info");
+    }
+  } catch (err) {
+    showToast(String(err), "err");
+  } finally {
+    button.removeAttribute("aria-busy");
+    button.disabled = false;
+  }
+}
+
 function bindEvents() {
   // 侧边栏导航与折叠
   document.querySelectorAll(".sidebar [data-tab]").forEach((btn) => {
@@ -632,12 +687,7 @@ function bindEvents() {
 
   // 网格 / 列表视图切换
   document.querySelectorAll("#viewModeGroup .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      uiState.viewMode = btn.dataset.view;
-      localStorage.setItem("cg_view_mode", uiState.viewMode);
-      applyDisplayPrefs();
-      renderTab();
-    });
+    btn.addEventListener("click", () => changeCardView(btn.dataset.view));
   });
 
   // 搜索框
@@ -675,14 +725,7 @@ function bindEvents() {
 
   // 刷新 / 启动 Codex / 强制全新指纹
   $("btnRefresh").addEventListener("click", () => fetchSnapshot(false));
-  $("btnLaunchCodex").addEventListener("click", async () => {
-    try {
-      await tauriCore.invoke("launch_codex_app_cmd");
-      showToast("已启动最新版 Codex App");
-    } catch (err) {
-      showToast(`启动失败: ${err}`, "err");
-    }
-  });
+  $("btnLaunchCodex").addEventListener("click", openCodexApp);
   $("btnForceFresh").addEventListener("click", () => {
     openConfirmModal(
       "强制初始化全新空白指纹？",

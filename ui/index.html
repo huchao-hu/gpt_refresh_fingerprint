@@ -7,6 +7,7 @@
   <link rel="icon" type="image/png" href="brand.png" />
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="background.css" />
+  <link rel="stylesheet" href="plans.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -108,7 +109,7 @@
           </button>
 
           <button type="button" class="btn btn-secondary topbar-action" id="btnLaunchCodex"
-                  aria-label="启动 Codex" aria-description="直接启动最新版 Codex App">
+                  aria-label="打开 Codex App" aria-description="沿用 Codex 自身的登录状态，已运行时唤起原窗口">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 20.5H7A4 4 0 0 1 3 16.5v-9a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4V10"/>
               <path d="m7 8 3 3-3 3m4.5 0h2"/>
@@ -249,9 +250,14 @@
               <span class="callout-dot danger"></span>
               <span>以下为已作废封存至 <code>account_profiles/_retired/</code> 的旧降智指纹。对应账号恢复正常后再次登录时，将自动分配全新指纹。</span>
             </div>
-            <button class="btn btn-ghost-sm" id="btnOpenRetiredDir">打开 _retired 目录</button>
+            <button type="button" class="btn btn-ghost-sm topbar-action" id="btnOpenRetiredDir" aria-label="打开封存目录">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M2 18V6a2 2 0 0 1 2-2h5l2.5 3H18a2 2 0 0 1 2 2v1.5"/>
+                <path d="m2 18 3-6.3a2 2 0 0 1 1.8-1.2H21a1 1 0 0 1 .94 1.35l-2.5 6.85A2 2 0 0 1 17.55 20H4a2 2 0 0 1-2-2Z"/>
+              </svg>
+            </button>
           </div>
-          <div class="accounts-container list" id="retiredContainer"></div>
+          <div class="accounts-container grid" id="retiredContainer"></div>
         </section>
 
         <!-- 4. 实时审计日志 -->
@@ -272,6 +278,22 @@
         </section>
 
         <section class="tab-panel" id="panel-settings" aria-label="通用">
+          <section class="plan-settings" aria-labelledby="planTitle">
+            <div>
+              <h3 id="planTitle">套餐同步</h3>
+              <p>仅读取 Cockpit Tools 已保存的本地套餐摘要，不联网。</p>
+              <p id="planStatus" role="status">等待同步</p>
+            </div>
+            <div>
+              <label for="planMinutes">同步间隔</label>
+              <div class="plan-interval">
+                <input id="planMinutes" type="number" min="1" max="4294967295" step="1"
+                       inputmode="numeric" required value="5" aria-describedby="planUnit planError" />
+                <span id="planUnit">分钟</span>
+              </div>
+              <p id="planError" role="alert"></p>
+            </div>
+          </section>
           <section class="background-panel" aria-labelledby="backgroundTitle">
             <header>
               <h3 id="backgroundTitle">背景</h3>
@@ -387,6 +409,7 @@
   <!-- 右下角 Toast 容器 -->
   <div class="toast-stack" id="toastStack"></div>
 
+  <script src="plans.js"></script>
   <script src="app.js"></script>
   <script src="background.js"></script>
 </body>

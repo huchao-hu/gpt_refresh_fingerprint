@@ -322,8 +322,7 @@
   background: var(--ct-control);
   border: 1px solid var(--ct-border);
 }
-#confirmSkinEdit { background: var(--ct-primary); color: #fff; }
-#confirmSkinEdit.danger { background: #ef4444; }
+#confirmSkinEdit.danger { background: var(--danger); color: #fff; }
 
 @media (max-width: 720px) {
   .skin-layout { grid-template-columns: 1fr; }

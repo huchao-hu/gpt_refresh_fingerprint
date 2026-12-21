@@ -1,3 +1,6 @@
+mod manual_launch;
+mod plan_sync;
+
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -164,15 +167,17 @@ fn delete_retired_entry(
     Ok(())
 }
 
-/// 手动启动最新版 Codex App
+/// 顶部按钮只打开本机应用。没有账号参数，也不调用账号或指纹操作。
 #[tauri::command]
-fn launch_codex_app_cmd(
-    app: AppHandle,
-    state: State<'_, Arc<AppRuntimeState>>,
-) -> Result<String, String> {
-    let path = state.engine.launch_codex_manually()?;
-    state.emit_refresh(&app);
-    Ok(path)
+async fn launch_codex_app_cmd(app: AppHandle) -> Result<manual_launch::Outcome, String> {
+    let outcome = tauri::async_runtime::spawn_blocking(manual_launch::open)
+        .await
+        .map_err(|_| "无法完成打开 Codex 的请求，请重试。".to_string())??;
+    app.state::<Arc<AppRuntimeState>>()
+        .engine
+        .logger()
+        .info(outcome.audit_message());
+    Ok(outcome)
 }
 
 /// 一键修复 Cockpit 防抢跑开关
@@ -264,6 +269,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(Arc::clone(&runtime))
         .invoke_handler(tauri::generate_handler![
+            plan_sync::watch_plan_badges,
             get_dashboard_snapshot,
             toggle_guard_watcher,
             takeover_legacy_guard,
@@ -275,6 +281,7 @@ pub fn run() {
             open_codex_folder_cmd,
         ])
         .setup(move |app| {
+            plan_sync::start(app.handle());
             // 保持原生窗口隐藏，让 WebView2 先完成首屏绘制，避免首次唤起时才初始化图形资源。
             if start_minimized {
                 let handle = app.handle().clone();

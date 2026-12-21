@@ -22,3 +22,16 @@ gpt-refresh-core = { path = "../crates/guard-core" }
 tauri = { version = "2", features = ["custom-protocol", "tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-future = "0.3.2"
+windows = { version = "0.62.2", features = [
+    "ApplicationModel_Core",
+    "Management_Deployment",
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_UI_WindowsAndMessaging",
+] }

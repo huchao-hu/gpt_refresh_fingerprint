@@ -1,0 +1,172 @@
+/* Cockpit Tools v1.6.4 的 codex-account-cards.css 和 codex-plan-badges.css。 */
+.account-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+
+.account-heading .account-email { min-width: 0; flex: 1; }
+
+.plan-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  position: relative;
+  z-index: 0;
+  overflow: hidden;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  border: 1px solid var(--ct-border);
+  border-radius: 9999px;
+  background: var(--ct-control);
+  color: var(--text-secondary);
+}
+
+/* Windows 缺少 Inter 时保留参考图的胶囊宽度，字体较宽时允许自然伸展。 */
+.plan-badge[data-plan="FREE"] {
+  min-width: 51.5px;
+  background: rgba(148, 163, 184, .2);
+  border-color: rgba(148, 163, 184, .35);
+}
+
+.plan-badge[data-plan="PLUS"] {
+  min-width: 53px;
+  background: linear-gradient(135deg, #ecfdf5, #a7f3d0 52%, #5eead4);
+  color: #064e3b;
+  border-color: rgba(16, 185, 129, .38);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .62), 0 1px 3px rgba(5, 150, 105, .14);
+}
+
+.plan-badge[data-plan="TEAM"] {
+  min-width: 57px;
+  background: rgba(139, 92, 246, .15);
+  color: #c4b5fd;
+  border-color: rgba(139, 92, 246, .35);
+}
+
+.plan-badge[data-plan="BUSINESS"] {
+  background: rgba(59, 130, 246, .14);
+  color: #1d4ed8;
+  border-color: rgba(59, 130, 246, .28);
+}
+
+.plan-badge[data-plan="ENTERPRISE"] {
+  background: rgba(245, 158, 11, .18);
+  color: #b45309;
+  border-color: rgba(245, 158, 11, .35);
+}
+
+.plan-badge[data-plan="PRO 100"] {
+  min-width: 71px;
+  background: linear-gradient(135deg, #f8fafc, #dbeafe 45%, #a8b7ca);
+  color: #243247;
+  border-color: rgba(100, 116, 139, .36);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .72), 0 1px 3px rgba(71, 85, 105, .16);
+}
+
+.plan-badge[data-plan="PRO 200"] {
+  background: linear-gradient(135deg, #fff4d4, #efd394 42%, #d4aa54);
+  color: #5a3700;
+  border-color: rgba(180, 116, 11, .34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .38), 0 1px 3px rgba(180, 116, 11, .12);
+}
+
+.plan-badge[data-plan="PRO 500"] {
+  isolation: isolate;
+  background: #745487;
+  color: #f8e6bf;
+  border-color: rgba(199, 173, 119, .65);
+  box-shadow: inset 0 1px 0 rgba(248, 230, 191, .16), inset 0 -1px 0 rgba(48, 27, 61, .12),
+              0 1px 3px rgba(68, 40, 82, .12);
+}
+
+.plan-badge[data-plan="PRO 500"]::before,
+.plan-badge[data-plan="PRO 500"]::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+}
+
+.plan-badge[data-plan="PRO 500"]::before {
+  inset: 0;
+  background: linear-gradient(110deg, transparent 43%, rgba(255, 244, 216, .025) 48%,
+              rgba(255, 244, 216, .05) 50%, rgba(255, 244, 216, .025) 52%, transparent 57%);
+  background-size: 250% 100%;
+  opacity: 0;
+}
+
+.plan-badge[data-plan="PRO 500"]::after {
+  top: 1px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  opacity: .18;
+  background: linear-gradient(135deg, white 30%, #fff2d0);
+  clip-path: polygon(50% 0, 62% 38%, 100% 50%, 62% 62%, 50% 100%, 38% 62%, 0 50%, 38% 38%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .plan-badge[data-plan="PRO 500"]::before { animation: plan-sheen 7s ease-in-out infinite; }
+  .plan-badge[data-plan="PRO 500"]::after { animation: plan-sparkle 7s ease-in-out infinite; }
+}
+
+@keyframes plan-sheen {
+  0%, 2% { background-position: 95% 0; }
+  16%, 18%, 100% { background-position: 5% 0; }
+  0%, 18%, 100% { opacity: 0; }
+  2%, 16% { opacity: 1; }
+}
+
+@keyframes plan-sparkle {
+  0%, 9%, 20%, 100% { opacity: .18; transform: scale(.78); }
+  13%, 15% { opacity: 1; transform: scale(1.05); }
+  18% { opacity: .35; transform: scale(.9); }
+}
+
+.plan-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 20px;
+  margin-bottom: 16px;
+  border-radius: 18px;
+  border: 1px solid var(--ct-line);
+  background: var(--ct-panel);
+  box-shadow: var(--ct-shadow);
+  font: 12px/1.6 var(--ct-font);
+  color: var(--text-secondary);
+}
+
+.plan-settings h3 { color: var(--text-primary); font-size: 15px; margin-bottom: 6px; }
+.plan-settings label { color: var(--text-primary); font-weight: 600; }
+.plan-interval {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  margin-top: 6px;
+  padding: 8px 12px;
+  border: 1px solid var(--ct-border);
+  border-radius: 10px;
+  background: var(--bg-surface-hover);
+}
+.plan-interval:focus-within { outline: 2px solid var(--ct-primary); outline-offset: 2px; }
+.plan-interval input {
+  width: 102px;
+  border: none;
+  outline: none;
+  font: 600 14px/1.5 var(--ct-font);
+  color: var(--text-primary);
+  background: transparent;
+}
+#planError:not(:empty) { margin-top: 6px; color: #fca5a5; }
