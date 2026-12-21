@@ -36,12 +36,70 @@ function dashboard(hidden = false, event) {
   });
   vm.runInContext(source, page);
   vm.runInContext(`
-    applyThemeAndPrefs = bindEvents = () => {};
+    applyDisplayPrefs = bindEvents = () => {};
     showToast = () => {};
     renderSnapshot = () => renders.push(uiState.snapshot);
   `, page);
   return { page, timers, requests, versions, renders, document };
 }
+
+function copyButton() {
+  const classes = new Set();
+  return {
+    "aria-label": "复制",
+    classList: { add: name => classes.add(name), remove: name => classes.delete(name) },
+    setAttribute(name, value) { this[name] = value; },
+    get copied() { return classes.has("copied"); },
+  };
+}
+
+test("卡片复制成功后独立显示两秒对勾，重复点击重新计时", async () => {
+  const { page } = dashboard();
+  const timers = new Set();
+  page.navigator = { clipboard: { writeText: async () => {} } };
+  page.setTimeout = (fn, delay) => {
+    assert.equal(delay, 2000);
+    timers.add(fn);
+    return fn;
+  };
+  page.clearTimeout = fn => timers.delete(fn);
+  const a = copyButton(), b = copyButton();
+  await page.copyText("a", a);
+  const [initial] = timers;
+  assert.equal(a.copied, true);
+  assert.equal(a["aria-label"], "已复制");
+  assert.equal(b.copied, false);
+  await page.copyText("b", b);
+  await page.copyText("a", a);
+  assert.equal(timers.has(initial), false);
+  assert.equal(timers.size, 2);
+  const [resetB, resetA] = timers;
+  resetB();
+  assert.equal(b.copied, false);
+  assert.equal(a.copied, true);
+  resetA();
+  assert.equal(a.copied, false);
+  assert.equal(a["aria-label"], "复制");
+});
+
+test("复制等待中和失败时不显示对勾，迟到的成功结果不覆盖最近一次失败", async () => {
+  const { page } = dashboard();
+  const button = copyButton();
+  const notices = [];
+  let finish;
+  page.showToast = (message, kind) => notices.push(kind);
+  page.clearTimeout = () => {};
+  page.navigator = { clipboard: { writeText: () => new Promise(resolve => { finish = resolve; }) } };
+  const pending = page.copyText("first", button);
+  assert.equal(button.copied, false);
+  page.navigator.clipboard.writeText = async () => { throw new Error("blocked"); };
+  await page.copyText("second", button);
+  finish();
+  await pending;
+  assert.equal(button.copied, false);
+  assert.equal(button["aria-label"], "复制");
+  assert.deepEqual(notices, ["err"]);
+});
 
 test("收到首屏数据并经过两帧后才通知原生窗口停止绘制", async () => {
   const messages = [];
@@ -166,4 +224,56 @@ test("长列表挂载范围随视口变化，首尾留白加上已挂载行始�
       }
     }
   }
+});
+
+test("分页切片覆盖全部结果，末页减少时回到最后一个有效页", () => {
+  const { page } = dashboard();
+  for (const size of [20, 50, 100]) {
+    for (const total of [0, 7, size, size + 1, 101]) {
+      const pages = Math.max(1, Math.ceil(total / size));
+      let offset = 0;
+      for (let number = 1; number <= pages; number++) {
+        const bounds = page.pageBounds(total, number, size);
+        assert.equal(bounds.page, number);
+        assert.equal(bounds.pages, pages);
+        assert.equal(bounds.start, offset);
+        assert.equal(bounds.end, Math.min(total, offset + size));
+        offset = bounds.end;
+      }
+      assert.equal(offset, total);
+      assert.equal(page.pageBounds(total, pages + 1, size).page, pages);
+      assert.equal(page.pageBounds(total, 0, size).page, 1);
+    }
+  }
+});
+
+test("两页独立保留分页状态，切换每页条数后原页首仍在当前页", () => {
+  const { page, document } = dashboard();
+  const saved = new Map();
+  const controls = {};
+  document.getElementById = id => controls[id] ??= {};
+  document.querySelector = () => ({ scrollTop: 0 });
+  page.localStorage.setItem = (key, value) => saved.set(key, value);
+  const data = Array.from({ length: 101 }, (_, i) => i + 1);
+  vm.runInContext('uiState.tab = "accounts"', page);
+  page.changeCardPage(4);
+  assert.equal(page.paginateCards(data)[0], 81);
+  page.changeCardPage(0, 50);
+  assert.ok(page.paginateCards(data).includes(81));
+  assert.equal(controls.pageRange.textContent, "显示 51 - 100 条，共 101 条");
+  assert.equal(controls.pageNumber.textContent, "第 2 / 3 页");
+  assert.equal(saved.get("cg_accounts_page_size"), "50");
+
+  vm.runInContext('uiState.tab = "retired"', page);
+  assert.equal(page.paginateCards(data).length, 20);
+  assert.equal(page.paginateCards(data.slice(0, 7)).length, 7);
+  assert.equal(controls.pageRange.textContent, "显示 1 - 7 条，共 7 条");
+  assert.equal(controls.prevPage.disabled, true);
+  assert.equal(controls.nextPage.disabled, true);
+  page.paginateCards([]);
+  assert.equal(controls.cardPagination.hidden, true);
+
+  vm.runInContext('uiState.tab = "accounts"', page);
+  assert.equal(page.paginateCards(data)[0], 51);
+  assert.equal(controls.cardPagination.hidden, false);
 });

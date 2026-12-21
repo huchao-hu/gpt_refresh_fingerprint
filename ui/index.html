@@ -1,14 +1,16 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Codex 指纹隔离守护 · GPT Refresh Fingerprint</title>
   <link rel="icon" type="image/png" href="brand.png" />
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="background.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
+    <div id="windowBackground" class="skin-surface" aria-hidden="true" hidden></div>
     <!-- 左侧经典导航栏（仿 Cockpit Tools 可折叠侧栏） -->
     <aside class="sidebar" id="sidebar">
       <div class="sidebar-brand">
@@ -54,9 +56,11 @@
             <svg viewBox="0 0 20 20" fill="none"><path d="M2.5 10C4.2 6.8 6.9 5.2 10 5.2C13.1 5.2 15.8 6.8 17.5 10C15.8 13.2 13.1 14.8 10 14.8C6.9 14.8 4.2 13.2 2.5 10Z" stroke="currentColor" stroke-width="1.5"/><circle cx="10" cy="10" r="2.3" stroke="currentColor" stroke-width="1.5"/></svg>
             <span id="privacyLabel">完整邮箱</span>
           </button>
-          <button class="mini-toggle" id="btnToggleTheme" title="切换暗黑 / 浅色主题">
-            <svg viewBox="0 0 20 20" fill="none"><path d="M15.6 12.7A6.2 6.2 0 0 1 7.3 4.4A6.4 6.4 0 1 0 15.6 12.7Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
-            <span id="themeLabel">暗黑</span>
+          <button class="mini-toggle" data-tab="settings" title="设置" aria-label="设置">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 4 10 2h4l.5 2 2 1.2 2.1-.5 2 3.5-1.5 1.6v4.4l1.5 1.6-2 3.5-2.1-.5-2 1.2-.5 2h-4l-.5-2-2-1.2-2.1.5-2-3.5 1.5-1.6V9.8L3.4 8.2l2-3.5 2.1.5z"/><circle cx="12" cy="12" r="3.4"/>
+            </svg>
+            <span>设置</span>
           </button>
         </div>
       </div>
@@ -77,9 +81,22 @@
             <input type="text" id="searchInput" placeholder="搜索邮箱、acct_ID 或日志..." />
           </div>
 
-          <div class="segmented" id="viewModeGroup" style="display:none;">
-            <button class="seg-btn active" data-view="grid" title="网格卡片视图">网格</button>
-            <button class="seg-btn" data-view="list" title="紧凑列表视图">列表</button>
+          <div class="segmented" id="viewModeGroup" role="group" aria-label="视图切换" style="display:none;">
+            <button type="button" class="seg-btn" data-view="list" aria-label="列表视图" aria-pressed="false">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3 5h.01"/><path d="M8 5h13"/>
+                <path d="M3 12h.01"/><path d="M8 12h13"/>
+                <path d="M3 19h.01"/><path d="M8 19h13"/>
+              </svg>
+            </button>
+            <button type="button" class="seg-btn" data-view="grid" aria-label="网格视图" aria-pressed="true">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" rx="1"/>
+                <rect x="14" y="3" width="7" height="7" rx="1"/>
+                <rect x="3" y="14" width="7" height="7" rx="1"/>
+                <rect x="14" y="14" width="7" height="7" rx="1"/>
+              </svg>
+            </button>
           </div>
 
           <button class="btn btn-ghost" id="btnRefresh" title="立即刷新最新状态">
@@ -172,14 +189,14 @@
                   <span class="kv-key">installation_id</span>
                   <div class="kv-copy-wrap">
                     <span class="kv-val mono" id="ovInstallId">-</span>
-                    <button class="copy-btn" data-copy-target="ovInstallId">复制</button>
+                    <button type="button" class="copy-btn" aria-label="复制" data-copy-target="ovInstallId"></button>
                   </div>
                 </div>
                 <div class="kv-row">
                   <span class="kv-key">statsig-stable-id</span>
                   <div class="kv-copy-wrap">
                     <span class="kv-val mono" id="ovStatsigId">-</span>
-                    <button class="copy-btn" data-copy-target="ovStatsigId">复制</button>
+                    <button type="button" class="copy-btn" aria-label="复制" data-copy-target="ovStatsigId"></button>
                   </div>
                 </div>
               </div>
@@ -240,6 +257,104 @@
             <div class="log-terminal" id="logTerminal"></div>
           </div>
         </section>
+
+        <section class="tab-panel" id="panel-settings" aria-label="通用">
+          <section class="background-panel" aria-labelledby="backgroundTitle">
+            <header>
+              <h3 id="backgroundTitle">背景</h3>
+              <p>只更换软件背景，账号卡片和控件保持现有样式。</p>
+            </header>
+            <fieldset id="backgroundFields" disabled>
+              <div class="skin-layout">
+                <div class="skin-choices">
+                  <h4>内置皮肤</h4>
+                  <div id="presetSkins" class="skin-grid" role="group" aria-label="内置皮肤"></div>
+                  <h4>我的皮肤</h4>
+                  <div id="customSkins" class="skin-grid" role="group" aria-label="我的皮肤">
+                    <button type="button" id="addSkin" class="skin-choice">
+                      <span class="skin-swatch">
+                        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+                      </span>
+                      添加皮肤
+                    </button>
+                  </div>
+                  <input type="file" id="skinFile" accept="image/jpeg,image/png,image/webp" hidden />
+                  <p>支持 JPG、PNG、WebP，最大 10 MB；大图会在本机缩小。</p>
+                </div>
+                <div class="skin-preview" role="img" aria-label="背景预览">
+                  <div class="skin-surface" id="skinPreview"></div>
+                  <div class="preview-window"><i></i><div><i></i><i></i><i></i></div></div>
+                  <span>预览</span>
+                </div>
+              </div>
+              <div class="skin-adjustments">
+                <label class="skin-range">
+                  <span>背景强度 <output id="strengthValue" for="skinStrength">55%</output></span>
+                  <input id="skinStrength" type="range" min="0" max="100" value="55" aria-label="背景强度" />
+                </label>
+                <label class="skin-range">
+                  <span>模糊 <output id="blurValue" for="skinBlur">0 像素</output></span>
+                  <input id="skinBlur" type="range" min="0" max="20" value="0" aria-label="模糊" />
+                </label>
+                <label class="skin-position">
+                  图片位置
+                  <span class="position-field">
+                    <select id="skinPosition" aria-label="图片位置">
+                      <option value="center">居中</option>
+                      <option value="top">顶部</option>
+                      <option value="bottom">底部</option>
+                    </select>
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.3333" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 10 4 4 4-4"/></svg>
+                  </span>
+                </label>
+              </div>
+              <p>修改立即生效，每张皮肤的图片和参数在本机单独保存，图片不会上传。恢复默认不会删除我的皮肤。</p>
+              <div class="skin-actions">
+                <span id="skinStatus" role="status"></span>
+                <button id="resetSkin" type="button" class="skin-button">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 14-5-5 5-5M4 9h11a6 6 0 0 1 0 12h-3"/></svg>
+                  恢复默认
+                </button>
+              </div>
+            </fieldset>
+            <div class="skin-error" role="alert" tabindex="-1" hidden>
+              <span id="skinError"></span>
+              <button id="retrySkin" class="skin-button" type="button">重试</button>
+            </div>
+            <dialog id="skinDialog" aria-labelledby="skinDialogTitle">
+              <form method="dialog">
+                <h3 id="skinDialogTitle"></h3>
+                <label>皮肤名称<input id="skinName" type="text" maxlength="80" required /></label>
+                <p id="skinDeleteMessage"></p>
+                <div class="skin-actions">
+                  <button type="button" class="skin-button" id="cancelSkinEdit">取消</button>
+                  <button type="submit" class="skin-button" id="confirmSkinEdit"></button>
+                </div>
+              </form>
+            </dialog>
+          </section>
+        </section>
+
+        <nav class="pagination-container" id="cardPagination" aria-label="列表分页" hidden>
+          <span class="pagination-info" id="pageRange" role="status"></span>
+          <div class="pagination-controls">
+            <label class="page-size">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M3 15h18"/></svg>
+              <select id="pageSize" aria-label="每页条数"></select>
+            </label>
+            <div class="pagination-buttons">
+              <button type="button" id="prevPage" aria-label="上一页" title="上一页">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>
+                <span>上一页</span>
+              </button>
+              <span id="pageNumber" class="pagination-page"></span>
+              <button type="button" id="nextPage" aria-label="下一页" title="下一页">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                <span>下一页</span>
+              </button>
+            </div>
+          </div>
+        </nav>
       </div>
     </main>
   </div>
@@ -260,5 +375,6 @@
   <div class="toast-stack" id="toastStack"></div>
 
   <script src="app.js"></script>
+  <script src="background.js"></script>
 </body>
 </html>

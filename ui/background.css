@@ -1,0 +1,332 @@
+/* Cockpit Tools v1.6.4：参考 appBackground.ts、AppBackground.css 和 AppBackgroundSettings.css。
+   窗口、预览和色块共用底色、图片或渐变及深色遮罩，滤镜只作用在图片上。 */
+#windowBackground {
+  position: fixed;
+  z-index: -1;
+}
+
+.skin-surface {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--ct-canvas);
+}
+
+.skin-surface::before,
+.skin-surface::after {
+  content: "";
+  position: absolute;
+}
+
+.skin-surface::before {
+  inset: -24px;
+  background-image: var(--skin-image, none);
+  background-size: cover;
+  background-position: center var(--skin-position, center);
+  background-repeat: no-repeat;
+  opacity: var(--skin-strength, .85);
+  filter: blur(var(--skin-blur, 0px));
+}
+
+.skin-surface::after {
+  inset: 0;
+  background: var(--ct-shade);
+}
+
+.skin-surface[data-preset="mist"] {
+  --skin-image: radial-gradient(ellipse at 10% 5%, #86c5dc, transparent 65%),
+                linear-gradient(130deg, #dfeaf5, #9bafe5 65%, #d0d9ed);
+}
+.skin-surface[data-preset="forest"] {
+  --skin-image: radial-gradient(ellipse at 85% 15%, #b4d8ad, transparent 60%),
+                linear-gradient(135deg, #9ecdbf, #3d857b 70%, #284d55);
+}
+.skin-surface[data-preset="dusk"] {
+  --skin-image: radial-gradient(ellipse at 15% 10%, #edc2da, transparent 60%),
+                linear-gradient(140deg, #bdb4e5, #8c88c4 60%, #4b688b);
+}
+.skin-surface[data-preset="sand"] {
+  --skin-image: radial-gradient(ellipse at 85% 5%, #fae5b5, transparent 60%),
+                linear-gradient(130deg, #ecdbcb, #d4ac8c 65%, #a98c87);
+}
+
+.background-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  width: 100%;
+  gap: 16px;
+  padding: 20px;
+  margin-bottom: 24px;
+  border-radius: 18px;
+  background: var(--ct-panel);
+  border: 1px solid var(--ct-line);
+  box-shadow: var(--ct-shadow);
+  font: 12px/1.6 var(--ct-font);
+  color: var(--text-secondary);
+}
+
+.background-panel [hidden] { display: none; }
+.background-panel :is(h3, h4, output) { color: var(--text-primary); }
+.background-panel h3 { font-size: 15px; margin-bottom: 6px; }
+.background-panel h4 { font-size: 12px; font-weight: 600; }
+.background-panel fieldset { display: grid; gap: 16px; min-width: 0; border: 0; }
+.background-panel :is(input, select, button):focus-visible { outline: 2px solid var(--ct-primary); outline-offset: 3px; }
+.background-panel button { appearance: none; cursor: pointer; font: inherit; line-height: 1.4; color: inherit; }
+.background-panel button:disabled { cursor: not-allowed; opacity: .45; }
+
+.skin-layout {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  align-items: start;
+  gap: 20px;
+}
+
+.skin-choices { display: grid; min-width: 0; gap: 12px; }
+.skin-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+.skin-choice {
+  display: grid;
+  min-width: 0;
+  width: 100%;
+  padding: 5px 5px 7px;
+  gap: 5px;
+  border: 1px solid var(--ct-border);
+  border-radius: 10px;
+  background: var(--ct-card);
+}
+
+#addSkin { border-style: dashed; }
+.skin-choice:hover:enabled {
+  color: var(--text-primary);
+  border-color: var(--ct-primary);
+  background: var(--ct-hover);
+}
+.background-panel .skin-choice[aria-pressed="true"] {
+  color: var(--ct-primary);
+  border-color: var(--ct-primary);
+  box-shadow: 0 0 0 1px var(--ct-primary);
+}
+
+.skin-swatch {
+  display: grid;
+  place-items: center;
+  position: relative;
+  height: 40px;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+#customSkins .skin-swatch { height: 56px; }
+#addSkin:hover svg { color: var(--ct-primary); }
+.user-skin { position: relative; min-width: 0; }
+.user-skin .skin-choice { grid-template-columns: minmax(0, 1fr); }
+.user-skin [aria-pressed="true"] .skin-swatch::after {
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  content: "✓";
+  color: var(--ct-card);
+  background: var(--ct-primary);
+  border-radius: 50%;
+  width: 18px;
+  line-height: 18px;
+}
+.skin-name {
+  text-align: left;
+  padding-right: 22px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.skin-preview {
+  position: relative;
+  min-height: 190px;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 1px solid var(--ct-border);
+}
+.skin-preview > span {
+  position: absolute;
+  bottom: 10px;
+  right: 10px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--ct-card);
+  font-size: 11px;
+}
+.preview-window { position: absolute; inset: 24px 24px 44px; display: flex; gap: 14px; }
+.preview-window i { border: 1px solid var(--ct-border); border-radius: 7px; background: var(--ct-card); }
+.preview-window > i { width: 22px; border-radius: 10px; }
+.preview-window > div { flex: 1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; padding-top: 26px; }
+
+.skin-adjustments {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(100px, .65fr);
+  gap: 18px;
+  align-items: end;
+}
+.skin-range { display: grid; min-width: 0; gap: 10px; }
+.skin-range span { display: flex; justify-content: space-between; gap: 8px; }
+.skin-range output { font-variant-numeric: tabular-nums; }
+.skin-range input {
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  margin: 6px 0;
+  border: 1px solid var(--ct-border);
+  border-radius: 8px;
+  background: var(--ct-control);
+  cursor: pointer;
+}
+.skin-range input::-webkit-slider-thumb {
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: var(--ct-primary);
+  border: 2px solid var(--ct-card);
+  box-shadow: 0 0 0 1px var(--ct-primary);
+}
+.skin-range input:disabled { opacity: .4; cursor: not-allowed; }
+.skin-position { display: grid; gap: 7px; min-width: 0; position: relative; }
+.position-field { display: grid; position: relative; }
+.position-field:has(:disabled) { opacity: .6; }
+.skin-position select {
+  appearance: none;
+  border: 1px solid rgba(148,163,184,.18);
+  border-radius: 14px;
+  min-height: 46px;
+  padding: 0 42px 0 16px;
+  font: 600 14px/1.6 var(--ct-font);
+  letter-spacing: -.01em;
+  cursor: pointer;
+  color: var(--text-primary);
+  background: linear-gradient(rgba(15,23,42,.96), rgba(30,41,59,.94)), var(--ct-panel);
+  box-shadow: 0 1px 2px rgba(2,6,23,.4), inset 0 1px rgba(255,255,255,.03);
+}
+.skin-position svg {
+  position: absolute;
+  right: 15px;
+  bottom: 11px;
+  border-radius: 50%;
+  color: var(--ct-primary);
+  background: color-mix(in srgb, var(--ct-primary) 18%, transparent);
+  pointer-events: none;
+}
+.skin-position select:disabled { cursor: not-allowed; opacity: 1; }
+.skin-position select:hover:enabled { border-color: color-mix(in srgb, var(--ct-primary) 45%, transparent); }
+.skin-position select:open + svg {
+  background: color-mix(in srgb, var(--ct-primary) 16%, transparent);
+  transform: rotate(180deg);
+}
+
+/* 新版 WebView2 支持可定制选择器，旧版继续用系统菜单和键盘交互。 */
+@supports (appearance: base-select) {
+  .skin-position select, .skin-position select::picker(select) { appearance: base-select; }
+  .skin-position select::picker-icon { display: none; }
+  .skin-position select { display: flex; align-items: center; }
+  .skin-position select::picker(select) {
+    margin-block: 6px;
+    border-radius: 16px;
+    padding: 8px;
+    border: 1px solid rgba(148,163,184,.14);
+    backdrop-filter: blur(14px);
+    background: rgba(15,23,42,.96);
+    box-shadow: 0 24px 48px -24px rgba(2,6,23,.7), 0 10px 18px -12px rgba(2,6,23,.5);
+  }
+  .skin-position option {
+    display: flex;
+    min-height: 42px;
+    padding: 0 12px;
+    align-items: center;
+    border-radius: 12px;
+    color: var(--text-primary);
+    font: 600 13px var(--ct-font);
+  }
+  .skin-position option::checkmark { order: 1; margin-left: auto; color: var(--ct-primary); }
+  .skin-position option:hover { background: color-mix(in srgb, var(--ct-primary) 16%, transparent); }
+  .skin-position option:checked {
+    background: linear-gradient(135deg, color-mix(in srgb, var(--ct-primary) 22%, transparent), color-mix(in srgb, var(--ct-primary) 12%, transparent));
+  }
+}
+
+.skin-actions, .skin-error { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.skin-actions { justify-content: flex-end; }
+.skin-error { color: var(--danger); }
+.background-panel .skin-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 16px;
+  border: 1px solid var(--ct-border);
+  border-radius: 12px;
+  background: var(--ct-panel);
+  box-shadow: var(--ct-shadow);
+  font-size: 14px;
+  font-weight: 500;
+}
+.skin-button:hover:enabled { background: var(--ct-control); color: var(--text-primary); }
+.skin-button.skin-more {
+  position: absolute;
+  bottom: 6px;
+  right: 4px;
+  padding: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+}
+.skin-menu {
+  position: absolute;
+  z-index: 2;
+  top: calc(100% + 4px);
+  right: 0;
+  width: max-content;
+  display: grid;
+  gap: 4px;
+  padding: 5px;
+  border: 1px solid var(--ct-border);
+  border-radius: 8px;
+  background: var(--ct-card);
+  box-shadow: 0 6px 20px rgb(0 0 0 / 15%);
+}
+.user-skin:nth-child(3n+1) .skin-menu { left: 0; right: auto; }
+.skin-menu .skin-button { font-size: 12px; padding: 6px 12px; justify-content: start; }
+#skinDialog {
+  margin: auto;
+  background: var(--ct-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--ct-border);
+  border-radius: 18px;
+  width: min(440px, 100vw - 32px);
+  padding: 20px;
+  overflow-wrap: anywhere;
+}
+#skinDialog::backdrop { background: rgb(0 0 0 / 50%); }
+#skinDialog form { display: grid; gap: 14px; }
+#skinName {
+  margin-top: 8px;
+  width: 100%;
+  color: inherit;
+  font: inherit;
+  padding: 6px;
+  border-radius: 5px;
+  background: var(--ct-control);
+  border: 1px solid var(--ct-border);
+}
+#confirmSkinEdit { background: var(--ct-primary); color: #fff; }
+#confirmSkinEdit.danger { background: #ef4444; }
+
+@media (max-width: 720px) {
+  .skin-layout { grid-template-columns: 1fr; }
+  .skin-adjustments { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .skin-position { grid-column: 1 / -1; }
+}

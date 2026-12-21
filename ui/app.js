@@ -31,13 +31,18 @@ const TAB_META = {
     showSearch: true,
     showViewMode: false,
   },
+  settings: {
+    title: "设置",
+    subtitle: "通用",
+    showSearch: false,
+    showViewMode: false,
+  },
 };
 
 const uiState = {
   tab: "overview",
   viewMode: localStorage.getItem("cg_view_mode") || "grid",
   privacyMode: localStorage.getItem("cg_privacy") === "1",
-  theme: localStorage.getItem("cg_theme") || "dark",
   search: "",
   snapshot: null,
   confirmAction: null,
@@ -65,14 +70,36 @@ function showToast(message, kind = "ok") {
   }, 2800);
 }
 
-async function copyText(text) {
+const copyResets = new WeakMap();
+
+async function copyText(text, button) {
   if (!text || text === "-" || text.startsWith("<")) return;
+  // 每个按钮独立计时，连续点击时只响应最后一次写入的结果。
+  let timer;
+  function reset() {
+    clearTimeout(timer);
+    button.classList.remove("copied");
+    button.setAttribute("aria-label", "复制");
+    copyResets.delete(button);
+  }
+  if (button) {
+    copyResets.get(button)?.();
+    copyResets.set(button, reset);
+  }
+
   try {
     await navigator.clipboard.writeText(text);
-    showToast("已复制到剪贴板");
   } catch {
+    if (button && copyResets.get(button) !== reset) return;
+    if (button) reset();
     showToast("复制失败，请手动选中复制", "err");
+    return;
   }
+  if (!button) return showToast("已复制到剪贴板");
+  if (copyResets.get(button) !== reset) return;
+  button.classList.add("copied");
+  button.setAttribute("aria-label", "已复制");
+  timer = setTimeout(reset, 2000);
 }
 
 function pickDisplayEmail(email, masked) {
@@ -82,15 +109,12 @@ function pickDisplayEmail(email, masked) {
   return email || masked || "未知邮箱";
 }
 
-function applyThemeAndPrefs() {
-  document.documentElement.setAttribute("data-theme", uiState.theme);
-  $("themeLabel").textContent = uiState.theme === "dark" ? "暗黑" : "浅色";
-
+function applyDisplayPrefs() {
   $("btnTogglePrivacy").classList.toggle("active", uiState.privacyMode);
   $("privacyLabel").textContent = uiState.privacyMode ? "隐私打码" : "完整邮箱";
 
   document.querySelectorAll("#viewModeGroup .seg-btn").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === uiState.viewMode);
+    btn.setAttribute("aria-pressed", String(btn.dataset.view === uiState.viewMode));
   });
   const container = $("accountsContainer");
   if (container) {
@@ -117,8 +141,11 @@ function switchTab(tabName) {
   }
   uiState.tab = tabName;
 
-  document.querySelectorAll(".nav-item").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabName);
+  document.querySelectorAll(".sidebar [data-tab]").forEach((btn) => {
+    const active = btn.dataset.tab === tabName;
+    btn.classList.toggle("active", active);
+    if (active) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `panel-${tabName}`);
@@ -174,7 +201,7 @@ function renderSnapshot(previous) {
 
 function renderTab(previous) {
   const snap = uiState.snapshot;
-  if (!snap) return;
+  if (!snap || uiState.tab === "settings") return;
   if (uiState.tab === "accounts") {
     if (snap.accounts !== previous?.accounts) renderAccounts(snap.accounts);
     return;
@@ -335,6 +362,57 @@ class CardList {
 function clearCards() {
   activeList?.destroy();
   activeList = null;
+  $("cardPagination").hidden = true;
+}
+
+// 两个列表各自记住每页条数。页码仅在本次打开期间保留。
+const PAGE_SIZES = [20, 50, 100];
+const cardPages = {};
+for (const tab of ["accounts", "retired"]) {
+  const key = "cg_" + tab + "_page_size";
+  const saved = Number(localStorage.getItem(key));
+  cardPages[tab] = { key, page: 1, size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0] };
+}
+
+function pageBounds(total, requested, size) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  const page = Math.min(pages, Math.max(1, requested));
+  const start = (page - 1) * size;
+  return { page, pages, start, end: Math.min(start + size, total) };
+}
+
+function changeCardPage(delta, size) {
+  const state = cardPages[uiState.tab];
+  if (!state) return;
+  if (size !== undefined) {
+    if (!PAGE_SIZES.includes(size)) return;
+    // 让原来页首的记录留在新的一页中。
+    state.page = Math.floor((state.page - 1) * state.size / size) + 1;
+    state.size = size;
+    localStorage.setItem(state.key, String(size));
+  } else {
+    state.page += delta;
+  }
+  document.querySelector(".content-scroll").scrollTop = 0;
+  renderTab();
+}
+
+function paginateCards(items) {
+  const state = cardPages[uiState.tab];
+  const { page, pages, start, end } = pageBounds(items.length, state.page, state.size);
+  // 后台刷新使末页消失时，直接显示最后一个有效页。
+  if (page !== state.page) document.querySelector(".content-scroll").scrollTop = 0;
+  state.page = page;
+  $("cardPagination").hidden = !items.length;
+  if (!items.length) return [];
+
+  const range = `显示 ${start + 1} - ${end} 条，共 ${items.length} 条`;
+  $("pageRange").textContent = $("pageRange").title = range;
+  $("pageNumber").textContent = `第 ${page} / ${pages} 页`;
+  $("pageSize").value = String(state.size);
+  $("prevPage").disabled = page === 1;
+  $("nextPage").disabled = page === pages;
+  return items.slice(start, end);
 }
 
 function renderCards(items, box, markup, empty) {
@@ -344,13 +422,14 @@ function renderCards(items, box, markup, empty) {
     (item.accountKey || "").toLowerCase().includes(q) ||
     (item.installationId || "").toLowerCase().includes(q)
   ) : items;
-  if (!filtered.length) {
+  const pageItems = paginateCards(filtered);
+  if (!pageItems.length) {
     clearCards();
     box.innerHTML = empty;
     return;
   }
   if (!activeList) activeList = new CardList(box, markup);
-  activeList.update(filtered);
+  activeList.update(pageItems);
 }
 
 function renderAccounts(accounts) {
@@ -361,6 +440,21 @@ function renderAccounts(accounts) {
       </div>
     `);
 }
+
+const retiredFingerprintIcon = `
+  <svg class="retired-fingerprint" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+       stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+    <path d="M3 13.8v-2.3a9 9 0 0 1 18 0M20.8 14.6l-.5 2.5"/>
+    <path d="M4.6 17.6c1.6-2.1 1.5-4.1 1.5-6.1a5.9 5.9 0 0 1 11.8 0c0 3.1-.5 6-1.5 8.6"/>
+    <path d="M7.2 20.3c1.5-2.4 2-5.2 2-8.8a2.8 2.8 0 0 1 5.6 0c0 3.7-.6 7.1-1.9 10"/>
+    <path d="M12 11.5c0 3.8-.7 7-2.1 10.1"/>
+  </svg>`;
+
+const trashIcon = `
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3 6h18M9 6V4a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M5 6v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6M10 10v8M14 10v8"/>
+  </svg>`;
 
 function accountsMarkup(acc) {
   const emailDisplay = pickDisplayEmail(acc.email, acc.maskedEmail);
@@ -382,7 +476,7 @@ function accountsMarkup(acc) {
           <span class="meta-k">installation_id</span>
           <div class="kv-copy-wrap">
             <span class="meta-v mono">${escapeHtml(acc.installationId)}</span>
-            <button class="copy-btn" data-copy-raw="${escapeHtml(acc.installationId)}">复制</button>
+            <button type="button" class="copy-btn" aria-label="复制" data-copy-raw="${escapeHtml(acc.installationId)}"></button>
           </div>
         </div>
         <div class="meta-line">
@@ -393,8 +487,9 @@ function accountsMarkup(acc) {
 
       <div class="account-foot">
         <span class="account-time">${acc.isOnline ? "正在 Codex App 中使用" : `归档于 ${escapeHtml(acc.archivedAt)}`}</span>
-        <button class="btn btn-danger-ghost" data-retire-key="${escapeHtml(acc.accountKey)}" data-retire-email="${escapeHtml(emailDisplay)}" data-retire-online="${acc.isOnline ? "1" : "0"}">
-          作废旧指纹
+        <button type="button" class="btn card-remove" aria-label="作废旧指纹"
+          data-retire-key="${escapeHtml(acc.accountKey)}" data-retire-email="${escapeHtml(emailDisplay)}" data-retire-online="${acc.isOnline ? "1" : "0"}">
+          ${retiredFingerprintIcon}
         </button>
       </div>
     </div>
@@ -433,7 +528,9 @@ function retiredMarkup(r) {
       </div>
       <div class="account-foot">
         <span class="account-time">作废于 ${escapeHtml(r.retiredAt)}</span>
-        <button class="btn btn-ghost-sm" data-delete-retired="${escapeHtml(r.folderName)}">彻底删除备份</button>
+        <button type="button" class="btn card-remove" aria-label="彻底删除备份" data-delete-retired="${escapeHtml(r.folderName)}">
+          ${trashIcon}
+        </button>
       </div>
     </div>
   `;
@@ -518,23 +615,18 @@ async function fetchSnapshot(silent = true) {
 
 function bindEvents() {
   // 侧边栏导航与折叠
-  document.querySelectorAll(".nav-item").forEach((btn) => {
+  document.querySelectorAll(".sidebar [data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
   $("btnToggleSidebar").addEventListener("click", () => {
     $("appShell").classList.toggle("collapsed");
   });
 
-  // 主题与隐私切换
-  $("btnToggleTheme").addEventListener("click", () => {
-    uiState.theme = uiState.theme === "dark" ? "light" : "dark";
-    localStorage.setItem("cg_theme", uiState.theme);
-    applyThemeAndPrefs();
-  });
+  // 隐私切换
   $("btnTogglePrivacy").addEventListener("click", () => {
     uiState.privacyMode = !uiState.privacyMode;
     localStorage.setItem("cg_privacy", uiState.privacyMode ? "1" : "0");
-    applyThemeAndPrefs();
+    applyDisplayPrefs();
     if (uiState.tab !== "logs") renderTab();
   });
 
@@ -543,7 +635,7 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       uiState.viewMode = btn.dataset.view;
       localStorage.setItem("cg_view_mode", uiState.viewMode);
-      applyThemeAndPrefs();
+      applyDisplayPrefs();
       renderTab();
     });
   });
@@ -551,9 +643,15 @@ function bindEvents() {
   // 搜索框
   $("searchInput").addEventListener("input", (e) => {
     uiState.search = e.target.value;
+    for (const state of Object.values(cardPages)) state.page = 1;
     document.querySelector(".content-scroll").scrollTop = 0;
     renderTab();
   });
+
+  for (const size of PAGE_SIZES) $("pageSize").add(new Option(size + " 条/页", String(size)));
+  $("pageSize").addEventListener("change", e => changeCardPage(0, Number(e.target.value)));
+  $("prevPage").addEventListener("click", () => changeCardPage(-1));
+  $("nextPage").addEventListener("click", () => changeCardPage(1));
 
   // 守护启停
   $("btnToggleWatcher").addEventListener("click", async () => {
@@ -623,12 +721,12 @@ function bindEvents() {
     const copyTargetBtn = e.target.closest("[data-copy-target]");
     if (copyTargetBtn) {
       const targetEl = $(copyTargetBtn.dataset.copyTarget);
-      if (targetEl) copyText(targetEl.textContent);
+      if (targetEl) copyText(targetEl.textContent, copyTargetBtn);
       return;
     }
     const copyRawBtn = e.target.closest("[data-copy-raw]");
     if (copyRawBtn) {
-      copyText(copyRawBtn.dataset.copyRaw);
+      copyText(copyRawBtn.dataset.copyRaw, copyRawBtn);
       return;
     }
     const retireBtn = e.target.closest("[data-retire-key]");
@@ -708,7 +806,7 @@ function syncVisibility() {
 }
 
 async function initApp() {
-  applyThemeAndPrefs();
+  applyDisplayPrefs();
   bindEvents();
   document.addEventListener("visibilitychange", syncVisibility);
   // 静默启动也准备好首屏，之后仅在可见时轮询。

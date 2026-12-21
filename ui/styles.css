@@ -1,8 +1,10 @@
 /* ==========================================================================
-   Codex Guard · 仿 Cockpit Tools 风格深空曜石 / 极简浅色双主题设计系统
+   Codex Guard · Cockpit Tools 深色界面
    ========================================================================== */
 
 :root {
+  color-scheme: dark;
+  --ct-font: "Inter", "Segoe UI", sans-serif;
   --font-sans: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", monospace;
   --radius-sm: 8px;
@@ -10,11 +12,25 @@
   --radius-lg: 16px;
   --sidebar-w: 232px;
   --transition: 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
 
-html[data-theme="dark"] {
-  --bg-canvas: #090d16;
-  --bg-sidebar: #0d1320;
+  /* Cockpit Tools v1.6.4 / src/styles/base.css，独立于仪表盘和日志面板。 */
+  --ct-canvas: #0f172a;
+  --ct-panel: #1e293b;
+  --ct-card: rgba(30, 41, 59, .85);
+  --ct-control: #334155;
+  --ct-hover: rgba(255, 255, 255, .08);
+  --ct-border: rgba(255, 255, 255, .12);
+  --ct-line: rgba(255, 255, 255, .06);
+  --ct-border-hover: rgba(255, 255, 255, .24);
+  --ct-shadow: 0 2px 6px rgba(0, 0, 0, .25);
+  --ct-primary: #3b82f6;
+  --ct-ring: rgba(59, 130, 246, .15);
+  --ct-muted: #64748b;
+  --ct-shade: rgba(3, 7, 18, .5);
+  --ct-default:
+    radial-gradient(circle at 12% 10%, rgba(59,130,246,.15), transparent 45%),
+    radial-gradient(circle at 90% 5%, rgba(20,184,166,.12), transparent 40%),
+    linear-gradient(180deg, #0f172a 0%, #1e293b 100%);
   --bg-surface: #111928;
   --bg-surface-hover: #172236;
   --bg-elevated: #1b273d;
@@ -36,34 +52,6 @@ html[data-theme="dark"] {
   --danger-soft: rgba(239, 68, 68, 0.13);
   --danger-border: rgba(239, 68, 68, 0.34);
   --shadow-card: 0 8px 28px rgba(0, 0, 0, 0.32);
-  --ambient-glow: radial-gradient(760px 280px at 65% -12%, rgba(16, 185, 129, 0.11), transparent 70%);
-}
-
-html[data-theme="light"] {
-  --bg-canvas: #f4f6fb;
-  --bg-sidebar: #ffffff;
-  --bg-surface: #ffffff;
-  --bg-surface-hover: #f8fafc;
-  --bg-elevated: #f1f5f9;
-  --bg-input: #f8fafc;
-  --border-subtle: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.18);
-  --text-primary: #0f172a;
-  --text-secondary: #475569;
-  --text-muted: #64748b;
-  --accent: #059669;
-  --accent-bright: #10b981;
-  --accent-soft: rgba(5, 150, 105, 0.1);
-  --accent-border: rgba(5, 150, 105, 0.34);
-  --info: #0284c7;
-  --info-soft: rgba(2, 132, 199, 0.1);
-  --amber: #d97706;
-  --amber-soft: rgba(217, 119, 6, 0.12);
-  --danger: #dc2626;
-  --danger-soft: rgba(220, 38, 38, 0.1);
-  --danger-border: rgba(220, 38, 38, 0.3);
-  --shadow-card: 0 4px 16px rgba(15, 23, 42, 0.06);
-  --ambient-glow: radial-gradient(760px 280px at 65% -12%, rgba(16, 185, 129, 0.08), transparent 70%);
 }
 
 * {
@@ -79,10 +67,11 @@ html, body {
   font-family: var(--font-sans);
   font-size: 13.5px;
   color: var(--text-primary);
-  background: var(--bg-canvas);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
+
+body { background: var(--ct-default); }
 
 code, .mono {
   font-family: var(--font-mono);
@@ -99,8 +88,11 @@ code, .mono {
   display: flex;
   width: 100%;
   height: 100%;
-  background: var(--bg-canvas);
-  background-image: var(--ambient-glow);
+  overflow: hidden;
+}
+
+.app-shell:has(> #windowBackground:not([hidden])) {
+  isolation: isolate;
 }
 
 /* 左侧经典侧边栏 */
@@ -109,8 +101,8 @@ code, .mono {
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border-subtle);
+  border-right: 1px solid var(--ct-line);
+  box-shadow: 10px 0 28px -20px rgba(15,23,42,.35), inset 0 1px rgba(255,255,255,.55);
   padding: 14px 12px;
   transition: width var(--transition);
 }
@@ -400,6 +392,19 @@ code, .mono {
   flex-shrink: 0;
 }
 
+/* 小窗口下将整排操作放到标题下方，避免挤成竖排并遮住首行卡片。 */
+.main-area:has(:is(#panel-accounts, #panel-retired).active) .topbar {
+  flex-wrap: wrap;
+}
+
+.main-area:has(:is(#panel-accounts, #panel-retired).active) .topbar-title-group {
+  flex: 1 0 200px;
+}
+
+#windowBackground:not([hidden]) ~ .main-area .page-subtitle {
+  color: var(--text-secondary);
+}
+
 .search-box {
   display: flex;
   align-items: center;
@@ -437,28 +442,47 @@ code, .mono {
 
 .segmented {
   display: flex;
+  gap: 4px;
+  height: 36px;
   padding: 2px;
-  border-radius: 9px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
+  border-radius: 10px;
+  border: 1px solid var(--ct-border);
+  background: var(--ct-control);
 }
 
 .seg-btn {
-  padding: 5px 10px;
-  border-radius: 7px;
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
   border: none;
   background: transparent;
-  color: var(--text-secondary);
-  font-family: inherit;
-  font-size: 12px;
+  color: var(--ct-muted);
   cursor: pointer;
-  transition: all var(--transition);
+  transition: all .3s cubic-bezier(.4, 0, .2, 1);
 }
 
-.seg-btn.active {
-  background: var(--bg-elevated);
+.seg-btn svg {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.seg-btn:is(:hover, :focus-visible) {
+  background: rgba(255, 255, 255, .5);
   color: var(--text-primary);
-  font-weight: 600;
+}
+
+.seg-btn[aria-pressed="true"] {
+  background: linear-gradient(135deg, #1d4ed8, #0ea5a5);
+  color: #fff;
+  box-shadow: 0 6px 14px rgba(29, 78, 216, .3);
 }
 
 /* 按钮体系 */
@@ -792,21 +816,43 @@ code, .mono {
 }
 
 .copy-btn {
-  padding: 2px 8px;
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-elevated);
+  border: 0;
+  background: var(--ct-control);
   color: var(--text-secondary);
-  font-family: inherit;
-  font-size: 11px;
   cursor: pointer;
-  flex-shrink: 0;
-  transition: all var(--transition);
+  transition: background .15s, color .15s;
 }
 
-.copy-btn:hover {
-  border-color: var(--accent-border);
-  color: var(--accent-bright);
+.copy-btn::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'><rect x='8' y='8' width='13' height='13' rx='2'/><path d='M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1'/></svg>") center / contain no-repeat;
+}
+
+.copy-btn:is(:hover, :focus-visible) {
+  background: var(--ct-hover);
+  color: var(--text-primary);
+}
+
+.copy-btn.copied {
+  color: #22c55e;
+  background: rgba(34, 197, 94, .14);
+}
+
+.copy-btn.copied::before {
+  width: 16px;
+  height: 16px;
+  mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='m4 12 5 5L20 6'/></svg>");
 }
 
 .card-actions {
@@ -892,8 +938,8 @@ code, .mono {
 
 .accounts-container.grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+  gap: 16px;
 }
 
 .accounts-container.list {
@@ -902,27 +948,129 @@ code, .mono {
   gap: 10px;
 }
 
-.account-card {
-  min-width: 0;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: 15px 16px;
-  box-shadow: var(--shadow-card);
-  transition: transform var(--transition), border-color var(--transition);
+/* Cockpit Tools v1.6.4 的分页栏位于列表末尾，不参与卡片行高与列数计算。 */
+.pagination-container:not([hidden]) {
   display: flex;
-  flex-direction: column;
-  gap: 11px;
+  align-items: center;
+  justify-content: space-between;
+  container: card-pages / inline-size;
+  position: relative;
+  margin-top: 20px;
+  padding: 10px 4px 2px;
+  gap: 14px 24px;
+  font: 500 12px/1.6 var(--ct-font);
+  color: var(--text-secondary);
 }
 
-.account-card:hover {
-  border-color: var(--border-strong);
-  transform: translateY(-1px);
+.pagination-container::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(15,23,42,.08) 10% 90%, transparent);
+}
+
+.pagination-info {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  letter-spacing: .01em;
+}
+
+.pagination-controls, .pagination-buttons {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 14px;
+  white-space: nowrap;
+}
+
+.pagination-buttons { gap: 6px; }
+.pagination-page { min-width: 88px; text-align: center; font: 600 12px/1.6 var(--font-mono); }
+
+.pagination-buttons button, .page-size select {
+  appearance: none;
+  font-size: 12px;
+  font-weight: 600;
+  color: inherit;
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+  transition: color .2s, background .2s, border-color .2s;
+}
+
+.pagination-buttons button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+}
+
+.pagination-buttons button:disabled { cursor: not-allowed; opacity: .42; }
+.pagination-buttons svg { display: none; }
+.pagination-buttons button:hover:enabled {
+  background: rgba(15,23,42,.5);
+  border-color: rgba(148,163,184,.14);
+  color: var(--text-primary);
+}
+.pagination-controls :focus-visible { outline: 2px solid var(--ct-primary); outline-offset: 2px; }
+
+.page-size { position: relative; display: flex; }
+.page-size svg {
+  position: absolute;
+  top: 10px;
+  left: 13px;
+  color: rgba(96,165,250,.9);
+  pointer-events: none;
+}
+.page-size select {
+  min-width: 108px;
+  height: 34px;
+  padding: 0 12px 0 32px;
+  border-radius: 999px;
+  background: rgba(15,23,42,.58);
+  border-color: rgba(96,165,250,.26);
+  color: rgba(226,232,240,.88);
+}
+.page-size select:is(:hover, :focus-visible) {
+  background: linear-gradient(135deg, rgba(37,99,235,.24), rgba(20,184,166,.12));
+  border-color: rgba(96,165,250,.44);
+  color: rgba(248,250,252,.96);
+}
+.page-size option { color: var(--text-primary); background: var(--ct-panel); }
+
+@container card-pages (max-width: 520px) {
+  .pagination-buttons button { padding-inline: 7px; }
+  .pagination-buttons span:not(.pagination-page) { display: none; }
+  .pagination-buttons svg { display: block; }
+  .page-size select { min-width: 74px; padding-inline: 8px; }
+  .page-size svg { display: none; }
+}
+
+/* v1.6.4 AccountAppearance.css 的 modern 规则优先于旧版 Codex 卡片。 */
+.account-card {
+  min-width: 0;
+  font-family: var(--ct-font);
+  line-height: 1.6;
+  background: var(--ct-card);
+  border: 1px solid var(--ct-border);
+  border-radius: var(--radius-md);
+  padding: 16px 14px 12px;
+  box-shadow: var(--ct-shadow);
+  transition: border-color .2s ease, box-shadow .2s ease;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.account-card:not(.online):hover {
+  border-color: var(--ct-border-hover);
 }
 
 .account-card.online {
-  border-color: var(--accent-border);
-  box-shadow: 0 0 0 1px rgba(16, 185, 129, 0.16), var(--shadow-card);
+  border-color: var(--ct-primary);
+  box-shadow: 0 0 0 2px var(--ct-ring);
 }
 
 .account-top {
@@ -940,14 +1088,26 @@ code, .mono {
   min-width: 0;
 }
 
-/* 保持在线与归档卡片的行高一致，滚动留白按实测行高计算。 */
+/* 不同状态保持等高，供长列表按首行实测高度计算滚动范围。 */
+.account-subrow .status-chip {
+  flex: none;
+  padding: 3px 10px;
+  border: 0;
+}
+
+.account-subrow .status-chip.ok {
+  background: #22c55e;
+  color: #fff;
+}
+
 .account-subrow .status-chip.info {
-  border: 1px solid transparent;
+  background: var(--ct-ring);
+  color: var(--ct-primary);
 }
 
 .account-email {
   font-size: 14px;
-  font-weight: 700;
+  font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
@@ -957,9 +1117,10 @@ code, .mono {
 
 .account-key-pill {
   display: inline-block;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: var(--bg-elevated);
+  padding: 2px 8px;
+  border: 1px solid var(--ct-line);
+  border-radius: 4px;
+  background: var(--ct-control);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -974,10 +1135,7 @@ code, .mono {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 10px;
-  border-radius: 9px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
 }
 
 .meta-line {
@@ -985,11 +1143,11 @@ code, .mono {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-height: 22px;
   font-size: 11.5px;
 }
 
 .meta-k {
-  color: var(--text-muted);
   flex-shrink: 0;
 }
 
@@ -1004,14 +1162,77 @@ code, .mono {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--ct-line);
 }
 
 .account-time {
-  font-size: 11.5px;
+  font-size: 11px;
+  color: var(--ct-muted);
   line-height: 15px;
   overflow-wrap: anywhere;
-  color: var(--text-muted);
+}
+
+.btn.card-remove {
+  background: var(--ct-control);
+  color: var(--text-secondary);
+  border: none;
+  border-radius: 8px;
+  transition: background .2s, color .2s;
+  position: relative;
+  flex: 0 0 32px;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.card-remove .retired-fingerprint {
+  width: 20px;
+  height: 20px;
+}
+
+.card-remove:is(:hover, :focus-visible) {
+  background: #ef4444;
+  color: #fff;
+}
+
+:is(.card-remove, .copy-btn, .seg-btn):focus-visible {
+  outline: 2px solid var(--ct-primary);
+  outline-offset: 1px;
+}
+
+:is(.card-remove, .copy-btn, .seg-btn):is(:hover, :focus-visible)::after {
+  content: attr(aria-label);
+  position: absolute;
+  z-index: 1;
+  padding: 3px 7px;
+  border: 1px solid #767676;
+  border-radius: 3px;
+  background: #fff;
+  color: #111;
+  box-shadow: 0 2px 6px rgb(0 0 0 / 20%);
+  font: 400 12px/1.4 var(--font-sans);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.seg-btn::after {
+  top: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+/* 复制提示避开要复制的文本，底部操作的提示向左展开。 */
+.copy-btn::after {
+  bottom: calc(100% + 5px);
+  right: 0;
+}
+
+.card-remove::after {
+  right: calc(100% + 6px);
+  top: 50%;
+  transform: translateY(-50%);
 }
 
 /* 空状态 */
