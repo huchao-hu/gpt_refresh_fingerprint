@@ -109,7 +109,7 @@ pub struct ActiveMeta {
 }
 
 /// 前端展示的账号房卡卡片 DTO（在线或已归档）
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountCardDto {
     pub account_key: String,
@@ -122,7 +122,7 @@ pub struct AccountCardDto {
 }
 
 /// 前端展示的已作废降智指纹 DTO（_retired 目录）
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetiredCardDto {
     pub folder_name: String,
@@ -135,7 +135,7 @@ pub struct RetiredCardDto {
 }
 
 /// 环境健康自检条目 DTO
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvCheckItem {
     pub id: String,
@@ -146,7 +146,7 @@ pub struct EnvCheckItem {
 }
 
 /// 仪表盘全量实时快照 DTO
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
     pub app_version: String,

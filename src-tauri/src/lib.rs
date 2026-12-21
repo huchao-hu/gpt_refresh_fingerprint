@@ -1,9 +1,10 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, Listener, Manager, State, WindowEvent};
 
 use gpt_refresh_core::domain::paths::GuardPaths;
 use gpt_refresh_core::infra::process::WindowsProcessController;
@@ -40,10 +41,31 @@ impl AppRuntimeState {
     }
 }
 
-/// 获取仪表盘全量实时快照
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DashboardReply {
+    snapshot_version: String,
+    #[serde(flatten)]
+    snapshot: DashboardSnapshot,
+}
+
+/// 仅用内容版本判断轮询结果是否变化，不在后端保留第二份快照。
 #[tauri::command]
-fn get_dashboard_snapshot(state: State<'_, Arc<AppRuntimeState>>) -> DashboardSnapshot {
-    state.snapshot()
+fn get_dashboard_snapshot(
+    state: State<'_, Arc<AppRuntimeState>>,
+    known_version: Option<String>,
+) -> Option<DashboardReply> {
+    let snapshot = state.snapshot();
+    let mut hasher = DefaultHasher::new();
+    snapshot.hash(&mut hasher);
+    let snapshot_version = format!("{:016x}", hasher.finish());
+    if known_version.as_ref() == Some(&snapshot_version) {
+        return None;
+    }
+    Some(DashboardReply {
+        snapshot_version,
+        snapshot,
+    })
 }
 
 /// 切换后台守护运行/暂停状态
@@ -181,6 +203,7 @@ fn open_codex_folder_cmd(
 /// 唤起并置顶主窗口
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
+        let _ = win.as_ref().show();
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
@@ -190,6 +213,19 @@ fn show_main_window(app: &AppHandle) {
 /// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与关闭缩进托盘）
 pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let mut context = tauri::generate_context!();
+    if start_minimized {
+        // 照常预加载页面，但避免先显示再隐藏主窗口。
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+        {
+            main.visible = false;
+        }
+    }
     let paths = GuardPaths::default_system();
     let engine = Arc::new(FingerprintGuardEngine::new(
         paths.clone(),
@@ -239,11 +275,16 @@ pub fn run() {
             open_codex_folder_cmd,
         ])
         .setup(move |app| {
-            // 若携带 --minimized 启动参数，则直接隐身进托盘
+            // 保持原生窗口隐藏，让 WebView2 先完成首屏绘制，避免首次唤起时才初始化图形资源。
             if start_minimized {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
+                let handle = app.handle().clone();
+                app.once("dashboard-ready", move |_| {
+                    if let Some(win) = handle.get_webview_window("main") {
+                        if matches!(win.is_visible(), Ok(false)) {
+                            let _ = win.as_ref().hide();
+                        }
+                    }
+                });
             }
 
             // 构建原生系统托盘菜单
@@ -331,10 +372,14 @@ pub fn run() {
             // 点击右上角关闭按钮默认隐藏到系统托盘，保持静默后台守护
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let _ = window.hide();
+                if window.hide().is_ok() {
+                    for view in window.webviews() {
+                        let _ = view.hide();
+                    }
+                }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("构建 Tauri 应用失败")
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {

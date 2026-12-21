@@ -27,6 +27,10 @@ pub const CODEX_PROCESS_NAMES: &[&str] = &[
 pub trait ProcessController: Send + Sync {
     /// 检测 Codex App 主进程（ChatGPT.exe）是否正在运行
     fn is_codex_running(&self) -> bool;
+    /// 面板刷新时只读取状态，默认沿用已有检测方式。
+    fn dashboard_running(&self) -> bool {
+        self.is_codex_running()
+    }
     /// 停止全部 Codex App 进程并等待文件锁释放
     fn stop_codex_processes(&self) -> Result<(), String>;
     /// 动态解析当前系统中最新安装的 OpenAI.Codex ChatGPT.exe 路径
@@ -84,6 +88,43 @@ impl WindowsProcessController {
 }
 
 impl ProcessController for WindowsProcessController {
+    #[cfg(windows)]
+    fn dashboard_running(&self) -> bool {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        // 面板轮询不再每次启动 tasklist。快照创建或遍历失败则沿用原有查询。
+        // SAFETY: 仅使用有效快照句柄，结构体大小按 Win32 要求填写，遍历结束后释放句柄。
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return self.is_codex_running();
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut ok = Process32FirstW(snapshot, &mut entry);
+            while ok != 0 {
+                if entry
+                    .szExeFile
+                    .iter()
+                    .zip(b"ChatGPT.exe\0")
+                    .all(|(&a, &b)| a == u16::from(b))
+                {
+                    break;
+                }
+                ok = Process32NextW(snapshot, &mut entry);
+            }
+            let failed = ok == 0 && GetLastError() != ERROR_NO_MORE_FILES;
+            CloseHandle(snapshot);
+            ok != 0 || (failed && self.is_codex_running())
+        }
+    }
+
     fn is_codex_running(&self) -> bool {
         let mut cmd = Command::new("tasklist");
         cmd.args(["/FI", "IMAGENAME eq ChatGPT.exe", "/NH"]);

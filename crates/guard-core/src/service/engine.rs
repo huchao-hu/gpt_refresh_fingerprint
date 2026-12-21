@@ -317,7 +317,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             watcher_running,
             singleton_conflict,
             legacy_python_pid,
-            codex_running: self.process.is_codex_running(),
+            codex_running: self.process.dashboard_running(),
             active_slot: owner.as_marker().to_string(),
             observed_auth: observed_str,
             current_email,

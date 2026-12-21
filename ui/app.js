@@ -100,6 +100,21 @@ function applyThemeAndPrefs() {
 
 function switchTab(tabName) {
   if (!TAB_META[tabName]) return;
+  // 保留数据，离开列表时释放不再可见的卡片和日志节点。
+  if (uiState.tab !== tabName) {
+    clearCards();
+    if (uiState.tab === "logs") $("logTerminal").replaceChildren();
+    const scroller = document.querySelector(".content-scroll");
+    scroller.scrollTop = 0;
+    // 只对可见滚动区做进场动画，避免把整张长列表提升为合成层。
+    scroller.getAnimations().forEach((animation) => animation.cancel());
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      scroller.animate(
+        [{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "translateY(0)" }],
+        { duration: 180, easing: "ease-out" }
+      );
+    }
+  }
   uiState.tab = tabName;
 
   document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -130,7 +145,7 @@ function closeConfirmModal() {
   uiState.confirmAction = null;
 }
 
-function renderSnapshot() {
+function renderSnapshot(previous) {
   const snap = uiState.snapshot;
   if (!snap) return;
 
@@ -152,6 +167,27 @@ function renderSnapshot() {
       : "检测到另一个守护实例持有互斥锁，点击右侧尝试停止旧版守护并接管，或关闭另一个同名程序。";
   } else {
     banner.style.display = "none";
+  }
+
+  renderTab(previous);
+}
+
+function renderTab(previous) {
+  const snap = uiState.snapshot;
+  if (!snap) return;
+  if (uiState.tab === "accounts") {
+    if (snap.accounts !== previous?.accounts) renderAccounts(snap.accounts);
+    return;
+  }
+  if (uiState.tab === "retired") {
+    if (snap.retired !== previous?.retired) renderRetired(snap.retired);
+    return;
+  }
+  if (uiState.tab === "logs") {
+    if (snap.recentLogs !== previous?.recentLogs || snap.codexDirDisplay !== previous?.codexDirDisplay) {
+      renderLogs(snap.recentLogs, snap.codexDirDisplay);
+    }
+    return;
   }
 
   // 4 联指标卡
@@ -179,6 +215,7 @@ function renderSnapshot() {
   $("btnRetireOnlineQuick").style.display = isPending ? "none" : "inline-flex";
 
   // 环境自检列表
+  if (snap.envChecks === previous?.envChecks) return;
   const checkList = $("envCheckList");
   checkList.innerHTML = snap.envChecks
     .map((item) => {
@@ -198,135 +235,208 @@ function renderSnapshot() {
       `;
     })
     .join("");
+}
 
-  // 账号房卡柜
-  renderAccounts(snap.accounts);
+// 把首尾未挂载的整行换成等高留白。上下各预留一行，键盘也能移到下一行。
+function cardRange(count, columns, pitch, offset, height) {
+  const rows = Math.ceil(count / columns);
+  const visible = Math.ceil(height / pitch);
+  // 筛选或改变列数后，滚动条可能还在旧列表的末尾。
+  const first = Math.max(0, Math.min(Math.floor(offset / pitch) - 1, rows - visible - 1));
+  const end = Math.min(rows, Math.max(first + 1, Math.ceil((offset + height) / pitch) + 1));
+  return {
+    start: first * columns,
+    end: Math.min(count, end * columns),
+    before: first * pitch,
+    after: (rows - end) * pitch,
+  };
+}
 
-  // 作废档案库
-  renderRetired(snap.retired);
+let activeList = null;
 
-  // 实时审计日志
-  renderLogs(snap.recentLogs, snap.codexDirDisplay);
+class CardList {
+  constructor(box, markup) {
+    this.box = box;
+    this.markup = markup;
+    this.scroller = box.closest(".content-scroll");
+    this.nodes = new Map();
+    this.wrapper = document.createElement("div");
+    this.paint = this.paint.bind(this);
+    this.resize = new ResizeObserver(this.paint);
+    this.resize.observe(this.scroller);
+    this.resize.observe(box);
+    this.scroller.addEventListener("scroll", this.paint, { passive: true });
+    box.replaceChildren();
+  }
+
+  destroy() {
+    this.resize.disconnect();
+    this.scroller.removeEventListener("scroll", this.paint);
+    this.box.replaceChildren();
+    this.box.style.paddingBlock = "";
+  }
+
+  update(items) {
+    this.items = items;
+    this.range = null;
+    this.paint();
+  }
+
+  paint() {
+    const count = this.items.length;
+    let range = { start: 0, end: count, before: 0, after: 0 };
+    // 小列表直接更新，避免为了几个节点强制计算布局。
+    if (count > 12) {
+      if (!this.nodes.size) this.reconcile(0, 1);
+      // 用布局高度，避免动画位移和大滚动偏移带来的浮点误差逐行累积。
+      const height = parseFloat(getComputedStyle(this.box.firstElementChild).height);
+      if (!height) return;
+      const style = getComputedStyle(this.box);
+      const columns = style.display === "grid" ? style.gridTemplateColumns.split(" ").length : 1;
+      const offset = this.scroller.getBoundingClientRect().top - this.box.getBoundingClientRect().top;
+      range = cardRange(count, columns, height + parseFloat(style.rowGap), offset, this.scroller.clientHeight);
+    }
+    const old = this.range;
+    if (old?.before !== range.before || old?.after !== range.after) {
+      this.box.style.paddingBlock = range.before + "px " + range.after + "px";
+    }
+    this.range = range;
+    if (old?.start === range.start && old.end === range.end) return;
+    this.reconcile(range.start, range.end);
+  }
+
+  reconcile(start, end) {
+    for (const [i, entry] of this.nodes) {
+      if (i < start || i >= end) {
+        entry.node.remove();
+        this.nodes.delete(i);
+      }
+    }
+    const privacy = uiState.privacyMode;
+    let cursor = this.box.firstElementChild;
+    for (let i = start; i < end; i++) {
+      const item = this.items[i];
+      const old = this.nodes.get(i);
+      if (old && old.privacy === privacy && sameSnapshot(old.item, item)) {
+        old.item = item;
+        cursor = old.node.nextElementSibling;
+        continue;
+      }
+      this.wrapper.innerHTML = this.markup(item);
+      const node = this.wrapper.firstElementChild;
+      if (old) old.node.replaceWith(node);
+      else this.box.insertBefore(node, cursor);
+      this.nodes.set(i, { item, node, privacy });
+      cursor = node.nextElementSibling;
+    }
+  }
+}
+
+function clearCards() {
+  activeList?.destroy();
+  activeList = null;
+}
+
+function renderCards(items, box, markup, empty) {
+  const q = uiState.search.trim().toLowerCase();
+  const filtered = q ? items.filter((item) =>
+    (item.email || "").toLowerCase().includes(q) ||
+    (item.accountKey || "").toLowerCase().includes(q) ||
+    (item.installationId || "").toLowerCase().includes(q)
+  ) : items;
+  if (!filtered.length) {
+    clearCards();
+    box.innerHTML = empty;
+    return;
+  }
+  if (!activeList) activeList = new CardList(box, markup);
+  activeList.update(filtered);
 }
 
 function renderAccounts(accounts) {
-  const q = uiState.search.trim().toLowerCase();
-  const filtered = accounts.filter((acc) => {
-    if (!q) return true;
-    return (
-      (acc.email || "").toLowerCase().includes(q) ||
-      (acc.accountKey || "").toLowerCase().includes(q) ||
-      (acc.installationId || "").toLowerCase().includes(q)
-    );
-  });
-
-  const box = $("accountsContainer");
-  box.className = `accounts-container ${uiState.viewMode}`;
-
-  if (filtered.length === 0) {
-    box.innerHTML = `
+  renderCards(accounts, $("accountsContainer"), accountsMarkup, `
       <div class="empty-state">
         <h3>${accounts.length === 0 ? "房卡柜当前为空" : "未找到匹配的账号档案"}</h3>
         <p>${accounts.length === 0 ? "在 Cockpit Tools 切号或 Codex App 登录后，系统会自动为每个账号建立独立指纹卡片。" : "请尝试更换搜索关键词。"}</p>
       </div>
-    `;
-    return;
-  }
+    `);
+}
 
-  box.innerHTML = filtered
-    .map((acc) => {
-      const emailDisplay = pickDisplayEmail(acc.email, acc.maskedEmail);
-      const badge = acc.isOnline
-        ? `<span class="status-chip ok">● 当前在线</span>`
-        : `<span class="status-chip info">● 已归档 · 永不过期</span>`;
-      return `
-        <div class="account-card ${acc.isOnline ? "online" : ""}">
-          <div class="account-top">
-            <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
-            <div class="account-subrow">
-              <span class="account-key-pill">${escapeHtml(acc.accountKey)}</span>
-              ${badge}
-            </div>
-          </div>
+function accountsMarkup(acc) {
+  const emailDisplay = pickDisplayEmail(acc.email, acc.maskedEmail);
+  const badge = acc.isOnline
+    ? `<span class="status-chip ok">● 当前在线</span>`
+    : `<span class="status-chip info">● 已归档 · 永不过期</span>`;
+  return `
+    <div class="account-card ${acc.isOnline ? "online" : ""}">
+      <div class="account-top">
+        <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+        <div class="account-subrow">
+          <span class="account-key-pill">${escapeHtml(acc.accountKey)}</span>
+          ${badge}
+        </div>
+      </div>
 
-          <div class="account-meta">
-            <div class="meta-line">
-              <span class="meta-k">installation_id</span>
-              <div class="kv-copy-wrap">
-                <span class="meta-v mono">${escapeHtml(acc.installationId)}</span>
-                <button class="copy-btn" data-copy-raw="${escapeHtml(acc.installationId)}">复制</button>
-              </div>
-            </div>
-            <div class="meta-line">
-              <span class="meta-k">statsig-id</span>
-              <span class="meta-v mono">${escapeHtml(acc.statsigStableId)}</span>
-            </div>
-          </div>
-
-          <div class="account-foot">
-            <span class="account-time">${acc.isOnline ? "正在 Codex App 中使用" : `归档于 ${escapeHtml(acc.archivedAt)}`}</span>
-            <button class="btn btn-danger-ghost" data-retire-key="${escapeHtml(acc.accountKey)}" data-retire-email="${escapeHtml(emailDisplay)}" data-retire-online="${acc.isOnline ? "1" : "0"}">
-              作废旧指纹
-            </button>
+      <div class="account-meta">
+        <div class="meta-line">
+          <span class="meta-k">installation_id</span>
+          <div class="kv-copy-wrap">
+            <span class="meta-v mono">${escapeHtml(acc.installationId)}</span>
+            <button class="copy-btn" data-copy-raw="${escapeHtml(acc.installationId)}">复制</button>
           </div>
         </div>
-      `;
-    })
-    .join("");
+        <div class="meta-line">
+          <span class="meta-k">statsig-id</span>
+          <span class="meta-v mono">${escapeHtml(acc.statsigStableId)}</span>
+        </div>
+      </div>
+
+      <div class="account-foot">
+        <span class="account-time">${acc.isOnline ? "正在 Codex App 中使用" : `归档于 ${escapeHtml(acc.archivedAt)}`}</span>
+        <button class="btn btn-danger-ghost" data-retire-key="${escapeHtml(acc.accountKey)}" data-retire-email="${escapeHtml(emailDisplay)}" data-retire-online="${acc.isOnline ? "1" : "0"}">
+          作废旧指纹
+        </button>
+      </div>
+    </div>
+  `;
 }
 
 function renderRetired(retired) {
-  const q = uiState.search.trim().toLowerCase();
-  const filtered = retired.filter((r) => {
-    if (!q) return true;
-    return (
-      (r.email || "").toLowerCase().includes(q) ||
-      (r.accountKey || "").toLowerCase().includes(q) ||
-      (r.installationId || "").toLowerCase().includes(q)
-    );
-  });
-
-  const box = $("retiredContainer");
-  if (filtered.length === 0) {
-    box.innerHTML = `
+  renderCards(retired, $("retiredContainer"), retiredMarkup, `
       <div class="empty-state">
         <h3>暂无已作废指纹记录</h3>
         <p>当你通过「作废旧指纹」标记某个降智账号后，其旧指纹会被安全移入此处封存留底。</p>
       </div>
-    `;
-    return;
-  }
+    `);
+}
 
-  box.innerHTML = filtered
-    .map((r) => {
-      const emailDisplay = pickDisplayEmail(r.email, r.maskedEmail);
-      return `
-        <div class="account-card">
-          <div class="account-top">
-            <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
-            <div class="account-subrow">
-              <span class="account-key-pill">${escapeHtml(r.accountKey)} · ${escapeHtml(r.reason)}</span>
-              <span class="status-chip danger-soft">已作废</span>
-            </div>
-          </div>
-          <div class="account-meta">
-            <div class="meta-line">
-              <span class="meta-k">原 installation_id</span>
-              <span class="meta-v mono">${escapeHtml(r.installationId)}</span>
-            </div>
-            <div class="meta-line">
-              <span class="meta-k">封存目录</span>
-              <span class="meta-v mono">${escapeHtml(r.folderName)}</span>
-            </div>
-          </div>
-          <div class="account-foot">
-            <span class="account-time">作废于 ${escapeHtml(r.retiredAt)}</span>
-            <button class="btn btn-ghost-sm" data-delete-retired="${escapeHtml(r.folderName)}">彻底删除备份</button>
-          </div>
+function retiredMarkup(r) {
+  const emailDisplay = pickDisplayEmail(r.email, r.maskedEmail);
+  return `
+    <div class="account-card">
+      <div class="account-top">
+        <div class="account-email" title="${escapeHtml(emailDisplay)}">${escapeHtml(emailDisplay)}</div>
+        <div class="account-subrow">
+          <span class="account-key-pill">${escapeHtml(r.accountKey)} · ${escapeHtml(r.reason)}</span>
+          <span class="status-chip danger-soft">已作废</span>
         </div>
-      `;
-    })
-    .join("");
+      </div>
+      <div class="account-meta">
+        <div class="meta-line">
+          <span class="meta-k">原 installation_id</span>
+          <span class="meta-v mono">${escapeHtml(r.installationId)}</span>
+        </div>
+        <div class="meta-line">
+          <span class="meta-k">封存目录</span>
+          <span class="meta-v mono">${escapeHtml(r.folderName)}</span>
+        </div>
+      </div>
+      <div class="account-foot">
+        <span class="account-time">作废于 ${escapeHtml(r.retiredAt)}</span>
+        <button class="btn btn-ghost-sm" data-delete-retired="${escapeHtml(r.folderName)}">彻底删除备份</button>
+      </div>
+    </div>
+  `;
 }
 
 function renderLogs(lines, codexDirDisplay) {
@@ -340,20 +450,66 @@ function renderLogs(lines, codexDirDisplay) {
     return;
   }
 
-  term.innerHTML = filtered
-    .map((ln) => {
-      const cls = ln.includes("[ERROR]") ? "error" : ln.includes("[WARN]") ? "warn" : "info";
-      return `<div class="log-line ${cls}">${escapeHtml(ln)}</div>`;
-    })
-    .join("");
+  while (term.childElementCount > filtered.length) term.lastElementChild.remove();
+  filtered.forEach((ln, i) => {
+    const line = term.children[i] || term.appendChild(document.createElement("div"));
+    const cls = ln.includes("[ERROR]") ? "error" : ln.includes("[WARN]") ? "warn" : "info";
+    if (line.className !== `log-line ${cls}`) line.className = `log-line ${cls}`;
+    if (line.textContent !== ln) line.textContent = ln;
+  });
   term.scrollTop = term.scrollHeight;
+}
+
+// 快照由标量和扁平列表组成。逐项比较，避免为整个快照生成额外的 JSON 字符串。
+function sameSnapshot(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a)) {
+    return Array.isArray(b) && a.length === b.length && a.every((v, i) => sameSnapshot(v, b[i]));
+  }
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((k) => sameSnapshot(a[k], b[k]));
+}
+
+let revision = 0;
+let snapshotVersion = null;
+let pendingFetch = null;
+let pollTimer = null;
+
+function applySnapshot(snapshot, version = null) {
+  revision++;
+  // 操作结果和主动推送不带版本，下一次轮询必须重新校准。
+  snapshotVersion = version;
+  const previous = uiState.snapshot;
+  if (previous) {
+    // 一次比较同时复用未变化的数组，避免为不同页面重复扫描整份快照。
+    const keys = Object.keys(snapshot);
+    let changed = keys.length !== Object.keys(previous).length;
+    for (const key of keys) {
+      if (!sameSnapshot(previous[key], snapshot[key])) changed = true;
+      else if (Array.isArray(snapshot[key])) snapshot[key] = previous[key];
+    }
+    if (!changed) return;
+  }
+  uiState.snapshot = snapshot;
+  renderSnapshot(previous);
 }
 
 async function fetchSnapshot(silent = true) {
   if (!tauriCore) return;
+  if (!pendingFetch) {
+    const startedAt = revision;
+    pendingFetch = tauriCore.invoke("get_dashboard_snapshot", { knownVersion: silent ? snapshotVersion : null })
+      .then((reply) => {
+        // 等待期间收到的推送或操作结果比旧请求更新。
+        if (startedAt !== revision || !reply) return;
+        const { snapshotVersion: version, ...snapshot } = reply;
+        applySnapshot(snapshot, version);
+      })
+      .finally(() => { pendingFetch = null; });
+  }
   try {
-    uiState.snapshot = await tauriCore.invoke("get_dashboard_snapshot");
-    renderSnapshot();
+    await pendingFetch;
     if (!silent) showToast("状态已刷新");
   } catch (err) {
     showToast(`获取状态失败: ${err}`, "err");
@@ -379,7 +535,7 @@ function bindEvents() {
     uiState.privacyMode = !uiState.privacyMode;
     localStorage.setItem("cg_privacy", uiState.privacyMode ? "1" : "0");
     applyThemeAndPrefs();
-    renderSnapshot();
+    if (uiState.tab !== "logs") renderTab();
   });
 
   // 网格 / 列表视图切换
@@ -388,21 +544,21 @@ function bindEvents() {
       uiState.viewMode = btn.dataset.view;
       localStorage.setItem("cg_view_mode", uiState.viewMode);
       applyThemeAndPrefs();
-      renderSnapshot();
+      renderTab();
     });
   });
 
   // 搜索框
   $("searchInput").addEventListener("input", (e) => {
     uiState.search = e.target.value;
-    renderSnapshot();
+    document.querySelector(".content-scroll").scrollTop = 0;
+    renderTab();
   });
 
   // 守护启停
   $("btnToggleWatcher").addEventListener("click", async () => {
     try {
-      uiState.snapshot = await tauriCore.invoke("toggle_guard_watcher");
-      renderSnapshot();
+      applySnapshot(await tauriCore.invoke("toggle_guard_watcher"));
       showToast(uiState.snapshot.watcherRunning ? "后台指纹隔离守护已开启" : "后台守护已暂停");
     } catch (err) {
       showToast(String(err), "err");
@@ -412,8 +568,7 @@ function bindEvents() {
   // 接管旧版 Python 守护
   $("btnTakeover").addEventListener("click", async () => {
     try {
-      uiState.snapshot = await tauriCore.invoke("takeover_legacy_guard");
-      renderSnapshot();
+      applySnapshot(await tauriCore.invoke("takeover_legacy_guard"));
       showToast("已安全停止旧版守护并完成接管！");
     } catch (err) {
       showToast(String(err), "err");
@@ -543,23 +698,30 @@ function triggerRetireModal(accountKey, displayEmail, isOnline) {
   });
 }
 
+function syncVisibility() {
+  clearInterval(pollTimer);
+  pollTimer = null;
+  document.documentElement.classList.toggle("in-tray", document.hidden);
+  if (document.hidden) return;
+  pollTimer = setInterval(() => fetchSnapshot(), 5000);
+  return fetchSnapshot();
+}
+
 async function initApp() {
   applyThemeAndPrefs();
   bindEvents();
-  await fetchSnapshot(true);
+  document.addEventListener("visibilitychange", syncVisibility);
+  // 静默启动也准备好首屏，之后仅在可见时轮询。
+  const preload = syncVisibility() ?? fetchSnapshot();
 
   // 订阅 Rust 后台守护线程的实时状态变更推送
   if (tauriEvent) {
     await tauriEvent.listen("guard-state-changed", (event) => {
-      if (event.payload) {
-        uiState.snapshot = event.payload;
-        renderSnapshot();
-      }
+      if (event.payload) applySnapshot(event.payload);
     });
+    await preload;
+    requestAnimationFrame(() => requestAnimationFrame(() => tauriEvent.emit("dashboard-ready")));
   }
-
-  // 每 5 秒轻量同步一次外部进程状态（如用户手动打开/关闭 Codex App）
-  setInterval(() => fetchSnapshot(true), 5000);
 }
 
 document.addEventListener("DOMContentLoaded", initApp);

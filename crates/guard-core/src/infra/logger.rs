@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -68,18 +68,74 @@ impl AuditLogger {
 
 /// 读取文件末尾 N 行（UTF-8 容错）
 pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    let Ok(bytes) = fs::read(path) else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<String> = text
-        .lines()
-        .map(|l| l.trim_end().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() <= max_lines {
-        lines
-    } else {
-        lines[lines.len() - max_lines..].to_vec()
+    fs::File::open(path)
+        .and_then(|mut file| tail(&mut file, max_lines))
+        .unwrap_or_default()
+}
+
+fn tail(file: &mut (impl Read + Seek), max_lines: usize) -> io::Result<Vec<String>> {
+    if max_lines == 0 {
+        return Ok(Vec::new());
+    }
+    let end = file.seek(SeekFrom::End(0))?;
+    let mut size = end.min(8192);
+    let mut bytes = Vec::new();
+    loop {
+        let start = end - size;
+        file.seek(SeekFrom::Start(start))?;
+        bytes.resize(size as usize, 0);
+        file.read_exact(&mut bytes)?;
+        // 非首块可能从半个字符或半行开始，舍弃不完整的首行。
+        let complete = if start == 0 {
+            &bytes[..]
+        } else {
+            bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
+        };
+        let text = String::from_utf8_lossy(complete);
+        let mut lines: Vec<_> = text
+            .lines()
+            .rev()
+            .map(str::trim_end)
+            .filter(|s| !s.is_empty())
+            .take(max_lines)
+            .collect();
+        if start == 0 || lines.len() == max_lines {
+            lines.reverse();
+            return Ok(lines.into_iter().map(str::to_owned).collect());
+        }
+        size = (size * 2).min(end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn tail_preserves_order_and_skips_blank_lines() {
+        let mut log = Cursor::new(b"old\n  abc  \r\n \r\ninvalid\xff\nlast");
+        assert_eq!(tail(&mut log, 2).unwrap(), ["invalid\u{fffd}", "last"]);
+        assert_eq!(
+            tail(&mut log, 4).unwrap(),
+            ["old", "  abc", "invalid\u{fffd}", "last"]
+        );
+        assert!(tail(&mut log, 0).unwrap().is_empty());
+        assert!(tail(&mut Cursor::new(b""), 80).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tail_handles_multibyte_text_across_block_boundaries() {
+        let long = "日志".repeat(5000);
+        let mut log = Cursor::new(format!("first\n{long}\r\n\n结束\n"));
+        assert_eq!(tail(&mut log, 2).unwrap(), [long.as_str(), "结束"]);
+    }
+
+    #[test]
+    fn normal_tail_fits_in_one_read() {
+        let mut log = Cursor::new("short record\n".repeat(100_000));
+        let lines = tail(&mut log, 80).unwrap();
+        assert_eq!(lines.len(), 80);
+        assert!(lines.iter().all(|s| s == "short record"));
     }
 }
