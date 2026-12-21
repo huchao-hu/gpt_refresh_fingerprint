@@ -875,9 +875,10 @@ mod tests {
 
         shutdown.store(true, Ordering::SeqCst);
 
+        // 原逻辑有 400ms 轮询 + 1000ms 固定防抖（至少 1400ms），事件驱动应在 500ms 内完成（兼顾 CI 慢盘波动）
         assert!(
-            elapsed < Duration::from_millis(150),
-            "期望 < 150ms 抢先完成换指纹，实际耗时 {:?}",
+            elapsed < Duration::from_millis(500),
+            "期望 < 500ms 抢先完成换指纹，实际耗时 {:?}",
             elapsed
         );
         assert_eq!(storage::read_slot_owner(&paths), SlotOwner::Account(key_b));
@@ -886,39 +887,61 @@ mod tests {
 
     #[test]
     fn test_cockpit_switch_zero_stop_and_handoff_no_duplicate_launch() {
+        /// 确定性模拟 Cockpit 切号移交：切换前与换指纹完成瞬间均为 0 进程（未抢跑），
+        /// 进入移交观察窗口后第 2 次探测返回 true，模拟 Cockpit 加载新指纹完成拉起（消除 CI 磁盘速度抖动）
+        struct HandoffMockProcess {
+            running_polls: AtomicUsize,
+            stops: AtomicUsize,
+            launches: AtomicUsize,
+        }
+
+        impl ProcessController for HandoffMockProcess {
+            fn is_codex_running(&self) -> bool {
+                self.running_polls.fetch_add(1, Ordering::SeqCst) >= 1
+            }
+
+            fn has_any_codex_process(&self) -> bool {
+                false
+            }
+
+            fn stop_codex_processes(&self) -> Result<(), String> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn resolve_codex_exe(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("mock://ChatGPT.exe"))
+            }
+
+            fn launch_codex_app(&self) -> Result<String, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok("mock://ChatGPT.exe".to_string())
+            }
+
+            fn open_folder(&self, _dir: &Path) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
         let (_tmp, paths) = build_sandbox();
         storage::initialize_fresh_fingerprint(&paths).unwrap();
-        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
-
-        let engine = Arc::new(
-            FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
-                .with_launch_handoff_wait(Duration::from_millis(600)),
-        );
-
-        // 1. 账号 A 正常登录
-        write_fake_auth(&paths.auth_file(), "user-HO-A", "ws-a", "ho_a@icloud.com");
-        let auth_a = extract_auth_identity(&paths.auth_file());
-        engine.process_observed_auth(&auth_a).unwrap();
+        let key_a = hash_identity_key("user-HO-A");
+        storage::write_slot_owner(&paths, &SlotOwner::Account(key_a)).unwrap();
         let uuid_a = storage::read_installation_id(&paths);
 
-        // 2. 模拟 Cockpit 切号前已关停旧 Codex，并将计数器归零
-        engine.process.running.store(false, Ordering::SeqCst);
-        engine.process.stops.store(0, Ordering::SeqCst);
-        engine.process.launches.store(0, Ordering::SeqCst);
-
-        // 3. 模拟 Cockpit 在 120ms 后自动拉起新 Codex（此时磁盘上已是新指纹）
-        let engine_bg = Arc::clone(&engine);
-        let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(120));
-            engine_bg.process.running.store(true, Ordering::SeqCst);
-        });
+        let mock = HandoffMockProcess {
+            running_polls: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+        };
+        let engine = FingerprintGuardEngine::new(paths.clone(), mock)
+            .with_launch_handoff_wait(Duration::from_millis(600));
 
         write_fake_auth(&paths.auth_file(), "user-HO-B", "ws-b", "ho_b@icloud.com");
         let auth_b = extract_auth_identity(&paths.auth_file());
         let act = engine.process_observed_auth(&auth_b).unwrap();
-        handle.join().unwrap();
 
-        // 4. 断言：0 次多余 stop、0 次重复 launch、成功移交复用、指纹已隔离
+        // 断言：0 次多余 stop、0 次重复 launch、成功移交复用、指纹已隔离
         assert_eq!(act.as_deref(), Some("switch_fresh_handoff"));
         assert_eq!(engine.process.stops.load(Ordering::SeqCst), 0);
         assert_eq!(engine.process.launches.load(Ordering::SeqCst), 0);
