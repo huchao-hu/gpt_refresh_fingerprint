@@ -464,7 +464,7 @@ code, .mono {
   transition: all .3s cubic-bezier(.4, 0, .2, 1);
 }
 
-.seg-btn svg {
+:is(.seg-btn, .topbar-action) svg {
   width: 16px;
   height: 16px;
   fill: none;
@@ -506,6 +506,20 @@ code, .mono {
 .btn svg {
   width: 14px;
   height: 14px;
+}
+
+.btn.topbar-action {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.topbar-action svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.8;
 }
 
 .btn:disabled {
@@ -1197,12 +1211,12 @@ code, .mono {
   color: #fff;
 }
 
-:is(.card-remove, .copy-btn, .seg-btn):focus-visible {
+:is(.card-remove, .copy-btn, .seg-btn, .topbar-action):focus-visible {
   outline: 2px solid var(--ct-primary);
   outline-offset: 1px;
 }
 
-:is(.card-remove, .copy-btn, .seg-btn):is(:hover, :focus-visible)::after {
+:is(.card-remove, .copy-btn, .seg-btn, .topbar-action):is(:hover, :focus-visible)::after {
   content: attr(aria-label);
   position: absolute;
   z-index: 1;
@@ -1217,10 +1231,22 @@ code, .mono {
   pointer-events: none;
 }
 
-.seg-btn::after {
+:is(.seg-btn, .topbar-action)::after {
   top: calc(100% + 8px);
   left: 50%;
   transform: translateX(-50%);
+}
+
+/* 键盘焦点和鼠标停在不同按钮上时，只显示鼠标所指的提示。 */
+.topbar-actions:has(button:hover) button:focus-visible:not(:hover)::after {
+  content: none;
+}
+
+/* 最右侧的长提示向左展开，避免超出窗口。 */
+#btnForceFresh::after {
+  left: auto;
+  right: 0;
+  transform: none;
 }
 
 /* 复制提示避开要复制的文本，底部操作的提示向左展开。 */
