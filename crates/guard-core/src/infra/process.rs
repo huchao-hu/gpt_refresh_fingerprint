@@ -27,6 +27,10 @@ pub const CODEX_PROCESS_NAMES: &[&str] = &[
 pub trait ProcessController: Send + Sync {
     /// 检测 Codex App 主进程（ChatGPT.exe）是否正在运行
     fn is_codex_running(&self) -> bool;
+    /// 检测任意 Codex App 相关进程是否正在运行（用于切号前 0ms 快速跳过无效 taskkill）
+    fn has_any_codex_process(&self) -> bool {
+        self.is_codex_running()
+    }
     /// 面板刷新时只读取状态，默认沿用已有检测方式。
     fn dashboard_running(&self) -> bool {
         self.is_codex_running()
@@ -46,6 +50,56 @@ pub trait ProcessController: Send + Sync {
 pub struct WindowsProcessController;
 
 impl WindowsProcessController {
+    /// 纯 Win32 进程快照遍历：零子进程开销（<0.5ms）精确查找当前存活的 Codex 相关进程
+    #[cfg(windows)]
+    fn find_running_codex_processes() -> Vec<(u32, String)> {
+        use std::mem::size_of;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        let mut matched = Vec::new();
+        // SAFETY: 使用系统返回的进程快照句柄，按 Win32 API 要求设置 dwSize 并在结束后关闭句柄。
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+                return matched;
+            }
+
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                    if CODEX_PROCESS_NAMES
+                        .iter()
+                        .any(|target| target.eq_ignore_ascii_case(&exe_name))
+                    {
+                        matched.push((entry.th32ProcessID, exe_name));
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snapshot);
+        }
+        matched
+    }
+
+    #[cfg(not(windows))]
+    fn find_running_codex_processes() -> Vec<(u32, String)> {
+        Vec::new()
+    }
+
     /// 直接扫描 WindowsApps 寻找最新版 OpenAI.Codex（速度快且不依赖 PowerShell）
     fn scan_windows_apps_dir() -> Option<PathBuf> {
         let base = Path::new(r"C:\Program Files\WindowsApps");
@@ -126,35 +180,41 @@ impl ProcessController for WindowsProcessController {
     }
 
     fn is_codex_running(&self) -> bool {
-        let mut cmd = Command::new("tasklist");
-        cmd.args(["/FI", "IMAGENAME eq ChatGPT.exe", "/NH"]);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        Self::find_running_codex_processes()
+            .iter()
+            .any(|(_, name)| name.eq_ignore_ascii_case("ChatGPT.exe"))
+    }
 
-        match cmd.output() {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).contains("ChatGPT.exe"),
-            Err(_) => false,
-        }
+    fn has_any_codex_process(&self) -> bool {
+        !Self::find_running_codex_processes().is_empty()
     }
 
     fn stop_codex_processes(&self) -> Result<(), String> {
-        for pname in CODEX_PROCESS_NAMES {
+        let running = Self::find_running_codex_processes();
+        // 快速路径：若 Cockpit 切号前已将 Codex 彻底关停，0ms 直接跳过 taskkill 与硬睡眠（省 ~800ms）
+        if running.is_empty() {
+            return Ok(());
+        }
+
+        // 仅对实际存活的进程 PID 精确终止，避免顺序空跑 5 次 taskkill.exe
+        for (pid, _) in &running {
             let mut cmd = Command::new("taskkill");
-            cmd.args(["/IM", pname, "/F"]);
+            cmd.args(["/PID", &pid.to_string(), "/F"]);
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
             let _ = cmd.output();
         }
 
-        // 最多等待 6 秒确保进程与文件句柄完全释放
+        // 最多等待 6 秒，使用 <0.5ms 纯 Win32 快照确认所有目标进程退出
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
-            if !self.is_codex_running() {
+            if Self::find_running_codex_processes().is_empty() {
                 break;
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(100));
         }
-        thread::sleep(Duration::from_millis(400));
+        // 短暂等待 Windows 回收 SQLite / Chromium 文件句柄
+        thread::sleep(Duration::from_millis(150));
         Ok(())
     }
 

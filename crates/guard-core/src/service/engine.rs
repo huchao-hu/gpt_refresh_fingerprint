@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::domain::identity::{extract_auth_identity, AuthReadResult, UserIdentity};
 use crate::domain::paths::GuardPaths;
@@ -9,6 +11,9 @@ use crate::infra::logger::AuditLogger;
 use crate::infra::process::ProcessController;
 use crate::infra::storage::{self, DashboardSnapshot};
 
+/// 切号前若 Codex 已被外部（Cockpit）关停，换完指纹后观察外部是否自动拉起的默认移交窗口
+const DEFAULT_LAUNCH_HANDOFF_WAIT: Duration = Duration::from_millis(1400);
+
 /// 业务核心引擎：通过泛型注入 ProcessController，保障 100% 离线单元测试与并发安全
 pub struct FingerprintGuardEngine<P: ProcessController> {
     paths: GuardPaths,
@@ -16,6 +21,8 @@ pub struct FingerprintGuardEngine<P: ProcessController> {
     logger: Arc<AuditLogger>,
     /// 串行化所有指纹迁移与作废操作，杜绝后台守护与前端按钮并发竞态
     op_lock: Mutex<()>,
+    /// 防双开移交观察窗口（单元测试可设为 0 或更短时间）
+    launch_handoff_wait: Duration,
 }
 
 impl<P: ProcessController> FingerprintGuardEngine<P> {
@@ -26,7 +33,14 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             process,
             logger,
             op_lock: Mutex::new(()),
+            launch_handoff_wait: DEFAULT_LAUNCH_HANDOFF_WAIT,
         }
+    }
+
+    /// 自定义防双开移交观察时长（便于测试与精细调优）
+    pub fn with_launch_handoff_wait(mut self, wait: Duration) -> Self {
+        self.launch_handoff_wait = wait;
+        self
     }
 
     pub fn paths(&self) -> &GuardPaths {
@@ -140,14 +154,18 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         Ok(Some("manual_logout_reset".to_string()))
     }
 
-    /// 通道 A / 兜底：从旧号切换至目标号 -> 停进程 -> 归档旧号 -> 新号初始化 / 老号永久稳定还原 -> 拉起 Codex
+    /// 通道 A / 兜底：从旧号切换至目标号 -> 0ms 快速检查/停进程 -> 归档旧号 -> 换上新号指纹 -> 抢跑熔断 + 防双开移交
     fn handle_switch_account(
         &self,
         previous: &str,
         target: &str,
         email: &str,
     ) -> Result<Option<String>, String> {
-        self.process.stop_codex_processes()?;
+        let had_codex_before = self.process.has_any_codex_process();
+        if had_codex_before {
+            self.process.stop_codex_processes()?;
+        }
+
         let _ =
             storage::archive_active_profile(&self.paths, previous).map_err(|e| e.to_string())?;
 
@@ -165,6 +183,36 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
             .map_err(|e| e.to_string())?;
         storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
+
+        // 【熔断兜底】若切换前 Codex 已关停，但换指纹过程中途被外部抢跑拉起进程（可能读到了旧指纹），
+        // 立刻强制终止该脏进程并重新干净启动
+        if !had_codex_before && self.process.has_any_codex_process() {
+            self.logger.warn(&format!(
+                "[切号竞态熔断] {previous} -> {target} 换指纹途中检测到外部抢跑拉起 Codex，正在强制清理并干净重启"
+            ));
+            self.process.stop_codex_processes()?;
+            let _ = self.process.launch_codex_app()?;
+            self.logger.info(&format!(
+                "[切号隔离-{mode_tag}-熔断重启] {previous} -> {target} ({email}) (installation_id={target_uuid})"
+            ));
+            return Ok(Some(format!("{action_code}_circuit_break")));
+        }
+
+        // 【防双开移交】若切换前 Codex 已由 Cockpit 关停且本守护已抢先换完指纹，
+        // 短暂观察 Cockpit 是否自行拉起干净进程：已拉起则直接复用，绝不重复双开；超时未拉起则由本守护自动拉起
+        if !had_codex_before && !self.launch_handoff_wait.is_zero() {
+            let deadline = Instant::now() + self.launch_handoff_wait;
+            while Instant::now() < deadline {
+                if self.process.is_codex_running() {
+                    self.logger.info(&format!(
+                        "[切号隔离-{mode_tag}-抢先换指纹并复用拉起] {previous} -> {target} ({email}) (installation_id={target_uuid})"
+                    ));
+                    return Ok(Some(format!("{action_code}_handoff")));
+                }
+                thread::sleep(Duration::from_millis(70));
+            }
+        }
+
         let _ = self.process.launch_codex_app()?;
         self.logger.info(&format!(
             "[切号隔离-{mode_tag}] {previous} -> {target} ({email}) (installation_id={target_uuid})"
@@ -765,5 +813,177 @@ mod tests {
         assert_eq!(act_cnt, 0);
         assert_eq!(host_cnt, 1);
         assert_eq!(local_cat_cnt, 1);
+    }
+
+    #[test]
+    fn test_fast_watcher_switches_under_150ms() {
+        use std::sync::mpsc;
+
+        use crate::service::watcher::spawn_auth_watcher;
+
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+
+        // 预登录账号 A
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-FAST-A",
+            "ws-a",
+            "fast_a@icloud.com",
+        );
+        let auth_a = extract_auth_identity(&paths.auth_file());
+        let engine = Arc::new(
+            FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+                .with_launch_handoff_wait(Duration::ZERO),
+        );
+        engine.process_observed_auth(&auth_a).unwrap();
+        let uuid_a = storage::read_installation_id(&paths);
+
+        // 模拟 Cockpit 切号前已关停旧进程
+        engine.process.running.store(false, Ordering::SeqCst);
+
+        let enabled = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+
+        spawn_auth_watcher(
+            Arc::clone(&engine),
+            Arc::clone(&enabled),
+            Arc::clone(&shutdown),
+            move || {
+                let _ = tx.send(Instant::now());
+            },
+        );
+        // 等待 Win32 ReadDirectoryChangesW 监听就绪
+        thread::sleep(Duration::from_millis(80));
+
+        // 模拟 Cockpit 写入新号 B 的 auth.json，计时端到端换指纹耗时
+        let key_b = hash_identity_key("user-FAST-B");
+        let started = Instant::now();
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-FAST-B",
+            "ws-b",
+            "fast_b@icloud.com",
+        );
+
+        let done_at = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("事件驱动监听器应在极短时间内完成切号响应");
+        let elapsed = done_at.saturating_duration_since(started);
+
+        shutdown.store(true, Ordering::SeqCst);
+
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "期望 < 150ms 抢先完成换指纹，实际耗时 {:?}",
+            elapsed
+        );
+        assert_eq!(storage::read_slot_owner(&paths), SlotOwner::Account(key_b));
+        assert_ne!(storage::read_installation_id(&paths), uuid_a);
+    }
+
+    #[test]
+    fn test_cockpit_switch_zero_stop_and_handoff_no_duplicate_launch() {
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+
+        let engine = Arc::new(
+            FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+                .with_launch_handoff_wait(Duration::from_millis(600)),
+        );
+
+        // 1. 账号 A 正常登录
+        write_fake_auth(&paths.auth_file(), "user-HO-A", "ws-a", "ho_a@icloud.com");
+        let auth_a = extract_auth_identity(&paths.auth_file());
+        engine.process_observed_auth(&auth_a).unwrap();
+        let uuid_a = storage::read_installation_id(&paths);
+
+        // 2. 模拟 Cockpit 切号前已关停旧 Codex，并将计数器归零
+        engine.process.running.store(false, Ordering::SeqCst);
+        engine.process.stops.store(0, Ordering::SeqCst);
+        engine.process.launches.store(0, Ordering::SeqCst);
+
+        // 3. 模拟 Cockpit 在 120ms 后自动拉起新 Codex（此时磁盘上已是新指纹）
+        let engine_bg = Arc::clone(&engine);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            engine_bg.process.running.store(true, Ordering::SeqCst);
+        });
+
+        write_fake_auth(&paths.auth_file(), "user-HO-B", "ws-b", "ho_b@icloud.com");
+        let auth_b = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_b).unwrap();
+        handle.join().unwrap();
+
+        // 4. 断言：0 次多余 stop、0 次重复 launch、成功移交复用、指纹已隔离
+        assert_eq!(act.as_deref(), Some("switch_fresh_handoff"));
+        assert_eq!(engine.process.stops.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.process.launches.load(Ordering::SeqCst), 0);
+        assert_ne!(storage::read_installation_id(&paths), uuid_a);
+    }
+
+    #[test]
+    fn test_mid_swap_intruder_process_triggers_circuit_breaker() {
+        /// 模拟极端情况：切换前无进程，但换指纹过程中途被外部抢跑拉起一个脏进程
+        struct IntruderMockProcess {
+            check_count: AtomicUsize,
+            stops: AtomicUsize,
+            launches: AtomicUsize,
+        }
+
+        impl ProcessController for IntruderMockProcess {
+            fn is_codex_running(&self) -> bool {
+                false
+            }
+
+            fn has_any_codex_process(&self) -> bool {
+                // 第 1 次（换指纹前）返回 false；第 2 次（换指纹刚结束复核）返回 true 模拟中途抢跑闯入
+                self.check_count.fetch_add(1, Ordering::SeqCst) == 1
+            }
+
+            fn stop_codex_processes(&self) -> Result<(), String> {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn resolve_codex_exe(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("mock://ChatGPT.exe"))
+            }
+
+            fn launch_codex_app(&self) -> Result<String, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok("mock://ChatGPT.exe".to_string())
+            }
+
+            fn open_folder(&self, _dir: &Path) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        let key_a = hash_identity_key("user-CB-A");
+        storage::write_slot_owner(&paths, &SlotOwner::Account(key_a)).unwrap();
+        let uuid_a = storage::read_installation_id(&paths);
+
+        let mock = IntruderMockProcess {
+            check_count: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+        };
+        let engine = FingerprintGuardEngine::new(paths.clone(), mock)
+            .with_launch_handoff_wait(Duration::ZERO);
+
+        write_fake_auth(&paths.auth_file(), "user-CB-B", "ws-b", "cb_b@icloud.com");
+        let auth_b = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_b).unwrap();
+
+        assert_eq!(act.as_deref(), Some("switch_fresh_circuit_break"));
+        assert_eq!(engine.process.stops.load(Ordering::SeqCst), 1);
+        assert_eq!(engine.process.launches.load(Ordering::SeqCst), 1);
+        assert_ne!(storage::read_installation_id(&paths), uuid_a);
     }
 }
