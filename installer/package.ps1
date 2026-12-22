@@ -13,15 +13,16 @@ using System.Reflection;
 [assembly: AssemblyInformationalVersion("$Version")]
 [assembly: AssemblyFileVersion("$Version.0")]
 "@ | Set-Content "$stage\Version.cs" -Encoding ascii
-$common = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',
+# .NET Framework csc 要求 /target 和 /out 在首个源文件之前，两个入口都最后传入源码。
+$options = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',
     "/lib:$framework\WPF",'/reference:PresentationFramework.dll,PresentationCore.dll,WindowsBase.dll,System.Xml.dll,System.Xaml.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll',
     '/win32icon:src-tauri\icons\icon.ico','/resource:ui\brand.png,brand.png',
-    '/resource:installer\Window.xaml,Window.xaml', 'installer\Window.cs',
-    'installer\Deployment.cs','installer\Data.cs', "$stage\Version.cs")
-& $compiler @common "/out:$stage\Uninstall.exe"
+    '/resource:installer\Window.xaml,Window.xaml')
+$sources = @('installer\Window.cs','installer\Deployment.cs','installer\Data.cs',"$stage\Version.cs")
+& $compiler @options "/out:$stage\Uninstall.exe" @sources
 if ($LASTEXITCODE) { throw 'Uninstaller compilation failed' }
 $setup = "dist\CodexAegis-Setup-v$Version.exe"
-& $compiler @common "/resource:$app,CodexAegis.exe" "/resource:$stage\Uninstall.exe,Uninstall.exe" "/out:$setup"
+& $compiler @options "/out:$setup" "/resource:$app,CodexAegis.exe" "/resource:$stage\Uninstall.exe,Uninstall.exe" @sources
 if ($LASTEXITCODE -or (Get-Item $setup).VersionInfo.ProductVersion -ne $Version) { throw 'Setup verification failed' }
 $resources = [Reflection.Assembly]::LoadFile((Resolve-Path $setup).Path).GetManifestResourceNames()
 foreach ($name in 'Window.xaml','brand.png','CodexAegis.exe','Uninstall.exe') {
