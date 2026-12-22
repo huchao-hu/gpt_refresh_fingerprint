@@ -1,0 +1,111 @@
+#closeBehavior {
+  min-width: 154px;
+  padding: 9px 12px;
+  border: 1px solid var(--ct-border);
+  border-radius: 10px;
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+  font-size: 14px;
+  cursor: pointer;
+}
+
+#closeDialog {
+  width: min(400px, 94vw);
+  margin: auto;
+  padding: 28px;
+  border: 1px solid var(--ct-border);
+  border-radius: var(--radius-lg);
+  background: var(--ct-panel);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-card);
+}
+
+#closeDialog::backdrop {
+  background: rgb(0 0 0 / 50%);
+  backdrop-filter: blur(4px);
+}
+
+#closeDialog svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+#closeDialog button {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  transition: background-color var(--transition), border-color var(--transition);
+}
+#closeDialog button:disabled { opacity: .6; cursor: wait; }
+#closeDialog :is(button, input):focus-visible, #closeBehavior:focus-visible {
+  outline: 2px solid var(--ct-primary);
+  outline-offset: 2px;
+}
+
+#cancelClose {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--ct-muted);
+  background: transparent;
+}
+#cancelClose:hover { color: var(--text-primary); background: var(--ct-hover); }
+#closeTitle { font-size: 18px; line-height: 28px; outline: none; }
+#closeDesc { margin: 8px 0 20px; color: var(--text-secondary); line-height: 22px; }
+
+.close-option {
+  width: 100%;
+  padding: 16px;
+  gap: 16px;
+  text-align: left;
+  color: inherit;
+  background: var(--ct-hover);
+  border: 1px solid var(--ct-border);
+  border-radius: var(--radius-md);
+}
+.close-option + .close-option { margin-top: 12px; }
+.close-option:enabled:hover { border-color: var(--ct-primary); background: var(--ct-ring); }
+#closeQuit:enabled:hover { border-color: var(--danger); background: var(--danger-soft); }
+.close-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-md);
+  color: white;
+  background: linear-gradient(135deg, #5796fa, var(--ct-primary));
+}
+#closeQuit .close-icon { background: linear-gradient(135deg, var(--danger), #dc2626); }
+.close-option strong { display: block; font-size: 15px; line-height: 24px; }
+.close-option small {
+  display: block;
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 20px;
+}
+.close-remember {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 20px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 21px;
+  cursor: pointer;
+}
+#rememberClose { width: 16px; height: 16px; cursor: inherit; }
+#closeError:not(:empty), #closeSettingError:not(:empty) {
+  margin-top: 10px;
+  font-size: 13px;
+  color: #fca5a5;
+}

@@ -2,9 +2,20 @@ name: CI Check (Windows)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,12 +25,30 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: 拉取代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: 运行前端与发布流程测试
+        run: node --test "tests/*.test.cjs"
+
+      - name: 同步本次构建的应用版本
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: node .github/scripts/set-version.cjs
 
       - name: 安装 Rust 稳定版工具链
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
 
       - name: 缓存 Cargo 依赖与编译产物
         uses: Swatinem/rust-cache@v2
@@ -28,10 +57,42 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: 静态质量检查 (clippy)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: 运行沙箱隔离单元测试
-        run: cargo test --workspace --verbose
+        run: cargo test --locked --workspace --verbose
 
       - name: 编译 Windows Release 单文件程序
-        run: cargo build --release --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
+        if: inputs.version != ''
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
+
+      - name: 核对 EXE 版本并生成便携包与校验文件
+        if: inputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $source = Get-Item 'target/x86_64-pc-windows-msvc/release/gpt-refresh-fingerprint.exe'
+          if ($source.VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw "EXE 版本 $($source.VersionInfo.ProductVersion) 与 $env:VERSION 不一致"
+          }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $exe = 'dist/gpt-refresh-fingerprint-windows-x64.exe'
+          $zip = 'dist/gpt-refresh-fingerprint-windows-x64.zip'
+          Copy-Item $source.FullName $exe -Force
+          Compress-Archive -Path $exe, '使用与构建说明.md' -DestinationPath $zip -Force
+          Get-FileHash -Path $exe, $zip -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: 上传本次构建产物
+        if: inputs.version != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpt-refresh-fingerprint-windows-x64
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            dist/gpt-refresh-fingerprint-windows-x64.exe
+            dist/gpt-refresh-fingerprint-windows-x64.zip
+            dist/SHA256SUMS.txt

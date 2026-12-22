@@ -131,7 +131,7 @@
   18% { opacity: .35; transform: scale(.9); }
 }
 
-.plan-settings {
+.settings-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -147,8 +147,8 @@
   color: var(--text-secondary);
 }
 
-.plan-settings h3 { color: var(--text-primary); font-size: 15px; margin-bottom: 6px; }
-.plan-settings label { color: var(--text-primary); font-weight: 600; }
+.settings-row h3 { color: var(--text-primary); font-size: 15px; margin-bottom: 6px; }
+.settings-row label { color: var(--text-primary); font-weight: 600; }
 .plan-interval {
   display: flex;
   align-items: center;

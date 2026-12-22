@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="background.css" />
   <link rel="stylesheet" href="plans.css" />
+  <link rel="stylesheet" href="close-window.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -73,7 +74,7 @@
       <header class="topbar">
         <div class="topbar-title-group">
           <h1 class="page-title" id="pageTitle">总览仪表盘</h1>
-          <p class="page-subtitle" id="pageSubtitle">双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号，点关闭自动缩进系统托盘</p>
+          <p class="page-subtitle" id="pageSubtitle">双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号</p>
         </div>
 
         <div class="topbar-actions">
@@ -278,7 +279,19 @@
         </section>
 
         <section class="tab-panel" id="panel-settings" aria-label="通用">
-          <section class="plan-settings" aria-labelledby="planTitle">
+          <section class="settings-row" aria-labelledby="closeBehaviorTitle">
+            <div>
+              <h3 id="closeBehaviorTitle">窗口关闭行为</h3>
+              <p id="closeBehaviorDesc">选择关闭窗口时的默认行为</p>
+              <p id="closeSettingError" role="alert"></p>
+            </div>
+            <select id="closeBehavior" aria-labelledby="closeBehaviorTitle" aria-describedby="closeBehaviorDesc" disabled>
+              <option value="ask">每次询问</option>
+              <option value="minimize">最小化到托盘</option>
+              <option value="quit">退出应用</option>
+            </select>
+          </section>
+          <section class="settings-row" aria-labelledby="planTitle">
             <div>
               <h3 id="planTitle">套餐同步</h3>
               <p>仅读取 Cockpit Tools 已保存的本地套餐摘要，不联网。</p>
@@ -406,11 +419,34 @@
     </div>
   </div>
 
+  <dialog id="closeDialog" aria-labelledby="closeTitle" aria-describedby="closeDesc">
+    <button type="button" id="cancelClose" aria-label="取消关闭">
+      <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+    </button>
+    <h2 id="closeTitle" tabindex="-1" autofocus>关闭窗口</h2>
+    <p id="closeDesc">请选择关闭窗口时的操作</p>
+    <button type="button" class="close-option" id="closeMinimize">
+      <span class="close-icon">
+        <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3v7h7m0-7-7 7M3 14h7v7m0-7-7 7"/></svg>
+      </span>
+      <span><strong>最小化到托盘</strong><small>应用将在后台继续运行</small></span>
+    </button>
+    <button type="button" class="close-option" id="closeQuit">
+      <span class="close-icon">
+        <svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/></svg>
+      </span>
+      <span><strong>退出应用</strong><small>完全关闭应用程序</small></span>
+    </button>
+    <label class="close-remember"><input type="checkbox" id="rememberClose" />记住我的选择，不再询问</label>
+    <p id="closeError" role="alert"></p>
+  </dialog>
+
   <!-- 右下角 Toast 容器 -->
   <div class="toast-stack" id="toastStack"></div>
 
   <script src="plans.js"></script>
   <script src="app.js"></script>
+  <script src="close-window.js"></script>
   <script src="background.js"></script>
 </body>
 </html>

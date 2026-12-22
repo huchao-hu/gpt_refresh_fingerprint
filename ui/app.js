@@ -9,7 +9,7 @@ const tauriEvent = window.__TAURI__?.event;
 const TAB_META = {
   overview: {
     title: "总览仪表盘",
-    subtitle: "双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号，点关闭自动缩进系统托盘",
+    subtitle: "双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号",
     showSearch: false,
   },
   accounts: {

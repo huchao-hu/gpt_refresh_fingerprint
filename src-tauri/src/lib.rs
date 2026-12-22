@@ -1,3 +1,4 @@
+mod close_window;
 mod manual_launch;
 mod plan_sync;
 
@@ -215,7 +216,7 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
-/// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与关闭缩进托盘）
+/// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与窗口关闭行为）
 pub fn run() {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
     let mut context = tauri::generate_context!();
@@ -268,7 +269,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(Arc::clone(&runtime))
+        .manage(close_window::PendingClose::default())
         .invoke_handler(tauri::generate_handler![
+            close_window::read_close_state,
+            close_window::save_close_behavior,
+            close_window::apply_close_action,
             plan_sync::watch_plan_badges,
             get_dashboard_snapshot,
             toggle_guard_watcher,
@@ -338,10 +343,7 @@ pub fn run() {
                             let _ = state.engine.launch_codex_manually();
                             state.emit_refresh(app);
                         }
-                        "quit" => {
-                            state.shutdown_flag.store(true, Ordering::SeqCst);
-                            app.exit(0);
-                        }
+                        "quit" => close_window::quit(app),
                         _ => {}
                     }
                 })
@@ -376,13 +378,10 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 点击右上角关闭按钮默认隐藏到系统托盘，保持静默后台守护
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if window.hide().is_ok() {
-                    for view in window.webviews() {
-                        let _ = view.hide();
-                    }
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    close_window::request(window);
                 }
             }
         })

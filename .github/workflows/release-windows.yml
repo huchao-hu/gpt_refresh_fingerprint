@@ -2,76 +2,79 @@ name: Build & Release Windows
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [master]
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       release_version:
-        description: '可选：手动构建备注版本号（留空则使用默认版本号）'
+        description: '只构建不发布，可指定版本号（如 0.1.1），留空使用源码版本'
+        type: string
         required: false
-        default: ''
 
 permissions:
-  contents: write
+  contents: read
 
-env:
-  CARGO_TERM_COLOR: always
+# 取号、构建、发布共用同一条队列。手动试构建无需等待正式发布。
+concurrency:
+  group: windows-release-${{ github.event_name == 'push' && 'publish' || github.run_id }}
+  queue: max
 
 jobs:
-  build-windows:
-    name: 构建 Windows x64 单文件便携版
-    runs-on: windows-latest
+  prepare:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
-      - name: 拉取代码
-        uses: actions/checkout@v4
-
-      - name: 安装 Rust 稳定版工具链
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v6
+        id: source
         with:
-          targets: x86_64-pc-windows-msvc
+          persist-credentials: false
+      - name: 确认提交和版本，跳过已发布的提交
+        id: plan
+        uses: actions/github-script@v9
+        env:
+          COMMIT: ${{ steps.source.outputs.commit }}
+          MANUAL_VERSION: ${{ inputs.release_version }}
+        with:
+          script: |
+            const release = require('./.github/scripts/release.cjs');
+            const version = await release.plan(github, context, process.env.COMMIT, process.env.MANUAL_VERSION);
+            core.setOutput('version', version);
+            core.info(version ? '构建 v' + version : '此提交已发布，无需重复构建。');
 
-      - name: 缓存 Cargo 依赖
-        uses: Swatinem/rust-cache@v2
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.version != ''
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      commit: ${{ needs.prepare.outputs.commit }}
 
-      - name: 构建 Release 单文件 EXE
-        run: cargo build --release --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
-
-      - name: 整理便携产物与 SHA256 校验文件
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $srcExe = "target/x86_64-pc-windows-msvc/release/gpt-refresh-fingerprint.exe"
-          $outExe = "dist/gpt-refresh-fingerprint-windows-x64.exe"
-          $outZip = "dist/gpt-refresh-fingerprint-windows-x64.zip"
-
-          Copy-Item $srcExe $outExe -Force
-          Compress-Archive -Path $outExe, "使用与构建说明.md" -DestinationPath $outZip -Force
-
-          $hashes = @()
-          foreach ($f in @($outExe, $outZip)) {
-            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
-            $name = Split-Path $f -Leaf
-            $hashes += "$h  $name"
-          }
-          $hashes -join "`n" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
-
-          Get-ChildItem dist | Select-Object Name, Length
-
-      - name: 上传构建产物 (Actions Artifact)
-        uses: actions/upload-artifact@v4
+  publish:
+    needs: [prepare, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
         with:
           name: gpt-refresh-fingerprint-windows-x64
-          path: |
-            dist/gpt-refresh-fingerprint-windows-x64.exe
-            dist/gpt-refresh-fingerprint-windows-x64.zip
-            dist/SHA256SUMS.txt
-
-      - name: 发布 GitHub Release（仅 Tag v* 触发）
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+          path: ${{ runner.temp }}/release-files
+      - name: 核对标签、上传附件并公开完整版本
+        uses: actions/github-script@v9
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          DIST: ${{ runner.temp }}/release-files
         with:
-          generate_release_notes: true
-          files: |
-            dist/gpt-refresh-fingerprint-windows-x64.exe
-            dist/gpt-refresh-fingerprint-windows-x64.zip
-            dist/SHA256SUMS.txt
+          script: |
+            const release = require('./.github/scripts/release.cjs');
+            const url = await release.publish(github, context.repo, process.env.COMMIT, process.env.VERSION, process.env.DIST);
+            await core.summary.addLink('查看 v' + process.env.VERSION, url).write();
