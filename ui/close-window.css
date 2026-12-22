@@ -1,14 +1,3 @@
-#closeBehavior {
-  min-width: 154px;
-  padding: 9px 12px;
-  border: 1px solid var(--ct-border);
-  border-radius: 10px;
-  background: var(--bg-surface-hover);
-  color: var(--text-primary);
-  font-size: 14px;
-  cursor: pointer;
-}
-
 #closeDialog {
   width: min(400px, 94vw);
   margin: auto;
@@ -40,7 +29,7 @@
   transition: background-color var(--transition), border-color var(--transition);
 }
 #closeDialog button:disabled { opacity: .6; cursor: wait; }
-#closeDialog :is(button, input):focus-visible, #closeBehavior:focus-visible {
+#closeDialog :is(button, input):focus-visible {
   outline: 2px solid var(--ct-primary);
   outline-offset: 2px;
 }

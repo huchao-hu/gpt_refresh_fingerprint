@@ -1,12 +1,10 @@
 #updateDetails[hidden], #updateTabs[hidden], #generalSettings[hidden],
 #updatePreferences[hidden], #updateShortcut[hidden], #updateDialog [hidden] { display: none; }
 #updateTabs { display: flex; gap: 24px; margin: 0 0 18px; border-bottom: 1px solid var(--ct-border); }
-#updateTabs button, #updateDialog button, #updateDetails button, #updateShortcut,
-#updatePreferences select {
+#updateTabs button, #updateDialog button, #updateDetails button, #updateShortcut {
   font: 14px var(--ct-font); background: var(--ct-control); color: var(--text-primary);
   border-radius: 9px; padding: 10px 16px; border: 0; cursor: pointer;
 }
-#updatePreferences select { min-width: 170px; background: var(--bg-surface-hover); border: 1px solid var(--ct-border); }
 #updateTabs button { border-radius: 0; background: none; padding: 9px 2px; color: var(--text-secondary); }
 #updateTabs button[aria-pressed="true"] { color: #8cbcfa; border-bottom: 2px solid var(--ct-primary); }
 #updateDialog button:hover, #updateDetails button:hover, #updateShortcut:hover { filter: brightness(1.15); }

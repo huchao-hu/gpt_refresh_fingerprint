@@ -228,36 +228,6 @@
   transform: rotate(180deg);
 }
 
-/* 新版 WebView2 支持可定制选择器，旧版继续用系统菜单和键盘交互。 */
-@supports (appearance: base-select) {
-  .skin-position select, .skin-position select::picker(select) { appearance: base-select; }
-  .skin-position select::picker-icon { display: none; }
-  .skin-position select { display: flex; align-items: center; }
-  .skin-position select::picker(select) {
-    margin-block: 6px;
-    border-radius: 16px;
-    padding: 8px;
-    border: 1px solid rgba(148,163,184,.14);
-    backdrop-filter: blur(14px);
-    background: rgba(15,23,42,.96);
-    box-shadow: 0 24px 48px -24px rgba(2,6,23,.7), 0 10px 18px -12px rgba(2,6,23,.5);
-  }
-  .skin-position option {
-    display: flex;
-    min-height: 42px;
-    padding: 0 12px;
-    align-items: center;
-    border-radius: 12px;
-    color: var(--text-primary);
-    font: 600 13px var(--ct-font);
-  }
-  .skin-position option::checkmark { order: 1; margin-left: auto; color: var(--ct-primary); }
-  .skin-position option:hover { background: color-mix(in srgb, var(--ct-primary) 16%, transparent); }
-  .skin-position option:checked {
-    background: linear-gradient(135deg, color-mix(in srgb, var(--ct-primary) 22%, transparent), color-mix(in srgb, var(--ct-primary) 12%, transparent));
-  }
-}
-
 .skin-actions, .skin-error { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .skin-actions { justify-content: flex-end; }
 .skin-error { color: var(--danger); }

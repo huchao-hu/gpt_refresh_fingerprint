@@ -1,0 +1,90 @@
+/* 通用设置的三个下拉框共用尺寸，保持右侧对齐。 */
+.settings-row select {
+  width: 208px;
+  max-width: 100%;
+  min-height: 42px;
+  padding: 0 16px;
+  border: 1px solid var(--ct-border);
+  border-radius: 10px;
+  background: var(--ct-control);
+  color: var(--text-primary);
+  font: 600 13px/1.6 var(--ct-font);
+  cursor: pointer;
+  transition: border-color .15s, box-shadow .15s;
+}
+.settings-row select:disabled { opacity: .6; cursor: not-allowed; }
+.settings-row select:enabled:hover { border-color: var(--ct-border-hover); }
+.settings-row select:is(:focus-visible, :open) {
+  border-color: var(--ct-primary);
+  box-shadow: 0 0 0 3px var(--ct-ring);
+  outline: none;
+}
+
+/* 保留原生 select 的键盘操作和 change 事件。旧版 WebView2 使用系统菜单。 */
+@supports (appearance: base-select) and selector(::picker(select)) {
+  :is(.settings-row, .skin-position, .page-size) select,
+  select::picker(select) {
+    appearance: base-select;
+  }
+  select { display: flex; align-items: center; }
+  :is(.skin-position, .page-size) select::picker-icon { display: none; }
+  .settings-row select::picker-icon {
+    content: "";
+    width: 7px;
+    height: 7px;
+    margin: 0 2px 3px auto;
+    border: solid var(--text-secondary);
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+    transition: transform .15s;
+  }
+  .settings-row select:open::picker-icon {
+    border-color: var(--ct-primary);
+    transform: translateY(3px) rotate(225deg);
+  }
+  select::picker(select) {
+    margin-block: 10px;
+    padding: 8px;
+    border: 1px solid rgba(148, 163, 184, .14);
+    border-radius: 16px;
+    background: rgba(15, 23, 42, .97);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 24px 48px -24px rgba(2, 6, 23, .7), 0 10px 18px -12px rgba(2, 6, 23, .5);
+  }
+  select option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    padding: 0 12px;
+    border-radius: 12px;
+    color: var(--text-primary);
+    font: 600 13px/1.6 var(--ct-font);
+    cursor: pointer;
+  }
+  select option + option { margin-block-start: 4px; }
+  select option:hover,
+  select:not(:has(option:hover)) option:focus-visible {
+    background: color-mix(in srgb, var(--ct-primary) 10%, transparent);
+  }
+  select:has(option:hover) option:focus-visible { outline: none; }
+  select:not(:has(option:hover)) option:focus-visible {
+    outline: 1px solid var(--ct-primary);
+    outline-offset: -1px;
+  }
+  select option:checked {
+    background: linear-gradient(135deg, color-mix(in srgb, var(--ct-primary) 22%, transparent), color-mix(in srgb, var(--ct-primary) 12%, transparent));
+  }
+  select option::checkmark {
+    content: "";
+    order: 1;
+    margin: 0 4px 3px auto;
+    width: 11px;
+    height: 6px;
+    border: solid var(--ct-primary);
+    border-width: 0 0 1.5px 1.5px;
+    transform: rotate(-45deg);
+  }
+  .page-size select::picker(select) { min-width: 134px; }
+  .page-size option { background-color: transparent; }
+}
