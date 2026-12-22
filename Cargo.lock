@@ -1299,13 +1299,16 @@ name = "gpt-refresh-fingerprint"
 version = "1.0.0"
 dependencies = [
  "gpt-refresh-core",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "tokio",
  "windows",
  "windows-future",
+ "winreg",
 ]
 
 [[package]]

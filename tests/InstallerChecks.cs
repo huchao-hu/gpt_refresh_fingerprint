@@ -9,28 +9,56 @@ using System.Windows.Media.Imaging;
 
 public static class InstallerChecks
 {
+    static void CheckLayout(Window window, int minHeight, int maxHeight, string filename)
+    {
+        var panel = (FrameworkElement)window.Content;
+        panel.Measure(new Size(window.Width, 800));
+        panel.Arrange(new Rect(0, 0, window.Width, panel.DesiredSize.Height));
+        panel.UpdateLayout();
+        if (panel.ActualHeight < minHeight || panel.ActualHeight > maxHeight) throw new Exception("Window layout: " + filename);
+        string preview = Environment.GetEnvironmentVariable("AEGIS_TEST_PREVIEW");
+        if (String.IsNullOrEmpty(preview)) return;
+        var pixels = new RenderTargetBitmap((int)window.Width,(int)Math.Ceiling(panel.ActualHeight),96,96,PixelFormats.Pbgra32);
+        pixels.Render(panel);
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(pixels));
+        using (var file=File.Create(Path.Combine(preview,filename))) png.Save(file);
+    }
+
     public static void Run(string root)
     {
+        if (!Deployment.IsUpgrade("0.1.9", "0.1.10") || Deployment.IsUpgrade(null, "0.1.10")
+            || Deployment.IsUpgrade("0.1.10", "0.1.10") || Deployment.IsUpgrade("0.1.10", "0.1.9"))
+            throw new Exception("Unexpected upgrade notification");
+        var updateArgs = new[] { "/P", "/UPDATE", "/R", "/ARGS", "--minimized", "--unknown" };
+        if (!Wizard.IsUpdate(updateArgs) || !Wizard.IsUpdate(new[] { "/P", "/R", "/UPDATE", "/ARGS" })
+            || Wizard.IsUpdate(new[] { "/P", "/ARGS", "/UPDATE" }) || Wizard.IsUpdate(new string[0]))
+            throw new Exception("Unexpected updater mode");
+        if (Wizard.RestartArguments(updateArgs) != "--minimized"
+            || Wizard.RestartArguments(new[] { "/UPDATE", "/R", "/ARGS", "--unknown" }) != "")
+            throw new Exception("Unexpected relaunch arguments");
+
+        // 只构造窗口，不进入 Main，不替换真实文件或启动应用。
+        var automatic = new Wizard(false, true);
+        var progressWindow = (Window)typeof(Wizard).GetField("window", BindingFlags.Instance|BindingFlags.NonPublic).GetValue(automatic);
+        foreach (string name in new[] { "Bar", "Artwork", "Product", "Info", "Removal", "Primary", "Custom", "Options" })
+            if (((FrameworkElement)progressWindow.FindName(name)).Visibility != Visibility.Collapsed)
+                throw new Exception("Interactive UI visible in update mode: " + name);
+        foreach (string name in new[] { "UpdateHeader", "Progress" })
+            if (((FrameworkElement)progressWindow.FindName(name)).Visibility != Visibility.Visible)
+                throw new Exception("Missing update UI: " + name);
+        typeof(Wizard).GetMethod("Progress", BindingFlags.Instance|BindingFlags.NonPublic)
+            .Invoke(automatic, new object[] { 75, "正在替换旧版本" });
+        CheckLayout(progressWindow, 100, 200, "update-installing.png");
+        progressWindow.Close();
+
         foreach (bool removing in new[] {false,true})
         {
             var wizard = new Wizard(removing, false);
             var window = (Window)typeof(Wizard).GetField("window", BindingFlags.Instance|BindingFlags.NonPublic).GetValue(wizard);
             if (((System.Windows.Controls.CheckBox)window.FindName("Erase")).IsChecked != false)
                 throw new Exception("Unexpected cleanup default");
-            var panel = (FrameworkElement)window.Content;
-            panel.Measure(new Size(568, 800));
-            panel.Arrange(new Rect(0, 0, 568, panel.DesiredSize.Height));
-            panel.UpdateLayout();
-            if (panel.ActualHeight < 400 || panel.ActualHeight > 650) throw new Exception("Window layout");
-            string preview = Environment.GetEnvironmentVariable("AEGIS_TEST_PREVIEW");
-            if (!String.IsNullOrEmpty(preview))
-            {
-                var pixels = new RenderTargetBitmap(568,(int)Math.Ceiling(panel.ActualHeight),96,96,PixelFormats.Pbgra32);
-                pixels.Render(panel);
-                var png = new PngBitmapEncoder();
-                png.Frames.Add(BitmapFrame.Create(pixels));
-                using (var file=File.Create(Path.Combine(preview,removing ? "remove.png" : "setup.png"))) png.Save(file);
-            }
+            CheckLayout(window, 400, 650, removing ? "remove.png" : "setup.png");
             window.Close();
         }
         string[] keep = { @".codex\auth.json", @".codex\installation_id", @".codex\sessions\test",

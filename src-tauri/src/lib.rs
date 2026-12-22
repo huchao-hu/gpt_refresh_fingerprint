@@ -280,13 +280,21 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             installed_version,
             #[cfg(feature = "installed")]
+            updater::take_updated_from,
+            #[cfg(feature = "installed")]
             updater::check_update,
             #[cfg(feature = "installed")]
             updater::download_update,
             #[cfg(feature = "installed")]
+            updater::cancel_update_download,
+            #[cfg(feature = "installed")]
+            updater::discard_update,
+            #[cfg(feature = "installed")]
             updater::install_update,
             #[cfg(feature = "installed")]
             updater::release_history,
+            #[cfg(feature = "installed")]
+            updater::get_release_history,
             close_window::read_close_state,
             close_window::save_close_behavior,
             close_window::apply_close_action,

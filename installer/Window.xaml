@@ -31,8 +31,8 @@
     </Style>
   </Window.Resources>
   <Border BorderBrush="#3C4D62" BorderThickness="1" CornerRadius="15" Background="#101B2E">
-    <Grid MinHeight="412">
-      <Grid VerticalAlignment="Top" Height="220" IsHitTestVisible="False">
+    <Grid Name="Layout" MinHeight="412">
+      <Grid Name="Artwork" VerticalAlignment="Top" Height="220" IsHitTestVisible="False">
         <Grid.Background>
           <RadialGradientBrush RadiusX=".53" RadiusY=".55">
             <GradientStop Color="#185258" Offset="0"/><GradientStop Color="#00101B2E" Offset="1"/>
@@ -48,8 +48,15 @@
                 Foreground="#B9CBE0" Content="×" AutomationProperties.Name="关闭"/>
         <TextBlock Name="Caption" Margin="18,0" FontSize="12" VerticalAlignment="Center" Foreground="#A0B2C9"/>
       </DockPanel>
-      <StackPanel Margin="34,176,34,30">
-        <TextBlock Text="Codex Aegis" FontFamily="Segoe UI" FontSize="32" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+      <StackPanel Name="Body" Margin="34,176,34,30">
+        <DockPanel Name="UpdateHeader" Visibility="Collapsed" Margin="0,0,0,20">
+          <Image Name="UpdateBrand" Width="40" Height="40" Margin="0,0,12,0" RenderOptions.BitmapScalingMode="HighQuality"/>
+          <StackPanel VerticalAlignment="Center">
+            <TextBlock Text="正在更新 Codex Aegis" FontSize="16" FontWeight="SemiBold"/>
+            <TextBlock Name="UpdateVersion" Margin="0,4,0,0" FontSize="12" Foreground="#B0C5D8"/>
+          </StackPanel>
+        </DockPanel>
+        <TextBlock Name="Product" Text="Codex Aegis" FontFamily="Segoe UI" FontSize="32" FontWeight="SemiBold" HorizontalAlignment="Center"/>
         <TextBlock Name="Info" Margin="0,8,0,26" HorizontalAlignment="Center" Foreground="#B0C5D8"/>
         <StackPanel Name="Progress" Visibility="Collapsed" Width="350">
           <DockPanel>

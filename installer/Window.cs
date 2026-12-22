@@ -16,13 +16,24 @@ internal class Wizard
 {
     static readonly Assembly Source = Assembly.GetExecutingAssembly();
     readonly Window window;
-    readonly bool remove, update;
+    readonly bool remove;
     bool busy, done;
     string dir;
     T Control<T>(string name) where T : FrameworkElement { return (T)window.FindName(name); }
     void Display(string name, bool visible) { Control<FrameworkElement>(name).Visibility = visible ? Visibility.Visible : Visibility.Collapsed; }
     Button ActionButton { get { return Control<Button>("Primary"); } }
     CheckBox Erase { get { return Control<CheckBox>("Erase"); } }
+
+    // /ARGS 之后是旧版应用的启动参数，不能将其当作安装指令。
+    internal static bool IsUpdate(string[] args)
+    {
+        return args.TakeWhile(arg => arg != "/ARGS").Contains("/UPDATE");
+    }
+
+    internal static string RestartArguments(string[] args)
+    {
+        return args.SkipWhile(arg => arg != "/ARGS").Contains("--minimized") ? "--minimized" : "";
+    }
 
     [STAThread]
     static int Main(string[] args)
@@ -42,10 +53,16 @@ internal class Wizard
             using (var mutex = new Mutex(false, @"Local\CodexAegis_Setup", out created))
             {
                 if (!created) throw new IOException("已有安装或卸载窗口，请先完成操作。");
-                bool update = !remove && args.Contains("/UPDATE");
+                bool update = !remove && IsUpdate(args);
                 if ((remove || update) && Deployment.Installed == null)
                     throw new IOException("没有找到安装记录，请重新运行安装程序。");
                 var wizard = new Wizard(remove, update);
+                if (update)
+                {
+                    wizard.busy = true;
+                    string launchArgs = RestartArguments(args);
+                    wizard.window.ContentRendered += (s,e) => wizard.RunUpdate(launchArgs);
+                }
                 wizard.window.ShowDialog();
                 return wizard.done ? 0 : 1;
             }
@@ -56,7 +73,6 @@ internal class Wizard
     internal Wizard(bool uninstall, bool automatic)
     {
         remove = uninstall;
-        update = automatic;
         using (var stream = Source.GetManifestResourceStream("Window.xaml"))
             window = (Window)XamlReader.Load(stream);
         var bitmap = new BitmapImage();
@@ -68,13 +84,29 @@ internal class Wizard
             bitmap.EndInit();
         }
         window.Icon = bitmap;
+        window.Closing += (s,e) => e.Cancel = busy;
+        if (automatic)
+        {
+            // 在首次绘制前切换至仅显示进度的布局，不进入手动安装流程。
+            window.Title = "正在更新 Codex Aegis";
+            window.Width = 396;
+            Control<Grid>("Layout").MinHeight = 0;
+            Control<StackPanel>("Body").Margin = new Thickness(24,22,24,12);
+            Control<StackPanel>("Progress").Width = Double.NaN;
+            foreach (var name in new[] { "Bar", "Artwork", "Product", "Info", "Primary", "Custom" }) Display(name, false);
+            Control<Image>("UpdateBrand").Source = bitmap;
+            Control<TextBlock>("UpdateVersion").Text = "v" + Deployment.VersionText + "  ·  完成后自动重启";
+            Display("UpdateHeader", true);
+            Display("Progress", true);
+            Progress(0, "正在等待旧版本退出");
+            return;
+        }
         Control<Image>("Brand").Source = bitmap;
         DrawWaves(Control<Canvas>("Waves"));
         Control<TextBlock>("Caption").Text = remove ? "卸载程序" : "安装程序";
         Control<TextBlock>("Info").Text = remove ? "将移除应用程序及其快捷方式" : "Windows x64   ·   v" + Deployment.VersionText;
         Control<DockPanel>("Bar").MouseLeftButtonDown += (s,e) => { if (e.ButtonState == MouseButtonState.Pressed) window.DragMove(); };
         Control<Button>("Exit").Click += (s,e) => window.Close();
-        window.Closing += (s,e) => e.Cancel = busy;
         Control<TextBox>("Location").Text = Deployment.Installed ?? Deployment.DefaultDir;
         Control<CheckBox>("Desktop").IsChecked = Deployment.Desktop;
         Control<Button>("Browse").Click += (s,e) => {
@@ -95,7 +127,6 @@ internal class Wizard
         Warning();
         Initial();
         ActionButton.Click += (s,e) => Run();
-        if (update) window.ContentRendered += (s,e) => { if (!done && !busy) Run(); };
     }
 
     void Initial()
@@ -130,6 +161,35 @@ internal class Wizard
         }));
     }
 
+    static void Launch(string path, string args)
+    {
+        Process.Start(new ProcessStartInfo(Path.Combine(path, Deployment.App), args) { WorkingDirectory = path });
+    }
+
+    async void RunUpdate(string launchArgs)
+    {
+        if (dir != null) return;
+        dir = Deployment.Installed;
+        bool installed = false;
+        try
+        {
+            await Task.Run(() => Deployment.Install(dir, Deployment.Desktop, Progress, true));
+            installed = true;
+            Launch(dir, launchArgs);
+            done = true;
+        }
+        catch (Exception e)
+        {
+            string message = installed ? "更新已完成，请手动启动 Codex Aegis。" : "更新未完成，请重新打开 Codex Aegis 后重试。";
+            MessageBox.Show(window, message + Environment.NewLine + e.Message, "Codex Aegis", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        finally
+        {
+            busy = false;
+            window.Close();
+        }
+    }
+
     async void Run()
     {
         if (busy) return;
@@ -158,9 +218,9 @@ internal class Wizard
                 Display("Primary", true);
                 Control<TextBlock>("Info").Text = remove ? (clear ? "卸载完成，已清理应用数据" : "卸载完成，已保留应用数据") : "✓  安装完成";
                 ActionButton.Content = remove ? "完成" : "立即启动　→";
-                if (!update) return;
+                return;
             }
-            if (!remove) Process.Start(new ProcessStartInfo(Path.Combine(dir, Deployment.App)) { WorkingDirectory = dir });
+            if (!remove) Launch(dir, "");
             window.Close();
         }
         catch (Exception e)

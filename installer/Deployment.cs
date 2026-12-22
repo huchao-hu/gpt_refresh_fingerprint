@@ -26,7 +26,13 @@ internal static class Deployment
             return reg == null ? null : reg.GetValue(name) as string;
     }
 
-    static void Register(string dir, string version, bool desktop)
+    internal static bool IsUpgrade(string previous, string current)
+    {
+        Version old;
+        return Version.TryParse(previous, out old) && old < new Version(current);
+    }
+
+    static void Register(string dir, string version, bool desktop, string previous = null)
     {
         using (RegistryKey reg = Registry.CurrentUser.CreateSubKey(Key))
         {
@@ -38,6 +44,9 @@ internal static class Deployment
             reg.SetValue("DesktopShortcut", desktop ? "1" : "0");
             reg.SetValue("NoModify", 1);
             reg.SetValue("NoRepair", 1);
+            // 只有跨版本升级才留下通知。首次安装、同版覆盖和回滚均清除标记。
+            if (IsUpgrade(previous, version)) reg.SetValue("UpdatedFrom", previous);
+            else reg.DeleteValue("UpdatedFrom", false);
         }
     }
 
@@ -78,22 +87,26 @@ internal static class Deployment
     }
 
     // 旧版从托盘退出前仍持有此句柄。只等待，不结束任何应用进程。
-    static Mutex Exclusive()
+    static Mutex Exclusive(bool updating = false)
     {
-        for (int i=0; i<40; ++i)
+        // 更新器可能先于旧进程结束而启动，留出最多约 20 秒等待资源释放。
+        int attempts = updating ? 80 : 40;
+        for (int i=0; i<attempts; ++i)
         {
             bool created;
             var handle = new Mutex(false, Guard, out created);
             if (created) return handle;
             handle.Dispose();
-            Thread.Sleep(100);
+            Thread.Sleep(updating ? 250 : 100);
         }
         throw new IOException("请先从系统托盘彻底退出 Codex Aegis（含便携版），再重试。");
     }
 
-    internal static void Install(string path, bool desktop, Action<int,string> progress)
+    internal static void Install(string path, bool desktop, Action<int,string> progress, bool updating = false)
     {
-        using (Exclusive())
+        if (updating && Installed == null)
+            throw new IOException("没有找到安装记录，请重新运行安装程序。");
+        using (Exclusive(updating))
         {
             string dir = Location(path, Installed);
             if (!String.Equals(Read("InstallLocation"), Installed, StringComparison.OrdinalIgnoreCase))
@@ -123,7 +136,7 @@ internal static class Deployment
                         }
                     }
                 }
-                progress(75, "正在安装 Codex Aegis");
+                progress(75, updating ? "正在替换旧版本" : "正在安装 Codex Aegis");
                 foreach (string name in Files)
                 {
                     string dest = Path.Combine(dir, name), source = Path.Combine(stage, name);
@@ -131,11 +144,15 @@ internal static class Deployment
                     else File.Move(source, dest);
                     replaced.Add(name);
                 }
-                progress(90, "正在注册应用和快捷方式");
+                progress(90, updating ? "正在更新版本信息" : "正在注册应用和快捷方式");
                 registering = true;
-                Register(dir, VersionText, desktop);
-                Shortcut(dir, Environment.SpecialFolder.Programs, true);
-                Shortcut(dir, Environment.SpecialFolder.DesktopDirectory, desktop);
+                Register(dir, VersionText, desktop, Installed == null ? null : old);
+                // 沿用现有快捷方式，包括用户手动删除或调整过的快捷方式。
+                if (!updating)
+                {
+                    Shortcut(dir, Environment.SpecialFolder.Programs, true);
+                    Shortcut(dir, Environment.SpecialFolder.DesktopDirectory, desktop);
+                }
                 committed = true;
             }
             catch
@@ -150,8 +167,11 @@ internal static class Deployment
                 {
                     if (Installed != null) Register(dir, old, Desktop);
                     else Registry.CurrentUser.DeleteSubKey(Key, false);
-                    Shortcut(dir, Environment.SpecialFolder.Programs, Installed != null);
-                    Shortcut(dir, Environment.SpecialFolder.DesktopDirectory, Installed != null && Desktop);
+                    if (!updating)
+                    {
+                        Shortcut(dir, Environment.SpecialFolder.Programs, Installed != null);
+                        Shortcut(dir, Environment.SpecialFolder.DesktopDirectory, Installed != null && Desktop);
+                    }
                 }
                 throw;
             }
@@ -164,7 +184,7 @@ internal static class Deployment
                 }
                 AegisData.RemoveEmpty(stage);
             }
-            progress(100, "安装完成");
+            progress(100, updating ? "更新完成，正在重启" : "安装完成");
         }
     }
 
