@@ -321,7 +321,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("Codex 指纹隔离守护 · GPT Refresh Fingerprint")
+                .tooltip(app.package_info().name.as_str())
                 .on_menu_event(|app, event| {
                     let state = app.state::<Arc<AppRuntimeState>>();
                     match event.id.as_ref() {

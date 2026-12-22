@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "gpt-refresh-fingerprint",
+  "productName": "Codex Aegis",
   "version": "1.0.0",
   "identifier": "com.goelia.gpt-refresh-fingerprint",
   "build": {
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Codex 指纹隔离守护 · GPT Refresh Fingerprint",
+        "title": "Codex Aegis",
         "width": 1160,
         "height": 760,
         "minWidth": 940,

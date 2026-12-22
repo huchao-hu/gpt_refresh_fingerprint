@@ -5,12 +5,13 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { stableTag, validate } = require("./set-version.cjs");
 
-const fileTypes = {
-  "gpt-refresh-fingerprint-windows-x64.exe": "application/octet-stream",
-  "gpt-refresh-fingerprint-windows-x64.zip": "application/zip",
-  "SHA256SUMS.txt": "text/plain",
-};
-const files = Object.keys(fileTypes);
+function assetTypes(tag) {
+  return {
+    "CodexAegis.exe": "application/octet-stream",
+    ["CodexAegis-" + tag + ".zip"]: "application/zip",
+    "SHA256SUMS.txt": "text/plain",
+  };
+}
 
 function compare(a, b) {
   const left = a.slice(1).split(".").map(Number);
@@ -36,7 +37,11 @@ async function releaseFor(github, repo, tag) {
 
 function complete(release) {
   if (!release || release.draft) return false;
-  if (!files.every(name => release.assets.some(a => a.name === name && a.state === "uploaded" && a.size > 0))) {
+  // 只在识别已公开的历史版本时兼容原命名，不混用新旧附件。
+  const legacy = ["gpt-refresh-fingerprint-windows-x64.exe", "gpt-refresh-fingerprint-windows-x64.zip", "SHA256SUMS.txt"];
+  const uploaded = new Set(release.assets.filter(a => a.state === "uploaded" && a.size > 0).map(a => a.name));
+  const hasAll = names => names.every(name => uploaded.has(name));
+  if (!hasAll(Object.keys(assetTypes(release.tag_name))) && !hasAll(legacy)) {
     throw new Error(release.tag_name + " 已公开但附件不完整，停止自动覆盖");
   }
   return true;
@@ -65,12 +70,12 @@ async function plan(github, context, commit, manualVersion) {
   return validate([major, minor, Number(patch) + 1].join("."));
 }
 
-function readAssets(dir) {
-  const assets = files.map(name => {
+function readAssets(dir, tag) {
+  const assets = Object.entries(assetTypes(tag)).map(([name, type]) => {
     const data = readFileSync(join(dir, name));
     if (!data.length) throw new Error(name + " 是空文件");
     const digest = "sha256:" + createHash("sha256").update(data).digest("hex");
-    return { name, data, digest };
+    return { name, type, data, digest };
   });
   const expected = assets.slice(0, -1).map(a => a.digest.slice(7) + "  " + a.name).join("\n");
   if (assets.at(-1).data.toString("ascii").replaceAll("\r\n", "\n").trimEnd() !== expected) {
@@ -127,7 +132,7 @@ async function publish(github, repo, commit, version, dir) {
   }
   if (complete(release)) return release.html_url;
 
-  const assets = readAssets(dir);
+  const assets = readAssets(dir, tag);
   // 先锁定成功构建的提交。即使后续上传失败，重跑也能找回同一个版本。
   if (!existing) await git.createRef({ ...repo, ref: "refs/tags/" + tag, sha: commit });
   if (!release) {
@@ -144,7 +149,7 @@ async function publish(github, repo, commit, version, dir) {
     if (old) await repos.deleteReleaseAsset({ ...repo, asset_id: old.id });
     await repos.uploadReleaseAsset({
       ...params, name: asset.name, data: asset.data,
-      headers: { "content-type": fileTypes[asset.name], "content-length": asset.data.length },
+      headers: { "content-type": asset.type, "content-length": asset.data.length },
     });
   }
   const { data: uploaded } = await repos.listReleaseAssets(params);

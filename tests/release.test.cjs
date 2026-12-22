@@ -10,8 +10,8 @@ const { setVersion } = require("../.github/scripts/set-version.cjs");
 const push = { eventName: "push", ref: "refs/heads/master", repo: { owner: "test", repo: "test" } };
 const tag = (name, sha) => ({ name, commit: { sha } });
 const hash = data => createHash("sha256").update(data).digest("hex");
-const exe = "gpt-refresh-fingerprint-windows-x64.exe";
-const zip = "gpt-refresh-fingerprint-windows-x64.zip";
+const exe = "CodexAegis.exe";
+const zip = "CodexAegis-v0.1.1.zip";
 
 function temp(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "guard-release-"));
@@ -19,9 +19,9 @@ function temp(t) {
   return dir;
 }
 
-function assets(t) {
+function assets(t, archive = zip) {
   const dir = temp(t);
-  const sums = [exe, zip].map(name => {
+  const sums = [exe, archive].map(name => {
     const data = "test data for " + name;
     fs.writeFileSync(join(dir, name), data);
     return hash(data) + "  " + name;
@@ -43,7 +43,7 @@ function mock(tags = [tag("v0.1.0", "previous")]) {
     async uploadReleaseAsset({ name, data, headers }) {
       assert(releases[0].draft);
       assert.equal(headers["content-length"], data.length);
-      assert.equal(headers["content-type"], name === exe ? "application/octet-stream" : name === zip ? "application/zip" : "text/plain");
+      assert.equal(headers["content-type"], name === exe ? "application/octet-stream" : name.endsWith(".zip") ? "application/zip" : "text/plain");
       releases[0].assets.push({ name, state: "uploaded", size: data.length, digest: "sha256:" + hash(data) });
     },
     async listReleaseAssets() { return { data: releases[0].assets }; },
@@ -78,6 +78,28 @@ test("手动试构建不需要远程接口，显式标签必须匹配提交", as
   const explicit = { ...push, ref: "refs/tags/v0.1.0" };
   assert.equal(await plan(github, explicit, "previous"), "0.1.0");
   await assert.rejects(plan(github, explicit, "other"), /其他提交/);
+});
+
+test("EXE 名称固定，ZIP 跟随版本，拒绝使用其他版本的压缩包", async t => {
+  const { github, releases, tags } = mock();
+  const archive = "CodexAegis-v0.1.10.zip";
+  await assert.rejects(publish(github, push.repo, "tip", "0.1.10", assets(t)), /CodexAegis-v0\.1\.10\.zip/);
+  assert.equal(tags.length, 1);
+  await publish(github, push.repo, "tip", "0.1.10", assets(t, archive));
+  assert.deepEqual(releases[0].assets.map(a => a.name), [exe, archive, "SHA256SUMS.txt"]);
+  assert.equal(await plan(github, push, "tip"), "");
+  releases[0].assets[1].name = zip;
+  await assert.rejects(plan(github, push, "tip"), /附件不完整/);
+});
+
+test("改名前完整发布的版本仍能识别，缺少旧版附件时停止覆盖", async () => {
+  const { github, releases } = mock();
+  const old = ["gpt-refresh-fingerprint-windows-x64.exe", "gpt-refresh-fingerprint-windows-x64.zip", "SHA256SUMS.txt"]
+    .map(name => ({ name, state: "uploaded", size: 1 }));
+  releases.push({ tag_name: "v0.1.0", draft: false, assets: old });
+  assert.equal(await plan(github, push, "previous"), "");
+  old.shift();
+  await assert.rejects(plan(github, push, "previous"), /附件不完整/);
 });
 
 test("只在临时副本同步两个包、Cargo.lock 和 Tauri 的版本", t => {

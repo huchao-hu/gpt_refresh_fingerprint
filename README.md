@@ -1,4 +1,4 @@
-# GPT Refresh Fingerprint（Codex 账号指纹隔离守护 · Rust 桌面版）
+# Codex Aegis
 
 单文件 Windows 桌面托盘程序（Rust + Tauri v2），参考 Cockpit Tools 工作台风格设计，支持双通道每号 1:1 独立指纹隔离、房卡柜管理、降智旧指纹定点作废与 GitHub Actions 自动构建。
 

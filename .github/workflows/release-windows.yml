@@ -65,7 +65,7 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
-          name: gpt-refresh-fingerprint-windows-x64
+          name: CodexAegis-v${{ needs.prepare.outputs.version }}
           path: ${{ runner.temp }}/release-files
       - name: 核对标签、上传附件并公开完整版本
         uses: actions/github-script@v9

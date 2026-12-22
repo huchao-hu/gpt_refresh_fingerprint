@@ -1,5 +1,5 @@
 /**
- * Codex Guard · 仿 Cockpit Tools 风格桌面端交互脚本（零依赖纯原生 ES6）
+ * Codex Aegis · 仿 Cockpit Tools 风格桌面端交互脚本（零依赖纯原生 ES6）
  * 职责：封装 Tauri v2 IPC 调用、监听后台守护实时事件、渲染总览/房卡柜/作废库/审计日志
  */
 

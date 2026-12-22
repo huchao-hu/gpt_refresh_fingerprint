@@ -77,8 +77,8 @@ jobs:
             throw "EXE 版本 $($source.VersionInfo.ProductVersion) 与 $env:VERSION 不一致"
           }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          $exe = 'dist/gpt-refresh-fingerprint-windows-x64.exe'
-          $zip = 'dist/gpt-refresh-fingerprint-windows-x64.zip'
+          $exe = 'dist/CodexAegis.exe'
+          $zip = "dist/CodexAegis-v${env:VERSION}.zip"
           Copy-Item $source.FullName $exe -Force
           Compress-Archive -Path $exe, '使用与构建说明.md' -DestinationPath $zip -Force
           Get-FileHash -Path $exe, $zip -Algorithm SHA256 | ForEach-Object {
@@ -89,10 +89,10 @@ jobs:
         if: inputs.version != ''
         uses: actions/upload-artifact@v7
         with:
-          name: gpt-refresh-fingerprint-windows-x64
+          name: CodexAegis-v${{ inputs.version }}
           overwrite: true
           if-no-files-found: error
           path: |
-            dist/gpt-refresh-fingerprint-windows-x64.exe
-            dist/gpt-refresh-fingerprint-windows-x64.zip
+            dist/CodexAegis.exe
+            dist/CodexAegis-v${{ inputs.version }}.zip
             dist/SHA256SUMS.txt
