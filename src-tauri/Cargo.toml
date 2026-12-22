@@ -20,10 +20,6 @@ tauri-build = { version = "2", features = [] }
 [features]
 installed = ["dep:tauri-plugin-updater"]
 
-[dev-dependencies]
-base64 = "0.22"
-minisign-verify = "0.3"
-
 [dependencies]
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy"], optional = true }
 gpt-refresh-core = { path = "../crates/guard-core" }

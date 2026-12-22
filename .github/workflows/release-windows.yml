@@ -47,13 +47,100 @@ jobs:
   build:
     needs: prepare
     if: needs.prepare.outputs.version != ''
-    uses: ./.github/workflows/ci.yml
-    secrets:
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-    with:
-      version: ${{ needs.prepare.outputs.version }}
-      commit: ${{ needs.prepare.outputs.commit }}
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      AEGIS_UPDATE_PUBLIC_KEY: ${{ vars.AEGIS_UPDATE_PUBLIC_KEY || secrets.AEGIS_UPDATE_PUBLIC_KEY }}
+    steps:
+      - name: 提前检查更新签名配置
+        env:
+          HAS_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:AEGIS_UPDATE_PUBLIC_KEY)) { $missing += 'Variables → AEGIS_UPDATE_PUBLIC_KEY' }
+          if ($env:HAS_PRIVATE_KEY -ne 'true') { $missing += 'Secrets → TAURI_SIGNING_PRIVATE_KEY' }
+          if ($missing.Count) {
+            throw "请在仓库 Settings → Secrets and variables → Actions 配置 $($missing -join '、')。首次配置步骤见《使用与构建说明》。"
+          }
+          try {
+            $public = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:AEGIS_UPDATE_PUBLIC_KEY))
+            if ([Convert]::FromBase64String(($public.Trim() -split '\n')[-1]).Length -ne 42) { throw 'Invalid key' }
+          } catch { throw 'AEGIS_UPDATE_PUBLIC_KEY 格式错误，请填写 .key.pub 文件的完整内容。' }
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: 同步本次构建的应用版本
+        run: node .github/scripts/set-version.cjs
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: 编译 Windows Release 单文件程序
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
+
+      - name: 核对 EXE 版本并生成便携 ZIP
+        shell: pwsh
+        run: |
+          $source = Get-Item 'target/x86_64-pc-windows-msvc/release/gpt-refresh-fingerprint.exe'
+          if ($source.VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw "EXE 版本 $($source.VersionInfo.ProductVersion) 与 $env:VERSION 不一致"
+          }
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $exe = 'dist/CodexAegis.exe'
+          $zip = "dist/CodexAegis-v${env:VERSION}.zip"
+          Copy-Item $source.FullName $exe -Force
+          Compress-Archive -Path $exe, '使用与构建说明.md' -DestinationPath $zip -Force
+
+      - name: 编译安装版并生成品牌安装程序
+        env:
+          AEGIS_REPOSITORY: ${{ github.repository }}
+        run: |
+          cargo build --locked --release --features installed --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./installer/package.ps1 -Version $env:VERSION
+
+      - name: 安装签名工具
+        run: npm install --prefix "$env:RUNNER_TEMP/aegis-cli" --ignore-scripts --no-audit --no-fund --save-exact "@tauri-apps/cli@2.13.1"
+
+      - name: 签署安装包和版本
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          & "$env:RUNNER_TEMP/aegis-cli/node_modules/.bin/tauri.cmd" signer sign --app-version $env:VERSION "dist/CodexAegis-Setup-v${env:VERSION}.exe"
+
+      - name: 验证安装包签名并生成校验文件
+        run: |
+          $setup = "dist/CodexAegis-Setup-v${env:VERSION}.exe"
+          $zip = "dist/CodexAegis-v${env:VERSION}.zip"
+          cargo run --locked --release -p aegis-verify-setup -- $setup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash -Path $setup, $zip -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
+          } | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: 上传本次构建产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: CodexAegis-v${{ needs.prepare.outputs.version }}
+          overwrite: true
+          if-no-files-found: error
+          path: |
+            dist/CodexAegis-Setup-v${{ needs.prepare.outputs.version }}.exe
+            dist/CodexAegis-Setup-v${{ needs.prepare.outputs.version }}.exe.sig
+            dist/CodexAegis-v${{ needs.prepare.outputs.version }}.zip
+            dist/SHA256SUMS.txt
 
   publish:
     needs: [prepare, build]

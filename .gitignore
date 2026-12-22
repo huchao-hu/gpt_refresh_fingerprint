@@ -1,6 +1,8 @@
 /src-tauri/target/
 /src-tauri/gen/
 /target/
+# 本机更新签名备份（含私钥和加密密码）
+/.tauri/codex-aegis/
 **/*.rs.bk
 *.pdb
 .DS_Store

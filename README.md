@@ -4,4 +4,4 @@ Windows 桌面托盘程序（Rust + Tauri v2），参考 Cockpit Tools 工作台
 
 在 [Releases](https://github.com/huchao-hu/gpt_refresh_fingerprint/releases/latest) 下载 Windows x64 安装包或便携 ZIP。安装版支持自定义目录、更新提醒和可选后台下载，卸载默认保留数据。便携版解压即用，不检测更新。
 
-维护者首次发布前须按[使用与构建说明](./使用与构建说明.md)配置更新签名密钥。之后推送 `master` 即可自动递增版本、测试、构建和发布。
+维护者首次发布前须按[使用与构建说明](./使用与构建说明.md)配置更新签名密钥。之后推送 `master` 即可自动递增版本、构建、签名和发布。测试由独立的 CI 工作流执行。

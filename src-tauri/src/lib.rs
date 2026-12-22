@@ -1,8 +1,6 @@
 mod close_window;
 mod manual_launch;
 mod plan_sync;
-#[cfg(test)]
-mod signature_check;
 #[cfg(feature = "installed")]
 mod updater;
 
