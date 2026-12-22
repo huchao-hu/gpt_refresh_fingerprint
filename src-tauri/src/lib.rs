@@ -1,6 +1,15 @@
 mod close_window;
 mod manual_launch;
 mod plan_sync;
+#[cfg(test)]
+mod signature_check;
+#[cfg(feature = "installed")]
+mod updater;
+
+#[tauri::command]
+fn installed_version() -> Option<&'static str> {
+    cfg!(feature = "installed").then_some(env!("CARGO_PKG_VERSION"))
+}
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -271,6 +280,15 @@ pub fn run() {
         .manage(Arc::clone(&runtime))
         .manage(close_window::PendingClose::default())
         .invoke_handler(tauri::generate_handler![
+            installed_version,
+            #[cfg(feature = "installed")]
+            updater::check_update,
+            #[cfg(feature = "installed")]
+            updater::download_update,
+            #[cfg(feature = "installed")]
+            updater::install_update,
+            #[cfg(feature = "installed")]
+            updater::release_history,
             close_window::read_close_state,
             close_window::save_close_behavior,
             close_window::apply_close_action,
@@ -286,6 +304,8 @@ pub fn run() {
             open_codex_folder_cmd,
         ])
         .setup(move |app| {
+            #[cfg(feature = "installed")]
+            updater::setup(app.handle())?;
             plan_sync::start(app.handle());
             // 保持原生窗口隐藏，让 WebView2 先完成首屏绘制，避免首次唤起时才初始化图形资源。
             if start_minimized {

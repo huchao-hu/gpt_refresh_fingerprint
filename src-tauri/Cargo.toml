@@ -17,7 +17,15 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+installed = ["dep:tauri-plugin-updater"]
+
+[dev-dependencies]
+base64 = "0.22"
+minisign-verify = "0.3"
+
 [dependencies]
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy"], optional = true }
 gpt-refresh-core = { path = "../crates/guard-core" }
 tauri = { version = "2", features = ["custom-protocol", "tray-icon", "image-png"] }
 serde = { version = "1", features = ["derive"] }

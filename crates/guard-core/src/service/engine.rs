@@ -51,6 +51,18 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         &self.logger
     }
 
+    /// Windows 更新器成功启动时会直接退出进程，必须等档案写入完成，并阻止新的迁移。
+    pub fn with_guard_paused<T>(
+        &self,
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = self
+            .op_lock
+            .lock()
+            .map_err(|_| "无法确认守护状态，请稍后重试")?;
+        action()
+    }
+
     /// 响应 auth.json 监测到的变化，按强类型状态机执行双通道隔离
     pub fn process_observed_auth(
         &self,

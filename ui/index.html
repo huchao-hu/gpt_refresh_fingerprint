@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="background.css" />
   <link rel="stylesheet" href="plans.css" />
   <link rel="stylesheet" href="close-window.css" />
+  <link rel="stylesheet" href="updates.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -48,6 +49,7 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button id="updateShortcut" hidden></button>
         <button class="guard-pill" id="btnToggleWatcher" title="点击暂停或恢复后台切号自动隔离守护">
           <span class="pulse-dot" id="guardDot"></span>
           <span class="guard-pill-text" id="guardPillText">守护运行中</span>
@@ -279,6 +281,17 @@
         </section>
 
         <section class="tab-panel" id="panel-settings" aria-label="通用">
+          <nav id="updateTabs" aria-label="设置分类" hidden>
+            <button id="updateGeneral" aria-pressed="true">通用</button>
+            <button id="updateAbout" aria-pressed="false">关于</button>
+          </nav>
+          <section class="settings-row" id="updateDetails" hidden>
+            <img width="48" height="48" alt="" src="brand.png">
+            <div><h3>Codex Aegis</h3><p id="updateVersion"></p><p id="updateStatus" role="status"></p></div>
+            <button id="releaseHistory">更新记录</button>
+            <button id="checkUpdate">检查更新</button>
+          </section>
+          <div id="generalSettings">
           <section class="settings-row" aria-labelledby="closeBehaviorTitle">
             <div>
               <h3 id="closeBehaviorTitle">窗口关闭行为</h3>
@@ -291,6 +304,21 @@
               <option value="quit">退出应用</option>
             </select>
           </section>
+          <div id="updatePreferences" hidden>
+            <section class="settings-row">
+              <div><h3>更新提醒</h3><p>启动时和运行期间每小时检查一次，发现新版本时弹窗提醒。</p></div>
+              <select aria-label="更新提醒" id="updateReminder">
+                <option value="on">开启（提示更新）</option><option value="off">关闭（不提示）</option>
+              </select>
+            </section>
+            <section class="settings-row">
+              <div><h3>后台自动更新</h3><p>在后台下载并验证更新包，确认重启后安装。</p></div>
+              <select aria-label="后台自动更新" id="updateAuto">
+                <option value="off">关闭（手动更新）</option><option value="on">开启（静默更新）</option>
+              </select>
+            </section>
+            <p id="updateSettingError" role="alert"></p>
+          </div>
           <section class="settings-row" aria-labelledby="planTitle">
             <div>
               <h3 id="planTitle">套餐同步</h3>
@@ -381,6 +409,7 @@
               </form>
             </dialog>
           </section>
+          </div>
         </section>
 
         <nav class="pagination-container" id="cardPagination" aria-label="列表分页" hidden>
@@ -444,9 +473,25 @@
   <!-- 右下角 Toast 容器 -->
   <div class="toast-stack" id="toastStack"></div>
 
+  <dialog id="updateDialog" aria-labelledby="updateTitle">
+    <header>
+      <img width="52" height="52" alt="" src="brand.png">
+      <div><h2 id="updateTitle"></h2><p id="updateFrom"></p></div>
+      <button id="updateClose" aria-label="关闭">×</button>
+    </header>
+    <div id="updateNotes"></div>
+    <progress id="updateProgress" aria-label="下载进度" max="100" hidden></progress>
+    <p id="updateHint" role="status"></p>
+    <footer>
+      <button id="updateSkip">跳过此版本</button>
+      <button id="updateLater">取消</button>
+      <button id="updateNow">立即更新</button>
+    </footer>
+  </dialog>
   <script src="plans.js"></script>
   <script src="app.js"></script>
   <script src="close-window.js"></script>
   <script src="background.js"></script>
+  <script src="updates.js"></script>
 </body>
 </html>

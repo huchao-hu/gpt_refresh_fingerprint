@@ -1,0 +1,29 @@
+param([Parameter(Mandatory)][string]$Version)
+$ErrorActionPreference = 'Stop'
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
+$framework = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
+$compiler = "$framework\csc.exe"
+$stage = "target\installer"
+New-Item -ItemType Directory -Force $stage, dist | Out-Null
+$app = 'target\x86_64-pc-windows-msvc\release\gpt-refresh-fingerprint.exe'
+if ((Get-Item $app).VersionInfo.ProductVersion -ne $Version) { throw 'Installed app version mismatch' }
+@"
+using System.Reflection;
+[assembly: AssemblyProduct("Codex Aegis")]
+[assembly: AssemblyInformationalVersion("$Version")]
+[assembly: AssemblyFileVersion("$Version.0")]
+"@ | Set-Content "$stage\Version.cs" -Encoding ascii
+$common = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',
+    "/lib:$framework\WPF",'/reference:PresentationFramework.dll,PresentationCore.dll,WindowsBase.dll,System.Xml.dll,System.Xaml.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll',
+    '/win32icon:src-tauri\icons\icon.ico','/resource:ui\brand.png,brand.png',
+    '/resource:installer\Window.xaml,Window.xaml', 'installer\Window.cs',
+    'installer\Deployment.cs','installer\Data.cs', "$stage\Version.cs")
+& $compiler @common "/out:$stage\Uninstall.exe"
+if ($LASTEXITCODE) { throw 'Uninstaller compilation failed' }
+$setup = "dist\CodexAegis-Setup-v$Version.exe"
+& $compiler @common "/resource:$app,CodexAegis.exe" "/resource:$stage\Uninstall.exe,Uninstall.exe" "/out:$setup"
+if ($LASTEXITCODE -or (Get-Item $setup).VersionInfo.ProductVersion -ne $Version) { throw 'Setup verification failed' }
+$resources = [Reflection.Assembly]::LoadFile((Resolve-Path $setup).Path).GetManifestResourceNames()
+foreach ($name in 'Window.xaml','brand.png','CodexAegis.exe','Uninstall.exe') {
+    if ($name -notin $resources) { throw "Missing resource $name" }
+}

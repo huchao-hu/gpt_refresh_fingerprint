@@ -1,0 +1,36 @@
+#updateDetails[hidden], #updateTabs[hidden], #generalSettings[hidden],
+#updatePreferences[hidden], #updateShortcut[hidden], #updateDialog [hidden] { display: none; }
+#updateTabs { display: flex; gap: 24px; margin: 0 0 18px; border-bottom: 1px solid var(--ct-border); }
+#updateTabs button, #updateDialog button, #updateDetails button, #updateShortcut,
+#updatePreferences select {
+  font: 14px var(--ct-font); background: var(--ct-control); color: var(--text-primary);
+  border-radius: 9px; padding: 10px 16px; border: 0; cursor: pointer;
+}
+#updatePreferences select { min-width: 170px; background: var(--bg-surface-hover); border: 1px solid var(--ct-border); }
+#updateTabs button { border-radius: 0; background: none; padding: 9px 2px; color: var(--text-secondary); }
+#updateTabs button[aria-pressed="true"] { color: #8cbcfa; border-bottom: 2px solid var(--ct-primary); }
+#updateDialog button:hover, #updateDetails button:hover, #updateShortcut:hover { filter: brightness(1.15); }
+#updateDialog button:disabled, #updateDetails button:disabled { opacity: .6; cursor: wait; }
+#updateDetails div { flex: 1; }
+#updateShortcut { width: 100%; background: var(--ct-nav-active); color: var(--text-info); margin-bottom: 10px; }
+#updateDialog {
+  margin: auto; width: min(500px, 95vw); padding: 26px; color: var(--text-primary);
+  background: var(--ct-panel); border: 1px solid var(--ct-border); border-radius: 16px; box-shadow: var(--shadow-card);
+}
+#updateDialog::backdrop { background: #050b1890; backdrop-filter: blur(5px); }
+#updateDialog header, #updateDialog footer { display: flex; align-items: center; gap: 12px; }
+#updateDialog h2 { font-size: 20px; margin-bottom: 4px; }
+#updateDialog p { color: var(--text-secondary); font-size: 13px; }
+#updateDialog #updateClose { margin-left: auto; align-self: flex-start; font-size: 24px; padding: 0 8px; }
+#updateDialog #updateSkip, #updateDialog #updateClose { color: var(--text-secondary); background: transparent; }
+#updateDialog #updateSkip { margin-right: auto; padding-left: 0; }
+#updateDialog footer { margin-top: 22px; justify-content: flex-end; }
+#updateDialog #updateNow, #updateDetails #checkUpdate { background: var(--ct-primary-hover); color: white; }
+#updateNotes {
+  margin: 20px 0 14px; padding: 16px 18px; border: 1px solid var(--ct-border); border-radius: 12px;
+  background: var(--bg-surface); max-height: 38vh; overflow: auto; font-size: 14px;
+  white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.8;
+}
+#updateProgress { width: 100%; height: 9px; accent-color: #5de1bf; margin-bottom: 10px; }
+#updateDialog #updateHint { color: #99f6e4; }
+#updateDialog #updateHint.error, #updateSettingError { color: #fda4af; }

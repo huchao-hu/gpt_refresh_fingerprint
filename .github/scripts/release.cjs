@@ -7,7 +7,7 @@ const { stableTag, validate } = require("./set-version.cjs");
 
 function assetTypes(tag) {
   return {
-    "CodexAegis.exe": "application/octet-stream",
+    ["CodexAegis-Setup-" + tag + ".exe"]: "application/octet-stream",
     ["CodexAegis-" + tag + ".zip"]: "application/zip",
     "SHA256SUMS.txt": "text/plain",
   };
@@ -41,7 +41,8 @@ function complete(release) {
   const legacy = ["gpt-refresh-fingerprint-windows-x64.exe", "gpt-refresh-fingerprint-windows-x64.zip", "SHA256SUMS.txt"];
   const uploaded = new Set(release.assets.filter(a => a.state === "uploaded" && a.size > 0).map(a => a.name));
   const hasAll = names => names.every(name => uploaded.has(name));
-  if (!hasAll(Object.keys(assetTypes(release.tag_name))) && !hasAll(legacy)) {
+  const portable = ["CodexAegis.exe", "CodexAegis-" + release.tag_name + ".zip", "SHA256SUMS.txt"];
+  if (!hasAll([...Object.keys(assetTypes(release.tag_name)), "latest.json"]) && !hasAll(portable) && !hasAll(legacy)) {
     throw new Error(release.tag_name + " 已公开但附件不完整，停止自动覆盖");
   }
   return true;
@@ -133,6 +134,9 @@ async function publish(github, repo, commit, version, dir) {
   if (complete(release)) return release.html_url;
 
   const assets = readAssets(dir, tag);
+  const setup = assets[0].name;
+  const signature = readFileSync(join(dir, setup + ".sig"), "utf8").trim();
+  if (!signature) throw new Error("缺少安装包签名");
   // 先锁定成功构建的提交。即使后续上传失败，重跑也能找回同一个版本。
   if (!existing) await git.createRef({ ...repo, ref: "refs/tags/" + tag, sha: commit });
   if (!release) {
@@ -142,6 +146,14 @@ async function publish(github, repo, commit, version, dir) {
     });
     release = result.data;
   }
+  // 清单与发布页共用同一份说明，更新客户端只下载有版本号的固定附件。
+  const { body, latest } = await describeRelease(repos, repo, records, release, tag, commit, tags);
+  const url = "https://github.com/" + repo.owner + "/" + repo.repo + "/releases/download/" + tag + "/" + setup;
+  const data = Buffer.from(JSON.stringify({
+    version, notes: body, platforms: { "windows-x86_64": { url, signature } },
+  }, null, 2));
+  assets.push({ name: "latest.json", type: "application/json", data,
+    digest: "sha256:" + createHash("sha256").update(data).digest("hex") });
   const params = { ...repo, release_id: release.id };
   for (const asset of assets) {
     const old = release.assets.find(a => a.name === asset.name);
@@ -162,7 +174,12 @@ async function publish(github, repo, commit, version, dir) {
   if (current.find(t => t.name === tag)?.commit.sha !== commit) {
     throw new Error(tag + " 标签发生变化，已停止发布");
   }
-  let latest = current[0].name === tag;
+  const result = await repos.updateRelease({ ...params, body, draft: false, make_latest: String(latest && current[0].name === tag) });
+  return result.data.html_url;
+}
+
+async function describeRelease(repos, repo, records, release, tag, commit, tags) {
+  let latest = !tags.length || compare(tags[0].name, tag) <= 0;
   let base = records.previous;
   if (latest) {
     const published = await repos.getLatestRelease(repo).catch(err => {
@@ -186,8 +203,7 @@ async function publish(github, repo, commit, version, dir) {
   const draft = release.body?.trim();
   const body = draft && !/^\*\*Full Changelog\*\*:\s*https:\/\/\S+$/i.test(draft)
     ? draft : releaseNotes(repo, tag, base, changes);
-  const result = await repos.updateRelease({ ...params, body, draft: false, make_latest: String(latest) });
-  return result.data.html_url;
+  return { body, latest };
 }
 
 module.exports = { plan, publish, releaseNotes };

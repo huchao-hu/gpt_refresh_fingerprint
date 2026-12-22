@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, master]
   workflow_call:
+    secrets:
+      TAURI_SIGNING_PRIVATE_KEY:
+        required: false
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD:
+        required: false
     inputs:
       version:
         type: string
@@ -38,6 +43,10 @@ jobs:
       - name: 运行前端与发布流程测试
         run: node --test "tests/*.test.cjs"
 
+      - name: 检查安装界面和数据清理范围
+        shell: powershell
+        run: ./tests/installer.ps1
+
       - name: 同步本次构建的应用版本
         if: inputs.version != ''
         env:
@@ -57,16 +66,19 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: 静态质量检查 (clippy)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
 
       - name: 运行沙箱隔离单元测试
-        run: cargo test --locked --workspace --verbose
+        run: cargo test --locked --workspace --all-features --verbose
 
       - name: 编译 Windows Release 单文件程序
         if: inputs.version != ''
         run: cargo build --locked --release --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
 
-      - name: 核对 EXE 版本并生成便携包与校验文件
+      - name: 核对 EXE 版本并生成便携 ZIP
         if: inputs.version != ''
         shell: pwsh
         env:
@@ -81,7 +93,45 @@ jobs:
           $zip = "dist/CodexAegis-v${env:VERSION}.zip"
           Copy-Item $source.FullName $exe -Force
           Compress-Archive -Path $exe, '使用与构建说明.md' -DestinationPath $zip -Force
-          Get-FileHash -Path $exe, $zip -Algorithm SHA256 | ForEach-Object {
+
+      - name: 编译安装版并生成品牌安装程序
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+          AEGIS_UPDATE_PUBLIC_KEY: ${{ vars.AEGIS_UPDATE_PUBLIC_KEY }}
+          AEGIS_REPOSITORY: ${{ github.repository }}
+        run: |
+          if (!$env:AEGIS_UPDATE_PUBLIC_KEY) { throw '请先配置 AEGIS_UPDATE_PUBLIC_KEY，见使用与构建说明' }
+          cargo build --locked --release --features installed --target x86_64-pc-windows-msvc -p gpt-refresh-fingerprint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./installer/package.ps1 -Version $env:VERSION
+
+      - name: 安装签名工具
+        if: inputs.version != ''
+        run: npm install --prefix "$env:RUNNER_TEMP/aegis-cli" --ignore-scripts --no-audit --no-fund --save-exact "@tauri-apps/cli@2.13.1"
+
+      - name: 签署安装包和版本
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (!$env:TAURI_SIGNING_PRIVATE_KEY) { throw '请先配置 TAURI_SIGNING_PRIVATE_KEY，见使用与构建说明' }
+          & "$env:RUNNER_TEMP/aegis-cli/node_modules/.bin/tauri.cmd" signer sign --app-version $env:VERSION "dist/CodexAegis-Setup-v${env:VERSION}.exe"
+
+      - name: 验证安装包签名并生成校验文件
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+          AEGIS_UPDATE_PUBLIC_KEY: ${{ vars.AEGIS_UPDATE_PUBLIC_KEY }}
+        run: |
+          $setup = "dist/CodexAegis-Setup-v${env:VERSION}.exe"
+          $zip = "dist/CodexAegis-v${env:VERSION}.zip"
+          $env:AEGIS_VERIFY_FILE = (Get-Item $setup).FullName
+          cargo test --locked --all-features -p gpt-refresh-fingerprint --lib validate_signed_setup -- --ignored
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-FileHash -Path $setup, $zip -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)"
           } | Set-Content 'dist/SHA256SUMS.txt' -Encoding ascii
 
@@ -93,6 +143,7 @@ jobs:
           overwrite: true
           if-no-files-found: error
           path: |
-            dist/CodexAegis.exe
+            dist/CodexAegis-Setup-v${{ inputs.version }}.exe
+            dist/CodexAegis-Setup-v${{ inputs.version }}.exe.sig
             dist/CodexAegis-v${{ inputs.version }}.zip
             dist/SHA256SUMS.txt
