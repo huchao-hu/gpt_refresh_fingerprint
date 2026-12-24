@@ -171,7 +171,8 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
     ) -> Result<Option<String>, String> {
         // 规则 1：老号优先严格还原专属旧指纹（哪怕当前 Codex App 空白登录页已打开，也先切回老指纹再重启进入）
         if storage::has_saved_profile(&self.paths, target) {
-            if self.process.is_codex_running() {
+            let had_codex_before = self.process.has_any_codex_process();
+            if had_codex_before {
                 self.process.stop_codex_processes()?;
             }
             let restored_id =
@@ -179,6 +180,19 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
                 .map_err(|e| e.to_string())?;
             storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
+
+            // 若切换前无 Codex 进程（例如刚作废完旧号后立即由 Cockpit 切回老号），
+            // 必须走防双开移交等待，避免比 Cockpit 早 200ms 抢先拉起导致 Cockpit 报 beforePids 启动待确认
+            if !had_codex_before {
+                return self.complete_handoff_or_launch(
+                    "空白槽还原老号",
+                    "claim_fresh_restore_existing",
+                    target,
+                    email,
+                    &restored_id,
+                );
+            }
+
             let launched = self.process.launch_codex_app()?;
             self.logger.info(&format!(
                 "[空白槽还原老号] 账号 {target} ({email}) 已还原专属老指纹并启动 Codex App (installation_id={restored_id}, path={launched})"
@@ -259,16 +273,18 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             return Ok(Some("claim_fresh_live".to_string()));
         }
 
-        // Codex 未运行（Cockpit 首次切入新号）：沿用全新空白指纹并自动拉起 Codex App
+        // Codex 未运行（例如作废/退出后由 Cockpit 切入未测速新号）：沿用全新空白指纹并走防双开移交等待
         storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
             .map_err(|e| e.to_string())?;
         storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
-        let launched = self.process.launch_codex_app()?;
         let inst_id = storage::read_installation_id(&self.paths);
-        self.logger.info(&format!(
-            "[首次切号启动新号] 账号 {target} ({email}) 就绪并自动拉起 Codex App (installation_id={inst_id}, path={launched})"
-        ));
-        Ok(Some("claim_fresh_launch".to_string()))
+        self.complete_handoff_or_launch(
+            "首次切号启动新号",
+            "claim_fresh_launch",
+            target,
+            email,
+            &inst_id,
+        )
     }
 
     /// 切换前 Codex 已由外部关停时的统一熔断复核 + 防双开移交逻辑
@@ -661,7 +677,8 @@ mod tests {
         let init_uuid = storage::initialize_fresh_fingerprint(&paths).unwrap();
         storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
 
-        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
 
         // 1. 同用户切换不同工作区保持同一隔离键
         write_fake_auth(&paths.auth_file(), "user-AAA", "ws-1", "gooduser@gmail.com");
@@ -740,7 +757,8 @@ mod tests {
         storage::initialize_fresh_fingerprint(&paths).unwrap();
         storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
 
-        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
 
         // 登录健康号 A
         write_fake_auth(&paths.auth_file(), "user-GOOD", "ws-g", "good@icloud.com");
@@ -803,7 +821,8 @@ mod tests {
         storage::initialize_fresh_fingerprint(&paths).unwrap();
         storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
 
-        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
 
         // 1. 账号 A 登录 -> 切账号 B -> 再切回账号 A（此时 A 既当前在线，又存在历史归档目录）
         write_fake_auth(&paths.auth_file(), "user-DUP-A", "ws-1", "alpha@icloud.com");
@@ -848,7 +867,8 @@ mod tests {
         storage::initialize_fresh_fingerprint(&paths).unwrap();
         storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
 
-        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default());
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
 
         // 1. 老号 A 首次登录并拿专属指纹 uuid_a
         write_fake_auth(&paths.auth_file(), "user-OLD-A", "ws-a", "old_a@icloud.com");
@@ -1409,5 +1429,87 @@ mod tests {
             DEFAULT_LAUNCH_HANDOFF_WAIT >= Duration::from_millis(3500),
             "防双开移交窗口必须 >= 3500ms 以适配新版 Codex MSIX 冷启动耗时"
         );
+    }
+
+    #[test]
+    fn test_claim_fresh_restore_and_new_handoff_prevents_cockpit_before_pid_error() {
+        /// 模拟刚作废旧号（0 进程）后立即由 Cockpit 切回老号或新号：
+        /// 守护换完指纹进入移交窗口后，第 2 次探测发现 Cockpit 已自行拉起进程，直接复用绝不抢先双开
+        struct FreshHandoffMock {
+            running_polls: AtomicUsize,
+            launches: AtomicUsize,
+        }
+
+        impl ProcessController for FreshHandoffMock {
+            fn is_codex_running(&self) -> bool {
+                self.running_polls.fetch_add(1, Ordering::SeqCst) >= 1
+            }
+
+            fn has_any_codex_process(&self) -> bool {
+                false
+            }
+
+            fn stop_codex_processes(&self) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn resolve_codex_exe(&self) -> Option<PathBuf> {
+                Some(PathBuf::from("mock://ChatGPT.exe"))
+            }
+
+            fn launch_codex_app(&self) -> Result<String, String> {
+                self.launches.fetch_add(1, Ordering::SeqCst);
+                Ok("mock://ChatGPT.exe".to_string())
+            }
+
+            fn open_folder(&self, _dir: &Path) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let (_tmp, paths) = build_sandbox();
+        // 1. 构造老号 A 已归档档案，且当前槽位因刚作废其他号处于 fresh_pending（0 进程）
+        let key_old = hash_identity_key("user-OLD-HANDOFF");
+        let old_uuid = "302f83d2-7ad2-4c52-85db-bd3c9461e17d";
+        let old_dir = paths.profiles_root().join(&key_old);
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("installation_id"), old_uuid).unwrap();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+
+        let mock = FreshHandoffMock {
+            running_polls: AtomicUsize::new(0),
+            launches: AtomicUsize::new(0),
+        };
+        let engine = FingerprintGuardEngine::new(paths.clone(), mock)
+            .with_launch_handoff_wait(Duration::from_millis(600));
+
+        // 2. Cockpit 从空白槽切回老号 A -> 必须还原 old_uuid 且走 handoff（0 次抢先 launch）
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-OLD-HANDOFF",
+            "ws-old",
+            "stephensonsargentlpe@mail.com",
+        );
+        let auth_old = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_old).unwrap();
+        assert_eq!(act.as_deref(), Some("claim_fresh_restore_existing_handoff"));
+        assert_eq!(storage::read_installation_id(&paths), old_uuid);
+        assert_eq!(engine.process.launches.load(Ordering::SeqCst), 0);
+
+        // 3. 回到空白槽，Cockpit 切入未测速新号 B -> 同样走 handoff（0 次抢先 launch）
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+        engine.process.running_polls.store(0, Ordering::SeqCst);
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-NEW-HANDOFF",
+            "ws-new",
+            "fresh_new@icloud.com",
+        );
+        let auth_new = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_new).unwrap();
+        assert_eq!(act.as_deref(), Some("claim_fresh_launch_handoff"));
+        assert_eq!(engine.process.launches.load(Ordering::SeqCst), 0);
     }
 }
