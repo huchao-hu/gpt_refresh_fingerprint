@@ -69,9 +69,9 @@ pub(crate) fn save_close_behavior(app: AppHandle, behavior: Behavior) -> Result<
 }
 
 pub(crate) fn quit(app: &AppHandle) {
-    app.state::<Arc<AppRuntimeState>>()
-        .shutdown_flag
-        .store(true, Ordering::SeqCst);
+    let state = app.state::<Arc<AppRuntimeState>>();
+    state.shutdown_flag.store(true, Ordering::SeqCst);
+    state.mail.pause(std::time::Duration::ZERO);
     app.exit(0);
 }
 

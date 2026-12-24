@@ -29,6 +29,9 @@ jobs:
       - name: 运行前端与发布流程测试
         run: node --test "tests/*.test.cjs"
 
+      - name: 验证邮箱导出字段和资料包（离线）
+        run: python -B -m unittest discover -s tools/mail-export -p "test_*.py"
+
       - name: 检查安装界面和数据清理范围
         shell: powershell
         run: ./tests/installer.ps1

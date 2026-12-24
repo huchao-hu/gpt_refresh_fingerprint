@@ -66,7 +66,8 @@
           <ProgressBar Name="Meter" BorderThickness="0" Background="#33435A" Foreground="#6DF2C9" Height="7" Margin="0,12"/>
         </StackPanel>
         <StackPanel Name="Removal" Visibility="Collapsed" Margin="0,0,0,20">
-          <CheckBox Name="Erase" Content="同时删除 Codex Aegis 的应用数据"/>
+          <CheckBox Name="Erase" Content="删除守护设置、账号存档和日志"/>
+          <CheckBox Name="EraseMail" Margin="0,8,0,0" Content="删除本机邮箱、授权、邮件和定时计划"/>
           <TextBlock Name="Warning" Foreground="#B0C5D8" TextWrapping="Wrap" Margin="0,10,0,0"/>
         </StackPanel>
         <Button Name="Primary" Content="立即安装　→" HorizontalAlignment="Center" MinWidth="152"

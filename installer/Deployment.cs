@@ -188,11 +188,16 @@ internal static class Deployment
         }
     }
 
-    internal static void Remove(bool clear, Action<int,string> progress)
+    internal static void Remove(bool clear, bool clearMail, Action<int,string> progress)
     {
         using (Exclusive())
         {
             string dir = Location(Installed, Installed);
+            if (clearMail)
+            {
+                progress(10, "正在清理本机邮箱数据");
+                AegisData.ClearMail(Local);
+            }
             if (clear)
             {
                 progress(20, "正在清理应用数据");

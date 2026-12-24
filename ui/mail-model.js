@@ -1,0 +1,70 @@
+// 邮箱页的本地索引和刷新队列。模块本身不保存用户数据，不访问磁盘或网络。
+(() => {
+  "use strict";
+
+  function addressKey(input) {
+    const value = String(input || "").trim().toLowerCase();
+    return /^[^\s@*•…<>]+@[^\s@*•…<>]+\.[^\s@*•…<>]+$/.test(value) && !value.includes("...") ? value : "";
+  }
+
+  function uniqueKeys(keys) {
+    const found = new Set(), duplicates = new Set();
+    for (const key of keys) {
+      if (!key) continue;
+      if (found.has(key)) duplicates.add(key);
+      found.add(key);
+    }
+    for (const key of duplicates) found.delete(key);
+    return found;
+  }
+
+  function indexAddresses(rows) {
+    const aliases = new Map(), aliasCounts = new Map(), keys = [];
+    for (const row of rows) {
+      aliases.set(row.id, row);
+      if (row.deletedAt) continue;
+      aliasCounts.set(row.accountId, (aliasCounts.get(row.accountId) || 0) + 1);
+      keys.push(addressKey(row.email));
+    }
+    return { aliases, aliasCounts, aliasCount: keys.length, aliasKeys: uniqueKeys(keys) };
+  }
+
+  function filterAddresses(rows, filters, matched) {
+    const { owner, service, status, term, match } = filters;
+    const query = term.trim().toLowerCase();
+    return rows.filter(a =>
+      (status === "removed" ? !!a.deletedAt : !a.deletedAt && (status === "normal" || a.state === status)) &&
+      (!owner || a.accountId === owner) &&
+      (!service || a.service === service) &&
+      (!match || matched(a) === (match === "linked")) &&
+      (!query || a.email.toLowerCase().includes(query) || (a.label || "").toLowerCase().includes(query) ||
+        a.service.toLowerCase().includes(query))
+    );
+  }
+
+  // 同一轮通知合并。请求执行中如有新的变化，只追加一次覆盖所需范围的读取。
+  function refreshQueue(run) {
+    let queued, running;
+    async function drain() {
+      try {
+        while (queued) {
+          const next = queued;
+          queued = null;
+          await run(next);
+        }
+      } finally {
+        running = null;
+      }
+    }
+    return (load, summaryOnly) => {
+      if (queued) {
+        queued.load ||= load;
+        queued.summaryOnly &&= summaryOnly;
+      } else queued = { load, summaryOnly };
+      running ??= Promise.resolve().then(drain);
+      return running;
+    };
+  }
+
+  window.MailModel = Object.freeze({ addressKey, uniqueKeys, indexAddresses, filterAddresses, refreshQueue });
+})();
