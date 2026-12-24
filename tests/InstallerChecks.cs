@@ -56,7 +56,8 @@ public static class InstallerChecks
         {
             var wizard = new Wizard(removing, false);
             var window = (Window)typeof(Wizard).GetField("window", BindingFlags.Instance|BindingFlags.NonPublic).GetValue(wizard);
-            if (((System.Windows.Controls.CheckBox)window.FindName("Erase")).IsChecked != false)
+            if (((System.Windows.Controls.CheckBox)window.FindName("Erase")).IsChecked != false ||
+                ((System.Windows.Controls.CheckBox)window.FindName("EraseMail")).IsChecked != false)
                 throw new Exception("Unexpected cleanup default");
             CheckLayout(window, 400, 650, removing ? "remove.png" : "setup.png");
             window.Close();
@@ -80,7 +81,23 @@ public static class InstallerChecks
             catch (IOException) {}
         }
         Deployment.Location(Path.Combine(root, "my apps", "Aegis"), null);
+        string mail = Path.Combine(root, @"com.goelia.gpt-refresh-fingerprint\mail");
+        Directory.CreateDirectory(mail);
+        string db = Path.Combine(mail, "mail.sqlite3");
+        string other = Path.Combine(mail, "keep");
+        File.WriteAllText(db, "test");
+        File.WriteAllText(db + "-wal", "test");
+        File.WriteAllText(other, "test");
         AegisData.Clear(root,root,root);
+        if (!File.Exists(db)) throw new Exception("Mail must survive normal cleanup");
+        using (File.Open(Path.Combine(mail,"writer.lock"),FileMode.Create,FileAccess.ReadWrite,FileShare.None))
+        {
+            try { AegisData.ClearMail(root); throw new Exception("Mail cleanup while active"); }
+            catch (IOException) {}
+        }
+        if (!File.Exists(db)) throw new Exception("Mail in use");
+        AegisData.ClearMail(root);
+        if (File.Exists(db) || File.Exists(db+"-wal") || !File.Exists(other)) throw new Exception("Mailbox cleanup scope");
         foreach (var file in keep) if (!File.Exists(Path.Combine(root,file))) throw new Exception(file);
         foreach (var file in remove) if (File.Exists(Path.Combine(root,file))) throw new Exception(file);
     }

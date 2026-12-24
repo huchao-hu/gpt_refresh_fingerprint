@@ -17,6 +17,11 @@ const TAB_META = {
     subtitle: "每号 1:1 专属持久化指纹，正常号永不过期；确认降智时一键定点作废，零误伤其他账号",
     showSearch: true,
   },
+  mail: {
+    title: "邮箱管理",
+    subtitle: "按隐私地址查看本地邮件，手动收取新邮件",
+    showSearch: false,
+  },
   retired: {
     title: "作废档案库",
     subtitle: "已隔离封存在 _retired/ 的降智旧指纹历史，对应账号冷静恢复后重登自动分配全新指纹",
@@ -110,6 +115,8 @@ function applyDisplayPrefs() {
 
 function switchTab(tabName) {
   if (!TAB_META[tabName]) return;
+  const enteringMail = tabName === "mail" && uiState.tab !== "mail";
+  if (uiState.tab === "mail" && tabName !== "mail") window.MailUI?.close();
   // 保留数据，离开列表时释放不再可见的卡片和日志节点。
   if (uiState.tab !== tabName) {
     clearCards();
@@ -143,7 +150,14 @@ function switchTab(tabName) {
   $("searchBox").style.display = meta.showSearch ? "flex" : "none";
   applyCardView();
 
+  if (enteringMail) window.MailUI?.open(mailContext());
   renderSnapshot();
+}
+
+function mailContext() {
+  // 邮箱页只读关联地址，不传指纹、安装 ID 或其他账号资料。
+  const accounts = (uiState.snapshot?.accounts || []).map(({ email }) => ({ email }));
+  return { privacy: uiState.privacyMode, accounts };
 }
 
 function openConfirmModal(title, body, onConfirm) {
@@ -187,6 +201,10 @@ function renderSnapshot(previous) {
 
 function renderTab(previous) {
   const snap = uiState.snapshot;
+  if (uiState.tab === "mail") {
+    if (!previous || snap?.accounts !== previous.accounts) window.MailUI?.context(mailContext());
+    return;
+  }
   if (!snap || uiState.tab === "settings") return;
   if (uiState.tab === "accounts") {
     if (snap.accounts !== previous?.accounts) renderAccounts(snap.accounts);
@@ -724,7 +742,10 @@ function bindEvents() {
   });
 
   // 刷新 / 启动 Codex / 强制全新指纹
-  $("btnRefresh").addEventListener("click", () => fetchSnapshot(false));
+  $("btnRefresh").addEventListener("click", () => {
+    if (uiState.tab === "mail") window.MailUI?.refresh();
+    fetchSnapshot(false);
+  });
   $("btnLaunchCodex").addEventListener("click", openCodexApp);
   $("btnForceFresh").addEventListener("click", () => {
     openConfirmModal(

@@ -1,0 +1,996 @@
+use crate::{
+    api::Files,
+    id, imap,
+    jobs::{Control, Job, Report},
+    now, provider, storage, vault,
+    wait::Mode,
+    Mailbox, Result,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Arc};
+use zeroize::Zeroizing;
+
+struct Settings {
+    direct: bool,
+    host: String,
+    login: String,
+    folder: String,
+    revision: i64,
+}
+fn settings(db: &Connection, account: &str) -> Result<Settings> {
+    let service = storage::active(db, account)?;
+    let (host, login, folder, enabled, revision, email): (String, String, String, bool, i64, String) = db
+        .query_row(
+        "SELECT a.imap_host,a.imap_login,a.folder,(a.tls_enabled=1 AND a.imap_port=993),d.revision,d.email_key
+        FROM mail_account a JOIN mail_address d ON a.id=d.id WHERE a.id=?",
+        [account],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
+    )?;
+    if !enabled || host != storage::host(&service)? {
+        return Err("请先在主邮箱设置中保存服务商默认 TLS 配置".into());
+    }
+    if !storage::valid_folder(&folder)
+        || login.is_empty()
+        || login.len() > 320
+        || login.chars().any(char::is_control)
+    {
+        return Err("请先核对收件登录名和文件夹".into());
+    }
+    let direct = service == storage::NETEASE;
+    if direct && (folder != "INBOX" || login != storage::validate_163(&email)?) {
+        return Err("网易 163 仅允许主邮箱地址和默认收件箱".into());
+    }
+    Ok(Settings {
+        direct,
+        host,
+        login,
+        folder,
+        revision,
+    })
+}
+
+struct Cursor {
+    validity: u32,
+    next: u32,
+    state: String,
+}
+
+struct Inbox {
+    cfg: Settings,
+    current: Cursor,
+    aliases: HashMap<String, String>,
+}
+fn cursor(db: &Connection, account: &str, folder: &str) -> Result<Option<Cursor>> {
+    Ok(db
+        .query_row(
+            "SELECT uid_validity,next_uid,state FROM mail_cursor WHERE account_id=? AND folder=?",
+            params![account, folder],
+            |r| {
+                Ok(Cursor {
+                    validity: r.get(0)?,
+                    next: r.get(1)?,
+                    state: r.get(2)?,
+                })
+            },
+        )
+        .optional()?)
+}
+fn changed(c: &Cursor, range: (u32, u32)) -> bool {
+    c.state != "READY" || c.validity != range.0 || range.1 < c.next
+}
+
+fn verify_imap(
+    host: &str,
+    login: &str,
+    token: &str,
+    folder: &str,
+) -> std::result::Result<(u32, u32), String> {
+    Ok(imap::connect(host, login, token, folder)?.range())
+}
+
+fn save_auth(
+    db: &Connection,
+    account: &str,
+    channel: &str,
+    protected: &[u8],
+    t: i64,
+) -> Result<()> {
+    db.execute("INSERT INTO mail_auth(account_id,channel,protected_value,status,verified_at,created_at,updated_at)
+        VALUES(?1,?2,?3,'READY',?4,?4,?4) ON CONFLICT(account_id,channel) DO UPDATE SET protected_value=excluded.protected_value,
+        status='READY',verified_at=excluded.verified_at,error_code='',updated_at=excluded.updated_at",params![account,channel,protected,t])?;
+    Ok(())
+}
+
+fn set_baseline(
+    db: &Connection,
+    account: &str,
+    folder: &str,
+    bounds: (u32, u32),
+    t: i64,
+) -> Result<()> {
+    db.execute("INSERT INTO mail_cursor(account_id,folder,uid_validity,next_uid,initialized_at,created_at,updated_at)
+        VALUES(?1,?2,?3,?4,?5,?5,?5) ON CONFLICT(account_id,folder) DO UPDATE SET uid_validity=excluded.uid_validity,
+        next_uid=excluded.next_uid,initialized_at=excluded.initialized_at,updated_at=excluded.updated_at,state='READY',last_checked_at=0",params![account,folder,bounds.0,bounds.1,t])?;
+    Ok(())
+}
+
+impl Mailbox {
+    pub(crate) fn add_163(
+        &self,
+        request_id: &str,
+        email: &str,
+        label: String,
+        secret: Zeroizing<String>,
+    ) -> Result<Value> {
+        self.add_163_with(email, label, secret, |host, login, token, folder| {
+            self.probe_163(request_id, |progress| {
+                Ok(imap::connect_reporting(host, login, token, folder, progress)?.range())
+            })
+        })
+    }
+
+    // 验证阶段只在内存登记停止标志，未验证的地址和授权不进入任务表。
+    fn probe_163(
+        &self,
+        request_id: &str,
+        probe: impl FnOnce(&imap::Progress<'_>) -> std::result::Result<(u32, u32), String>,
+    ) -> std::result::Result<(u32, u32), String> {
+        const CANCELLED: &str = "已取消验证，未保存邮箱。";
+        let request_id = uuid::Uuid::parse_str(request_id).map_err(|_| "验证任务编号无效")?;
+        let job = format!("verify163:{request_id}");
+        let stop = Arc::new(Control::default());
+        {
+            let mut jobs = self.jobs.lock().map_err(|_| "无法开始验证")?;
+            if jobs.contains_key(&job) {
+                return Err("此验证正在进行中".into());
+            }
+            jobs.insert(job.clone(), Arc::clone(&stop));
+        }
+        let progress = |step: &'static str| {
+            if stop.stopped() {
+                return Err(CANCELLED.to_owned());
+            }
+            (self.notify)(json!({"kind":"VERIFY_163","jobId":job,"stage":step}));
+            Ok(())
+        };
+        let result = progress("CONNECT").and_then(|()| probe(&progress));
+        // 和 cancel 共用同一把锁。撤销登记后才可以进入保存事务。
+        self.jobs.lock().map_err(|_| "无法结束验证")?.remove(&job);
+        if stop.stopped() {
+            return Err(CANCELLED.into());
+        }
+        result
+    }
+
+    fn add_163_with(
+        &self,
+        email: &str,
+        label: String,
+        secret: Zeroizing<String>,
+        examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<(u32, u32), String>,
+    ) -> Result<Value> {
+        let email = storage::validate_163(email)?;
+        storage::label_ok(&label)?;
+        if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
+            return Err("请填写网易 163 客户端授权码".into());
+        }
+        if self.db()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail_address WHERE email_key=?)",
+            [&email],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("该地址已存在，请在主邮箱中管理，或在批量管理中恢复已移除的邮箱".into());
+        }
+        // 不持有数据库锁等待网络。验证失败不留下占用地址的半成品。
+        let bounds = examine(storage::NETEASE_HOST, &email, &secret, "INBOX")?;
+        let t = now();
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let account = storage::insert_163(&tx, email, label)?;
+        let protected = vault::seal(secret.as_bytes(), &format!("{account}:IMAP"))?;
+        save_auth(&tx, &account, "IMAP", &protected, t)?;
+        set_baseline(&tx, &account, "INBOX", bounds, t)?;
+        tx.commit()?;
+        Ok(json!({"id":account,"initializedAt":t}))
+    }
+
+    pub(crate) fn authorize(
+        &self,
+        account: &str,
+        channel: &str,
+        secret: Zeroizing<String>,
+        confirm: Option<(u32, u32)>,
+    ) -> Result<Value> {
+        self.authorize_with(account, channel, secret, confirm, verify_imap)
+    }
+
+    fn authorize_with(
+        &self,
+        account: &str,
+        channel: &str,
+        mut secret: Zeroizing<String>,
+        confirm: Option<(u32, u32)>,
+        examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<(u32, u32), String>,
+    ) -> Result<Value> {
+        let reusing = secret.is_empty();
+        let (service, config, revision) = {
+            let db = self.db()?;
+            storage::ensure_idle(&db, account)?;
+            let service = storage::active(&db, account)?;
+            let revision: i64 = db.query_row(
+                "SELECT revision FROM mail_address WHERE id=?",
+                [account],
+                |r| r.get(0),
+            )?;
+            let config = match channel {
+                "IMAP" => Some(settings(&db, account)?),
+                "SERVICE" if service == "DUCK" => None,
+                _ if service == storage::NETEASE => {
+                    return Err("网易 163 只使用 IMAP 收件授权".into())
+                }
+                _ => return Err("iCloud 远程别名授权暂不可用，请在 iCloud 中创建后添加地址".into()),
+            };
+            if reusing {
+                secret = provider::secret(&db, account, channel)?;
+            }
+            (service, config, revision)
+        };
+        if secret.trim().is_empty()
+            || secret.len() > 8192
+            || secret.chars().any(char::is_control)
+            || (channel == "SERVICE"
+                && (!secret.is_ascii() || secret.contains(char::is_whitespace)))
+        {
+            return Err("请检查授权内容，不能包含换行或无效字符".into());
+        }
+        // 验证只执行 EXAMINE，不读取任何信件。
+        let range = if let Some(c) = &config {
+            match examine(&c.host, &c.login, &secret, &c.folder) {
+                Ok(bounds) => Some(bounds),
+                Err(message) => {
+                    // 新凭据输错时保留此前可用的授权。只让明确失效的旧凭据进入待授权状态。
+                    if reusing && message == imap::AUTH_ERROR {
+                        self.db()?.execute(
+                            "UPDATE mail_auth SET status='REAUTH',updated_at=?2
+                             WHERE account_id=?1 AND channel='IMAP' AND EXISTS
+                             (SELECT 1 FROM mail_address WHERE id=?1 AND revision=?3)",
+                            params![account, now(), revision],
+                        )?;
+                    }
+                    return Err(message.into());
+                }
+            }
+        } else {
+            None
+        };
+        let protected = vault::seal(secret.as_bytes(), &format!("{account}:{channel}"))?;
+        let t = now();
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        storage::ensure_idle(&tx, account)?;
+        if storage::active(&tx,account)? != service ||
+            tx.execute(
+                "UPDATE mail_address SET revision=revision+1,updated_at=?3 WHERE id=?1 AND revision=?2",
+                params![account,revision,t],
+            )? != 1 {
+            return Err("配置已变化，请重新验证".into());
+        }
+        save_auth(&tx, account, channel, &protected, t)?;
+        let mut reply = json!({"message":"已保存 Duck 授权，创建时由服务商验证"});
+        if let (Some(cfg), Some(bounds)) = (config, range) {
+            let old = cursor(&tx, account, &cfg.folder)?;
+            let mismatch = old.as_ref().is_some_and(|c| changed(c, bounds));
+            let reset = confirm == Some(bounds) && mismatch;
+            if mismatch && !reset {
+                tx.execute("UPDATE mail_cursor SET state='RANGE_CHANGED',updated_at=?3 WHERE account_id=?1 AND folder=?2",params![account,cfg.folder,t])?;
+                reply = json!({"needsReset":true,"uidValidity":bounds.0,"nextUid":bounds.1,"message":"收件编号或范围已变化。请确认新的收件起点，历史邮件将保留。"});
+            } else if old.is_none() || reset {
+                set_baseline(&tx, account, &cfg.folder, bounds, t)?;
+                reply = json!({"message":"验证成功，已设置收件起点，未下载邮件","initializedAt":t});
+            } else {
+                reply = json!({"message":"验证成功，保留原收件进度，未下载邮件"});
+            }
+        }
+        tx.commit()?;
+        Ok(reply)
+    }
+
+    pub(crate) fn receive(self: &Arc<Self>, job: &Arc<Job>, report: &mut Report) -> Result<()> {
+        if let Some(wait) = job.wait() {
+            let service = Arc::clone(self);
+            let task = Arc::clone(job);
+            self.receive_with(job, report, |host, login, token, folder| {
+                imap::connect_wait(
+                    host,
+                    login,
+                    token,
+                    folder,
+                    wait,
+                    Box::new(move || {
+                        service
+                            .wait_mode(&task, Mode::Push)
+                            .map_err(std::io::Error::other)
+                    }),
+                )
+            })
+        } else {
+            self.receive_with(job, report, imap::connect)
+        }
+    }
+    pub(crate) fn receive_with<S: imap::Transport>(
+        &self,
+        job: &Job,
+        report: &mut Report,
+        connect: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<imap::Session<S>, String>,
+    ) -> Result<()> {
+        report.wait = job.wait().map(|w| w.status());
+        let a = &job.account;
+        let (cfg, token, current, aliases) = {
+            let db = self.db()?;
+            let cfg = settings(&db, a)?;
+            let current = cursor(&db, a, &cfg.folder)?.ok_or("请先验证收件连接")?;
+            if current.state != "READY" {
+                return Err("请在主邮箱管理中重新验证并确认收件起点".into());
+            }
+            let mut aliases = HashMap::new();
+            if !cfg.direct {
+                let mut query = db.prepare_cached(
+                    "SELECT d.email_key,d.id FROM mail_alias a JOIN mail_address d ON d.id=a.id
+                     WHERE a.account_id=? AND d.state='ACTIVE' AND d.deleted_at=0",
+                )?;
+                for row in query.query_map([a], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })? {
+                    let (email, id) = row?;
+                    aliases.insert(email, id);
+                }
+            }
+            (cfg, provider::secret(&db, a, "IMAP")?, current, aliases)
+        };
+        if job.cancelled() {
+            return Ok(());
+        }
+        let mut conn = match connect(&cfg.host, &cfg.login, &token, &cfg.folder) {
+            Ok(s) => s,
+            Err(msg) => {
+                if msg == imap::AUTH_ERROR && !job.cancelled() {
+                    self.db()?.execute("UPDATE mail_auth SET status='REAUTH',updated_at=?2 WHERE account_id=?1 AND channel='IMAP'",params![a,now()])?;
+                }
+                return Err(msg.into());
+            }
+        };
+        drop(token);
+        let mut inbox = Inbox {
+            cfg,
+            current,
+            aliases,
+        };
+        self.scan(job, report, &mut inbox, &mut conn)?;
+        let Some(wait) = job.wait() else {
+            return Ok(());
+        };
+        if job.cancelled() || report.wait.as_ref().is_some_and(|w| w.matched > 0) {
+            return Ok(());
+        }
+        let mut push = conn.supports_idle()?;
+        while !job.cancelled() {
+            let status = report.wait.as_mut().ok_or("等待任务未初始化")?;
+            if push {
+                status.mode = Mode::Push;
+                match conn.idle_once(wait.remaining())? {
+                    imap::IdleOutcome::MailboxChanged => {}
+                    imap::IdleOutcome::TimedOut => break,
+                    imap::IdleOutcome::Refused => {
+                        push = false;
+                        continue;
+                    }
+                }
+            } else {
+                if status.mode != Mode::Poll {
+                    status.mode = Mode::Poll;
+                    self.wait_mode(job, Mode::Poll)?;
+                }
+                if !wait.next_check() {
+                    break;
+                }
+            }
+            if job.cancelled() {
+                break;
+            }
+            conn.refresh(&inbox.cfg.folder)?;
+            self.scan(job, report, &mut inbox, &mut conn)?;
+            if report.wait.as_ref().is_some_and(|w| w.matched > 0) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn scan<S: imap::Transport>(
+        &self,
+        job: &Job,
+        report: &mut Report,
+        inbox: &mut Inbox,
+        conn: &mut imap::Session<S>,
+    ) -> Result<()> {
+        if job.cancelled() {
+            return Ok(());
+        }
+        let a = &job.account;
+        let Inbox {
+            cfg,
+            current,
+            aliases,
+        } = inbox;
+        let upper = conn.range();
+        if changed(current, upper) {
+            self.db()?.execute("UPDATE mail_cursor SET state='RANGE_CHANGED',updated_at=?3 WHERE account_id=?1 AND folder=?2",params![a,cfg.folder,now()])?;
+            return Err("收件范围已变动，请先在主邮箱中验证并确认新起点".into());
+        }
+        let mut start = current.next;
+        // 163 按登录的主邮箱归档，包括密送或未列出收件人地址的来信。
+        let destination = |recipients: &[String]| {
+            if cfg.direct {
+                Some(a.as_str())
+            } else {
+                unique(aliases, recipients)
+            }
+        };
+        while start < upper.1 {
+            if job.cancelled() {
+                return Ok(());
+            }
+            let end = start.saturating_add(10000).min(upper.1);
+            let uids = conn.uids(start, end - 1)?;
+            for uid in uids {
+                if job.cancelled() {
+                    return Ok(());
+                }
+                let object = id();
+                let mut protected = None;
+                let mut target = None;
+                let mail = conn.fetch_matching(
+                    uid,
+                    |recipients| {
+                        target = destination(recipients);
+                        target.is_some()
+                    },
+                    |bytes| {
+                        if !job.cancelled() {
+                            protected =
+                                Some(vault::seal(bytes, &object).map_err(|err| err.to_string())?);
+                        }
+                        Ok(())
+                    },
+                )?;
+                if job.cancelled() {
+                    return Ok(());
+                }
+                if let Some(m) = mail {
+                    let mut db = self.db()?;
+                    if job.cancelled() {
+                        return Ok(());
+                    }
+                    let tx = db.transaction()?;
+                    if let Some(alias) = target {
+                        let stored = tx.prepare_cached(
+                            "INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
+                                received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)
+                             ON CONFLICT(account_id,folder,uid_validity,uid) DO NOTHING RETURNING gpt_related",
+                        )?.query_row(
+                            params![object, a, alias, cfg.folder, current.validity, uid, m.sender, m.subject,
+                                m.received_at, m.size, m.has_attachment, m.content_state, now()],
+                            |r| r.get::<_, bool>(0),
+                        ).optional()?;
+                        if stored.is_some() {
+                            if let Some(raw) = protected {
+                                tx.prepare_cached(
+                                    "INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at)
+                                     VALUES(?1,?2,?3,?3)",
+                                )?.execute(params![object, raw, now()])?;
+                            }
+                        }
+                        let matched = stored.is_some()
+                            && job
+                                .wait()
+                                .is_some_and(|w| w.matches(alias, m.internal_date));
+                        advance(&tx, a, cfg, current.validity, uid + 1, matched)?;
+                        if job.cancelled() {
+                            return Ok(());
+                        }
+                        tx.commit()?;
+                        if let Some(gpt_related) = stored {
+                            // 显式保留 0，区分本次没有匹配项和旧任务未记录分类。
+                            *report.gpt_counts.entry(alias.to_owned()).or_default() +=
+                                u32::from(gpt_related);
+                            *report.counts.entry(alias.to_owned()).or_default() += 1;
+                            report.added += 1;
+                            if matched {
+                                // Commit only through this UID. Later UIDs stay
+                                // available for the next click, even in one page.
+                                if !job.cancelled() {
+                                    if let Some(status) = &mut report.wait {
+                                        status.matched = 1;
+                                    }
+                                }
+                                return Ok(());
+                            }
+                        }
+                    } else {
+                        advance(&tx, a, cfg, current.validity, uid + 1, false)?;
+                        if job.cancelled() {
+                            return Ok(());
+                        }
+                        tx.commit()?;
+                        report.unmatched += 1;
+                    }
+                }
+            }
+            // UID 允许空洞；只有本页查询及处理全部成功才越过尾部空洞。
+            if job.cancelled() {
+                return Ok(());
+            }
+            advance(&*self.db()?, a, cfg, current.validity, end, false)?;
+            start = end;
+        }
+        if !job.cancelled() {
+            advance(&*self.db()?, a, cfg, current.validity, upper.1, true)?;
+            current.next = upper.1;
+        }
+        Ok(())
+    }
+
+    fn raw(&self, alias: &str, message: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let protected: Vec<u8> = self.read(|db| {
+            db.query_row(
+                "SELECT c.protected_mime FROM mail_content c JOIN mail_message m ON m.id=c.message_id
+                 WHERE m.id=? AND m.alias_id=? AND c.format_version=1",
+                params![message,alias], |r| r.get(0),
+            ).optional()?.ok_or_else(|| "此邮件没有可用的本机原件，请在原邮箱查看".into())
+        })?;
+        vault::open(&protected, message)
+    }
+    pub(crate) fn detail(&self, alias: &str, message: &str) -> Result<Value> {
+        let (complete, unread): (bool, bool) = self.read(|db| {
+            Ok(db.query_row(
+                "SELECT content_state='COMPLETE',read_at=0 FROM mail_message WHERE id=?1 AND alias_id=?2",
+                params![message, alias], |r| Ok((r.get(0)?,r.get(1)?)),
+            )?)
+        })?;
+        let value = if complete {
+            imap::detail(&self.raw(alias, message)?)?
+        } else {
+            json!({"body":"","attachments":[]})
+        };
+        if !self.read_only && unread {
+            self.db()?.execute("UPDATE mail_message SET read_at=?3,updated_at=?3 WHERE id=?1 AND alias_id=?2 AND read_at=0",params![message,alias,now()])?;
+        }
+        Ok(value)
+    }
+    pub(crate) fn save_part(
+        &self,
+        alias: &str,
+        message: &str,
+        part: &str,
+        files: &dyn Files,
+    ) -> Result<Value> {
+        let raw = self.raw(alias, message)?;
+        let saved = if part.is_empty() {
+            files.save("邮件原件.eml", &raw)?
+        } else {
+            let (name, data) = imap::attachment(&raw, part)?;
+            match data {
+                std::borrow::Cow::Borrowed(bytes) => files.save(&name, bytes)?,
+                std::borrow::Cow::Owned(bytes) => {
+                    drop(raw);
+                    files.save(&name, &Zeroizing::new(bytes))?
+                }
+            }
+        };
+        Ok(json!({"saved":saved}))
+    }
+}
+
+fn unique<'a>(aliases: &'a HashMap<String, String>, recipients: &[String]) -> Option<&'a str> {
+    let mut target = None;
+    for address in recipients {
+        if let Some(key) = aliases.get(&address.trim().to_lowercase()) {
+            if target.is_some_and(|k| k != key.as_str()) {
+                return None;
+            }
+            target = Some(key.as_str());
+        }
+    }
+    target
+}
+
+fn advance(
+    db: &Connection,
+    account: &str,
+    cfg: &Settings,
+    validity: u32,
+    next: u32,
+    checked: bool,
+) -> Result<()> {
+    let updated = db.prepare_cached(
+        "UPDATE mail_cursor SET next_uid=?4,updated_at=?5,last_checked_at=CASE WHEN ?6 THEN ?5 ELSE last_checked_at END
+        WHERE account_id=?1 AND folder=?2 AND uid_validity=?3 AND next_uid<=?4 AND state='READY'
+        AND EXISTS(SELECT 1 FROM mail_address WHERE id=?1 AND state='ACTIVE' AND deleted_at=0 AND revision=?7)",
+    )?.execute(params![account, cfg.folder, validity, next, now(), checked, cfg.revision])?;
+    if updated != 1 {
+        return Err("邮箱设置已变化，已停止本次收件".into());
+    }
+    Ok(())
+}
+
+pub fn messages(
+    db: &Connection,
+    alias: &str,
+    query: &str,
+    unread: bool,
+    gpt_only: bool,
+    offset: u32,
+    limit: u32,
+) -> Result<Value> {
+    if query.len() > 500 {
+        return Err("搜索词过长".into());
+    }
+    let q = query.trim();
+    // With both partial indexes eligible, scanning alias_unread would recompute
+    // the virtual classification for every unread row, including unrelated mail.
+    let mut filter = if gpt_only {
+        String::from(" FROM mail_message INDEXED BY gpt_time WHERE alias_id=?1 AND gpt_related=1")
+    } else {
+        String::from(" FROM mail_message WHERE alias_id=?1")
+    };
+    let mut args: Vec<&dyn rusqlite::ToSql> = vec![&alias];
+    if unread {
+        filter.push_str(" AND read_at=0");
+    }
+    if !q.is_empty() {
+        filter.push_str(
+            " AND (instr(lower(sender),lower(?2))>0 OR instr(lower(subject),lower(?2))>0)",
+        );
+        args.push(&q);
+    }
+    let counts = if unread {
+        format!("SELECT count(*),count(*){filter}")
+    } else if !gpt_only && q.is_empty() {
+        // Both counts are covered by the existing indexes. No message bodies or headers needed.
+        format!("SELECT (SELECT count(*){filter}),(SELECT count(*){filter} AND read_at=0)")
+    } else {
+        format!("SELECT count(*),count(*) FILTER (WHERE read_at=0){filter}")
+    };
+    // Read-only windows may share the file with an active writer.
+    let view = db.unchecked_transaction()?;
+    let (total, unread_count): (i64, i64) = view
+        .prepare_cached(&counts)?
+        .query_row(args.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let mut stmt = view.prepare_cached(&format!(
+        "SELECT id,sender,subject,received_at,read_at,size_bytes,has_attachment,content_state,gpt_related
+         {filter} ORDER BY received_at DESC,id DESC LIMIT ? OFFSET ?"
+    ))?;
+    args.push(&limit);
+    args.push(&offset);
+    let items = stmt
+        .query_map(args.as_slice(), |r| {
+            Ok(json!({
+                "id": r.get_ref(0)?.as_str()?, "sender": r.get_ref(1)?.as_str()?,
+                "subject": r.get_ref(2)?.as_str()?, "receivedAt": r.get::<_,i64>(3)?,
+                "readAt": r.get::<_,i64>(4)?, "size": r.get::<_,i64>(5)?,
+                "hasAttachment": r.get::<_,bool>(6)?, "contentState": r.get_ref(7)?.as_str()?,
+                "gptRelated": r.get::<_,bool>(8)?
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    view.commit()?;
+    let mut page = json!({"total":total,"unread":unread_count});
+    page["items"] = Value::Array(items);
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cancelling_163_during_examine_discards_the_successful_probe() {
+        let (_dir, m, _, _) = crate::tests::setup();
+        let before = crate::tests::call(&m, json!({"action":"snapshot"}));
+        let request = id();
+        let task = format!("verify163:{request}");
+        let result = m.add_163_with(
+            "studio@163.com",
+            String::new(),
+            Zeroizing::new("dummy".into()),
+            |_, _, _, _| {
+                m.probe_163(&request, |progress| {
+                    progress("AUTH")?;
+                    progress("INBOX")?;
+                    assert!(m.cancel(&task).is_ok());
+                    Ok((50, 90))
+                })
+            },
+        );
+        assert!(result.unwrap_err().to_string().contains("取消验证"));
+        assert!(m.cancel(&task).is_err());
+        assert_eq!(before, crate::tests::call(&m, json!({"action":"snapshot"})));
+    }
+
+    #[test]
+    fn invalid_or_failed_163_validation_cannot_create_a_partial_address() {
+        let (_dir, m, _, _) = crate::tests::setup();
+        let before = crate::tests::call(&m, json!({"action":"snapshot"}));
+        for email in [
+            "owner@qq.com",
+            "owner@163.com.test",
+            "@163.com",
+            "person@126.com",
+        ] {
+            assert!(m
+                .add_163_with(
+                    email,
+                    "".into(),
+                    Zeroizing::new("fake".into()),
+                    |_, _, _, _| panic!("no connection expected")
+                )
+                .is_err());
+        }
+        for (address, secret) in [("user@163.com", ""), ("user@163.com", "bad\nsecret")] {
+            assert!(m
+                .handle(
+                    json!({"action":"add163","email":address,"secret":secret}),
+                    &crate::tests::NoFiles
+                )
+                .is_err());
+        }
+        let failure = m.add_163_with(
+            "person@163.com",
+            "".into(),
+            Zeroizing::new("fake".into()),
+            |_, _, _, _| Err(imap::AUTH_ERROR.into()),
+        );
+        assert_eq!(failure.unwrap_err().to_string(), imap::AUTH_ERROR);
+        assert_eq!(before, crate::tests::call(&m, json!({"action":"snapshot"})));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_163_keeps_one_address_and_receives_hidden_recipients_after_baseline() {
+        use crate::jobs::{self, Reservation, Work};
+        use crate::tests::{call, NoFiles};
+        let dir = tempfile::tempdir().unwrap();
+        let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        let snapshot = || call(&m, json!({"action":"snapshot"}));
+        let create = || {
+            m.add_163_with(
+                " Paper@163.COM ",
+                "日志".into(),
+                Zeroizing::new("test-only-code".into()),
+                |host, login, _, folder| {
+                    assert_eq!(
+                        (host, login, folder),
+                        ("imap.163.com", "paper@163.com", "INBOX")
+                    );
+                    Ok((45, 60))
+                },
+            )
+        };
+        let reply = create().unwrap();
+        let id = reply["id"].as_str().unwrap();
+        let data = snapshot();
+        assert_eq!(data["accounts"].as_array().unwrap().len(), 1);
+        assert_eq!(data["aliases"].as_array().unwrap().len(), 1);
+        assert_eq!(data["aliases"][0]["id"], id);
+        assert_eq!(data["aliases"][0]["accountId"], id);
+        assert_eq!(data["aliases"][0]["email"], "paper@163.com");
+        assert_eq!(data["accounts"][0]["imapStatus"], "READY");
+        assert_eq!(data["accounts"][0]["lastCheckedAt"], 0);
+        assert_eq!(data["jobs"], json!([]));
+        assert!(!data.to_string().contains("test-only-code"));
+        assert_eq!(
+            call(&m, json!({"action":"messages","aliasId":id}))["total"],
+            0
+        );
+        assert!(m
+            .add_163_with(
+                "paper@163.com",
+                "".into(),
+                Zeroizing::new("dummy".into()),
+                |_, _, _, _| panic!("duplicate address")
+            )
+            .is_err());
+        for item in [
+            json!({"action":"saveAlias","accountId":id,"email":"other@163.com"}),
+            json!({"action":"create","accountId":id,"count":1,"label":"","requestId":"no-create"}),
+            json!({"action":"saveSchedule","accountId":id,"enabled":false,"cron":"0 0 9 * * *","zone":"UTC","count":1,"revision":0}),
+            json!({"action":"authorize","channel":"SERVICE","accountId":id,"secret":"sample"}),
+            json!({"action":"saveAccount","service":"NETEASE163","email":"paper@163.com","revision":1,"id":id,"folder":"Junk"}),
+            json!({"action":"saveAccount","service":"NETEASE163","email":"paper@163.com","revision":1,"id":id,"imapLogin":"another@163.com"}),
+        ] {
+            assert!(m.handle(item, &NoFiles).is_err())
+        }
+        assert_eq!(snapshot(), data);
+        m.authorize_with(
+            id,
+            "IMAP",
+            Zeroizing::new("updated".into()),
+            None,
+            |_, _, _, _| Ok((45, 80)),
+        )
+        .unwrap();
+        let Reservation::Started(job) = jobs::reserve(
+            &m.db().unwrap(),
+            Work::Receive {
+                alias_id: id.to_owned(),
+            },
+            "test",
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let mut response = String::from("* SEARCH 20 59 60 77 81\r\na3 OK search\r\n");
+        for (cmd, uid, header) in [
+            (
+                4,
+                60,
+                "From: OpenAI <notice@example.test>\r\nSubject: receipt",
+            ),
+            (
+                6,
+                77,
+                "From: News <news@example.test>\r\nTo: other@example.test\r\nSubject: news",
+            ),
+        ] {
+            let h = format!("{header}\r\n\r\n");
+            let raw = format!("{h}Body {uid}\r\n");
+            response+=&format!("* 1 FETCH (UID {uid} RFC822.SIZE {} BODY[HEADER.FIELDS (FROM SUBJECT)]<0> {{{}}}\r\n{h})\r\na{cmd} OK headers\r\n",raw.len(),h.len());
+            response += &format!(
+                "* 1 FETCH (BODY[]<0> {{{}}}\r\n{raw} UID {uid})\r\na{} OK body\r\n",
+                raw.len(),
+                cmd + 1
+            );
+        }
+        let (session, output) = imap::tests::open(&response);
+        let mut report = Report::default();
+        m.receive_with(&job, &mut report, |host, login, secret, folder| {
+            assert_eq!(
+                (host, login, secret, folder),
+                ("imap.163.com", "paper@163.com", "updated", "INBOX")
+            );
+            Ok(session)
+        })
+        .unwrap();
+        let sent = String::from_utf8(output.borrow().clone()).unwrap();
+        assert!(sent.contains("UID SEARCH UID 60:80"));
+        assert_eq!(sent.matches("BODY.PEEK[]").count(), 2);
+        assert_eq!(
+            (report.added, report.unmatched, report.gpt_counts[id]),
+            (2, 0, 1)
+        );
+        m.finish(&job, report, Ok(())).unwrap();
+        let unread = || call(&m, json!({"action":"unreadCounts","aliasIds":[id]}));
+        assert_eq!(unread()[id], 2);
+        let job_id = &snapshot()["jobs"][0]["id"];
+        assert_eq!(
+            call(&m, json!({"action":"jobDetail","jobId":job_id}))["gptCounts"][id],
+            1
+        );
+        assert_eq!(
+            call(
+                &m,
+                json!({"action":"jobDetail","jobId":job_id,"aliasId":id})
+            ),
+            json!({"count":2,"gpt":1,"added":2})
+        );
+        let list = call(&m, json!({"action":"messages","aliasId":id,"gptOnly":true}));
+        assert_eq!(list["total"], 1);
+        let key = &list["items"][0]["id"];
+        assert!(m
+            .handle(
+                json!({"action":"detail","aliasId":"other","messageId":key}),
+                &NoFiles
+            )
+            .is_err());
+        let read = call(&m, json!({"action":"detail","aliasId":id,"messageId":key}));
+        assert!(read["body"].as_str().unwrap().contains("Body 60"));
+        assert_eq!(
+            call(
+                &m,
+                json!({"action":"messages","aliasId":id,"gptOnly":true,"unreadOnly":true})
+            )["total"],
+            0
+        );
+        assert_eq!(
+            call(&m, json!({"action":"messages","aliasId":id}))["total"],
+            2
+        );
+        for op in ["disable", "enable", "remove", "restore"] {
+            let rev = &snapshot()["accounts"][0]["revision"];
+            let result = call(
+                &m,
+                json!({"action":"change","operation":op,"items":[{"id":id,"revision":rev}]}),
+            );
+            assert_eq!(result["results"][0]["state"], "OK");
+            let data = snapshot();
+            for field in ["label", "state", "revision", "email", "deletedAt"] {
+                assert_eq!(data["accounts"][0][field], data["aliases"][0][field]);
+            }
+        }
+        assert_eq!(unread()[id], 1);
+        assert_eq!(
+            cursor(&m.db().unwrap(), id, "INBOX").unwrap().unwrap().next,
+            81
+        );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn initial_examine_retest_and_explicit_reset_preserve_mail_position() {
+        let (_d, m, a, _) = crate::tests::setup();
+        let check = |token: &str, confirm, result| {
+            m.authorize_with(
+                &a,
+                "IMAP",
+                Zeroizing::new(token.to_owned()),
+                confirm,
+                |host, login, _, folder| {
+                    assert_eq!(
+                        (host, login, folder),
+                        ("imap.qq.com", "owner@qq.com", "INBOX")
+                    );
+                    result
+                },
+            )
+        };
+        let position = || cursor(&m.db().unwrap(), &a, "INBOX").unwrap().unwrap().next;
+        check("sample", None, Ok((45, 20))).unwrap();
+        check("", None, Ok((45, 26))).unwrap();
+        assert_eq!(position(), 20);
+        assert_eq!(check("", None, Ok((46, 29))).unwrap()["needsReset"], true);
+        assert_eq!(
+            check("", Some((46, 29)), Ok((46, 31))).unwrap()["needsReset"],
+            true
+        );
+        assert_eq!(position(), 20);
+        check("", Some((46, 31)), Ok((46, 31))).unwrap();
+        assert_eq!(position(), 31);
+        let snapshot = || crate::tests::call(&m, json!({"action":"snapshot"}));
+        assert!(check("wrong", None, Err(imap::AUTH_ERROR.into())).is_err());
+        assert_eq!(snapshot()["accounts"][0]["imapStatus"], "READY");
+        assert!(check("", None, Err(imap::AUTH_ERROR.into())).is_err());
+        assert_eq!(snapshot()["accounts"][0]["imapStatus"], "REAUTH");
+        assert_eq!(snapshot()["jobs"], json!([]));
+        assert_eq!(snapshot()["accounts"][0]["lastCheckedAt"], 0);
+    }
+    #[test]
+    fn refuses_ambiguous_or_missing_headers() {
+        let aliases = HashMap::from([
+            ("a@duck.com".into(), "one".into()),
+            ("b@duck.com".into(), "two".into()),
+        ]);
+        assert_eq!(
+            unique(&aliases, &["A@duck.com".into(), "owner@qq.com".into()]),
+            Some("one")
+        );
+        assert_eq!(
+            unique(&aliases, &["a@duck.com".into(), "b@duck.com".into()]),
+            None
+        );
+        assert_eq!(unique(&aliases, &["owner@qq.com".into()]), None);
+    }
+    #[test]
+    fn baseline_must_not_move_backwards() {
+        let c = Cursor {
+            validity: 7,
+            next: 401,
+            state: "READY".into(),
+        };
+        assert!(!changed(&c, (7, 401)));
+        assert!(!changed(&c, (7, 403)));
+        assert!(changed(&c, (6, 404)));
+        assert!(changed(&c, (7, 400)));
+    }
+}

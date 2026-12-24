@@ -378,11 +378,19 @@ pub(super) async fn install_update(
         .filter(|p| p.update.version == version)
         .ok_or(STALE)?;
     let bytes = pkg.verified.as_ref().ok_or("请先完成下载")?;
-    runtime.engine.with_guard_paused(|| {
+    if !runtime.mail.pause(std::time::Duration::from_secs(5)) {
+        runtime.mail.resume();
+        return Err("邮箱任务尚未结束，请等待完成后再安装更新".into());
+    }
+    let result = runtime.engine.with_guard_paused(|| {
         pkg.update
             .install(bytes)
             .map_err(|_| "无法启动安装程序，请稍后重试".into())
-    })
+    });
+    if result.is_err() {
+        runtime.mail.resume();
+    }
+    result
 }
 
 #[cfg(test)]

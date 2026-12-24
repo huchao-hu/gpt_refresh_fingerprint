@@ -124,6 +124,8 @@ internal class Wizard
         };
         Erase.Checked += (s,e) => Warning();
         Erase.Unchecked += (s,e) => Warning();
+        Control<CheckBox>("EraseMail").Checked += (s,e) => Warning();
+        Control<CheckBox>("EraseMail").Unchecked += (s,e) => Warning();
         Warning();
         Initial();
         ActionButton.Click += (s,e) => Run();
@@ -146,9 +148,9 @@ internal class Wizard
 
     void Warning()
     {
-        bool clear = Erase.IsChecked == true;
+        bool clear = Erase.IsChecked == true || Control<CheckBox>("EraseMail").IsChecked == true;
         var warning = Control<TextBlock>("Warning");
-        warning.Text = clear ? "将永久删除设置、存档和日志，便携版也会受到影响。" : "默认保留设置、存档和日志，重新安装后可继续使用。";
+        warning.Text = clear ? "将永久删除所选的本机数据，便携版也会受到影响。" : "默认保留所有数据，重新安装后可继续使用。";
         warning.Foreground = clear ? Brushes.LightPink : Brushes.LightSteelBlue;
     }
 
@@ -198,7 +200,10 @@ internal class Wizard
             if (!done)
             {
                 bool clear = remove && Erase.IsChecked == true;
-                if (clear && MessageBox.Show(window, "安装版与便携版共用的设置、存档和日志将永久删除。确认继续？",
+                bool clearMail = remove && Control<CheckBox>("EraseMail").IsChecked == true;
+                string scope = (clear ? "\n· 守护设置、账号存档和日志" : "") +
+                    (clearMail ? "\n· 本机邮箱、授权、已收邮件和定时计划" : "");
+                if ((clear || clearMail) && MessageBox.Show(window, "以下数据由安装版和便携版共用，删除后无法恢复。" + scope + "\n确认继续？",
                     "卸载并删除应用数据", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
                 dir = Control<TextBox>("Location").Text.Trim();
                 bool desktop = Control<CheckBox>("Desktop").IsChecked == true;
@@ -208,7 +213,7 @@ internal class Wizard
                 Display("Progress", true);
                 Progress(0, "正在准备");
                 await Task.Run(() => {
-                    if (remove) Deployment.Remove(clear, Progress);
+                    if (remove) Deployment.Remove(clear, clearMail, Progress);
                     else Deployment.Install(dir, desktop, Progress);
                 });
                 busy = false;
@@ -216,7 +221,7 @@ internal class Wizard
                 Control<Button>("Exit").IsEnabled = true;
                 Display("Progress", false);
                 Display("Primary", true);
-                Control<TextBlock>("Info").Text = remove ? (clear ? "卸载完成，已清理应用数据" : "卸载完成，已保留应用数据") : "✓  安装完成";
+                Control<TextBlock>("Info").Text = remove ? (clear || clearMail ? "卸载完成，已清理所选数据" : "卸载完成，已保留应用数据") : "✓  安装完成";
                 ActionButton.Content = remove ? "完成" : "立即启动　→";
                 return;
             }

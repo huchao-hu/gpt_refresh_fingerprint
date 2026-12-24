@@ -55,6 +55,24 @@ internal static class AegisData
         RemoveEmpty(dir);
     }
 
+    internal static void ClearMail(string local)
+    {
+        string parent = Path.Combine(local, AppId);
+        string dir = Path.Combine(parent, "mail");
+        if (!Folder(parent) || !Folder(dir)) return;
+        string guard = Path.Combine(dir, "writer.lock");
+        if (File.Exists(guard) && Linked(guard)) throw new IOException("邮箱锁文件异常，已停止清理。");
+        // 与便携版共用，持有独占句柄后才允许移除。未知文件和链接始终保留。
+        using (File.Open(guard, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" })
+                RemoveFile(dir, "mail.sqlite3" + suffix);
+        }
+        RemoveFile(dir, "writer.lock");
+        RemoveEmpty(dir);
+        RemoveEmpty(parent);
+    }
+
     internal static void Clear(string home, string local, string roaming)
     {
         string codex = Path.Combine(home, ".codex");

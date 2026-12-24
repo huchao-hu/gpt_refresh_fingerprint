@@ -1,0 +1,445 @@
+use crate::{email_key, id, now, Result};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+pub const NETEASE: &str = "NETEASE163";
+pub const NETEASE_HOST: &str = "imap.163.com";
+
+pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
+    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    match version {
+        2 => return Ok(()),
+        1 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        1 => (),
+        0 if !read_only => {
+            let tx = db.transaction()?;
+            let tables: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |r| r.get(0),
+            )?;
+            if tables != 0 {
+                return Err("邮箱库格式未知，已停止写入以保留原数据".into());
+            }
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.commit()?;
+        }
+        0 => return Err("请在主窗口初始化邮箱库".into()),
+        _ => return Err("邮箱库版本较新，请升级应用".into()),
+    }
+    // SQLite 重建被引用的表时必须先在事务外关闭外键，再在提交前检查所有引用。
+    db.pragma_update(None, "foreign_keys", false)?;
+    let result = migrate_v2(db);
+    db.pragma_update(None, "foreign_keys", true)?;
+    result
+}
+
+fn migrate_v2(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("migrate_v2.sql"))?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err("邮箱关联数据异常，升级已回滚，原始数据保留".into());
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub fn host(service: &str) -> Result<&'static str> {
+    match service {
+        "DUCK" => Ok("imap.qq.com"),
+        "ICLOUD" => Ok("imap.mail.me.com"),
+        NETEASE => Ok(NETEASE_HOST),
+        _ => Err("请选择 QQ、iCloud 或网易 163 主邮箱".into()),
+    }
+}
+pub(crate) fn label_ok(label: &str) -> Result<()> {
+    if label.chars().count() > 100 || label.chars().any(char::is_control) {
+        return Err("标签最多 100 个字符，不能包含控制字符".into());
+    }
+    Ok(())
+}
+fn address(r: &Row<'_>) -> rusqlite::Result<Value> {
+    // Serialize borrowed SQLite text directly into the result, without intermediate Strings.
+    Ok(json!({
+        "id": r.get_ref(0)?.as_str()?, "email": r.get_ref(1)?.as_str()?,
+        "label": r.get_ref(2)?.as_str()?, "state": r.get_ref(3)?.as_str()?,
+        "deletedAt": r.get::<_, i64>(4)?, "revision": r.get::<_, i64>(5)?,
+        "service": r.get_ref(6)?.as_str()?
+    }))
+}
+
+fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
+    let mut v = address(r)?;
+    v["folder"] = Value::String(r.get(7)?);
+    v["imapLogin"] = Value::String(r.get(8)?);
+    v["imapStatus"] = Value::String(r.get(9)?);
+    v["serviceStatus"] = Value::String(r.get(10)?);
+    v["initializedAt"] = Value::from(r.get::<_, i64>(11)?);
+    v["lastCheckedAt"] = Value::from(r.get::<_, i64>(12)?);
+    v["cursorState"] = Value::String(r.get(21)?);
+    v["tlsEnabled"] = Value::Bool(r.get(22)?);
+    v["schedule"] = if let Some(enabled) = r.get::<_, Option<bool>>(13)? {
+        json!({
+            "enabled": enabled, "cron": r.get_ref(14)?.as_str()?, "zone": r.get_ref(15)?.as_str()?,
+            "count": r.get::<_,i64>(16)?, "nextDueAt": r.get::<_,i64>(17)?,
+            "lastDueAt": r.get::<_,i64>(18)?, "lastResult": r.get_ref(19)?.as_str()?,
+            "revision": r.get::<_,i64>(20)?
+        })
+    } else {
+        Value::Null
+    };
+    Ok(v)
+}
+
+#[derive(Deserialize)]
+pub struct KnownAliases {
+    count: i64,
+    first: String,
+}
+
+pub fn snapshot(
+    db: &Connection,
+    read_only: bool,
+    summary_only: bool,
+    known: Option<KnownAliases>,
+) -> Result<Value> {
+    // 即使导入在读取主邮箱和地址之间提交，也不能混用前后两份数据。
+    let view = db.unchecked_transaction()?;
+    let data = read_snapshot(&view, read_only, summary_only, known)?;
+    view.commit()?;
+    Ok(data)
+}
+
+fn read_snapshot(
+    db: &Connection,
+    read_only: bool,
+    summary_only: bool,
+    known: Option<KnownAliases>,
+) -> Result<Value> {
+    let mut stmt = db.prepare_cached(
+        "SELECT d.id,d.email,d.label,d.state,d.deleted_at,d.revision,a.service,
+        a.folder,a.imap_login,ifnull(im.status,'PENDING'),ifnull(sv.status,'PENDING'),
+        ifnull(c.initialized_at,0),ifnull(c.last_checked_at,0),s.enabled,s.cron_expr,s.zone_id,s.create_count,
+        s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993)
+        FROM mail_address d JOIN mail_account a ON d.id=a.id
+        LEFT JOIN mail_auth im ON im.account_id=a.id AND im.channel='IMAP'
+        LEFT JOIN mail_auth sv ON sv.account_id=a.id AND sv.channel='SERVICE'
+        LEFT JOIN mail_cursor c ON c.account_id=a.id AND c.folder=a.folder
+        LEFT JOIN mail_schedule s ON s.account_id=a.id ORDER BY d.deleted_at,d.created_at,d.id",
+    )?;
+    let accounts = stmt
+        .query_map([], account_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut data =
+        json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":false,"sync":false}});
+    data["accounts"] = Value::Array(accounts);
+    data["jobs"] = Value::Array(crate::jobs::history(db)?);
+    if summary_only {
+        let Some(known) = known else { return Ok(data) };
+        let count: i64 = db
+            .prepare_cached("SELECT count(*) FROM mail_alias")?
+            .query_row([], |row| row.get(0))?;
+        if count == known.count {
+            return Ok(data);
+        }
+        // 批量创建逐条提交。只有新地址都排在旧首行之前才允许拼接，
+        // 否则（如时间回拨、同毫秒乱序或大批导入）返回完整的有序索引。
+        if known.count > 0 && count > known.count && count - known.count <= 50 {
+            let mut head = address_index(db, Some(count - known.count + 1))?;
+            if head.pop().is_some_and(|row| row["id"] == known.first) {
+                data["newAliases"] = Value::Array(head);
+                return Ok(data);
+            }
+        }
+    }
+    data["aliases"] = Value::Array(address_index(db, None)?);
+    Ok(data)
+}
+
+fn address_index(db: &Connection, limit: Option<i64>) -> Result<Vec<Value>> {
+    const SQL: &str = "SELECT d.id,d.email,d.label,d.state,d.deleted_at,d.revision,a.service,a.account_id
+        FROM mail_alias a JOIN mail_address d ON a.id=d.id ORDER BY d.deleted_at,d.created_at DESC,d.id";
+    // 完整索引保留 SQLite 的全量排序计划。LIMIT -1 也会切换到临时 B 树。
+    let mut aliases = match limit {
+        Some(_) => db.prepare_cached(&format!("{SQL} LIMIT ?"))?,
+        None => db.prepare_cached(SQL)?,
+    };
+    let rows = aliases
+        .query_map(rusqlite::params_from_iter(limit), |r| {
+            let mut v = address(r)?;
+            v["accountId"] = Value::String(r.get(7)?);
+            Ok(v)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// The visible page is a subset of the complete, filtered address list.
+pub fn unread_counts(db: &Connection, ids: &[String]) -> Result<Value> {
+    if ids.len() > 50 {
+        return Err("一次最多查询 50 个地址的未读数".into());
+    }
+    let mut counts = serde_json::Map::new();
+    if !ids.is_empty() {
+        let marks = vec!["?"; ids.len()].join(",");
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT alias_id,count(*) FROM mail_message WHERE read_at=0 AND alias_id IN ({marks}) GROUP BY alias_id"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
+        while let Some(row) = rows.next()? {
+            counts.insert(row.get(0)?, Value::from(row.get::<_, i64>(1)?));
+        }
+    }
+    Ok(Value::Object(counts))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Address {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    pub email: String,
+    #[serde(default)]
+    pub revision: i64,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    #[serde(flatten)]
+    pub address: Address,
+    pub service: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub imap_login: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Alias {
+    #[serde(flatten)]
+    pub address: Address,
+    pub account_id: String,
+}
+
+fn save_address(tx: &Transaction<'_>, addr: &Address, kind: &str) -> Result<String> {
+    let key = email_key(&addr.email)?;
+    label_ok(&addr.label)?;
+    if addr.id.is_empty() {
+        let new = id();
+        tx.execute("INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+            params![new,kind,addr.email.trim(),key,addr.label.trim(),now()])?;
+        Ok(new)
+    } else {
+        // 身份不随普通编辑改变。防止历史邮件在编辑地址后被挂到另一个账号。
+        if tx.execute("UPDATE mail_address SET label=?1,updated_at=?2,revision=revision+1 WHERE id=?3 AND revision=?4 AND kind=?5 AND email_key=?6 AND deleted_at=0",
+            params![addr.label.trim(),now(),addr.id,addr.revision,kind,key])?!=1{
+            return Err("地址已变化或不可编辑，请刷新后重试".into())
+        }
+        Ok(addr.id.clone())
+    }
+}
+
+pub fn validate_163(email: &str) -> Result<String> {
+    let key = email_key(email)?;
+    if !key.ends_with("@163.com") {
+        return Err("请填写以 @163.com 结尾的完整邮箱地址".into());
+    }
+    Ok(key)
+}
+
+pub fn insert_163(tx: &Transaction<'_>, email: String, label: String) -> Result<String> {
+    let address = Address {
+        email,
+        label,
+        id: String::new(),
+        revision: 0,
+        state: None,
+    };
+    let key = save_address(tx, &address, "ACCOUNT")?;
+    let t = now();
+    tx.execute("INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+        VALUES(?1,?2,?3,993,?4,'INBOX',1,?5,?5)",params![key,NETEASE,NETEASE_HOST,address.email,t])?;
+    // 共用 mail_address 主键，邮箱状态、标签、未读和历史归档只有一份。
+    tx.execute(
+        "INSERT INTO mail_alias(id,account_id,service,created_at,updated_at)
+        VALUES(?1,?1,?2,?3,?3)",
+        params![key, NETEASE, t],
+    )?;
+    Ok(key)
+}
+
+pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
+    let server = host(&a.service)?;
+    let folder = if a.folder.trim().is_empty() {
+        "INBOX"
+    } else {
+        a.folder.trim()
+    };
+    let login = if a.imap_login.trim().is_empty() {
+        a.address.email.trim()
+    } else {
+        a.imap_login.trim()
+    };
+    if a.service == NETEASE {
+        if a.address.id.is_empty() {
+            return Err("网易 163 需使用客户端授权码验证后添加".into());
+        }
+        if folder != "INBOX" || login != validate_163(&a.address.email)? {
+            return Err("网易 163 只允许使用主邮箱地址和默认收件箱".into());
+        }
+    }
+    if [folder, login]
+        .iter()
+        .any(|s| s.len() > 320 || s.chars().any(char::is_control))
+    {
+        return Err("登录名或文件夹不合法".into());
+    }
+    let tx = db.transaction()?;
+    let key = save_address(&tx, &a.address, "ACCOUNT")?;
+    let t = now();
+    if a.address.id.is_empty() {
+        tx.execute("INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+            VALUES(?1,?2,?3,993,?4,?5,1,?6,?6)",params![key,a.service,server,login,folder,t])?;
+        for channel in ["IMAP", "SERVICE"] {
+            tx.execute("INSERT INTO mail_auth(account_id,channel,created_at,updated_at) VALUES(?1,?2,?3,?3)",params![key,channel,t])?;
+        }
+    } else {
+        ensure_idle(&tx, &key)?;
+        let (service,old,old_folder,secure):(String,String,String,bool)=tx.query_row("SELECT service,imap_login,folder,(tls_enabled=1 AND imap_port=993 AND imap_host=?2) FROM mail_account WHERE id=?1",params![key,server],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        if service != a.service {
+            return Err("不能更换已有邮箱的服务商".into());
+        }
+        if old != login || old_folder != folder || !secure {
+            tx.execute("UPDATE mail_account SET imap_login=?1,imap_host=?2,imap_port=993,folder=?3,tls_enabled=1,updated_at=?4 WHERE id=?5",params![login,server,folder,t,key])?;
+            tx.execute("UPDATE mail_auth SET status='PENDING',protected_value=X'',verified_at=0,updated_at=?2 WHERE account_id=?1 AND channel='IMAP'",params![key,t])?;
+            tx.execute(
+                "UPDATE mail_cursor SET state='RANGE_CHANGED',updated_at=?2 WHERE account_id=?1",
+                params![key, t],
+            )?;
+        }
+    }
+    edit_state(&tx, &key, &a.address)?;
+    tx.commit()?;
+    Ok(json!({"id":key}))
+}
+
+pub fn active(db: &Connection, key: &str) -> Result<String> {
+    db.query_row("SELECT service FROM mail_account a JOIN mail_address d ON a.id=d.id WHERE a.id=? AND d.state='ACTIVE' AND d.deleted_at=0",[key],|r|r.get(0)).optional()?.ok_or_else(||"请先启用或恢复主邮箱".into())
+}
+pub fn ensure_idle(db: &Connection, key: &str) -> Result<()> {
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM mail_job WHERE account_id=? AND state IN ('RUNNING','QUEUED'))",[key],|r|r.get::<_,bool>(0))?{
+        return Err("该主邮箱正在处理任务，请完成或停止任务后再编辑".into())
+    }
+    Ok(())
+}
+pub fn save_alias(db: &mut Connection, a: Alias) -> Result<Value> {
+    let tx = db.transaction()?;
+    ensure_idle(&tx, &a.account_id)?;
+    let service = active(&tx, &a.account_id)?;
+    if service == NETEASE {
+        return Err("网易 163 默认使用主邮箱地址，请在主邮箱中管理".into());
+    }
+    let key = save_address(&tx, &a.address, "ALIAS")?;
+    if a.address.id.is_empty() {
+        let email = email_key(&a.address.email)?;
+        if (service == "DUCK" && !email.ends_with("@duck.com"))
+            || (service == "ICLOUD" && !email.ends_with("@icloud.com"))
+        {
+            return Err("隐私地址域名与该主邮箱的别名服务不匹配".into());
+        }
+        tx.execute("INSERT INTO mail_alias(id,account_id,service,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",params![key,a.account_id,service,now()])?;
+    } else if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM mail_alias WHERE id=? AND account_id=?)",
+        params![key, a.account_id],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err("不能更改隐私邮箱的归属".into());
+    }
+    edit_state(&tx, &key, &a.address)?;
+    tx.commit()?;
+    Ok(json!({"id":key}))
+}
+fn edit_state(tx: &Transaction<'_>, key: &str, address: &Address) -> Result<()> {
+    if let Some(state) = &address.state {
+        if !matches!(state.as_str(), "ACTIVE" | "DISABLED") {
+            return Err("邮箱状态不正确".into());
+        }
+        tx.execute(
+            "UPDATE mail_address SET state=?1 WHERE id=?2",
+            params![state, key],
+        )?;
+        if state == "DISABLED" {
+            tx.execute("UPDATE mail_schedule SET enabled=0,next_due_at=0,revision=revision+1,updated_at=?2 WHERE account_id=?1 AND enabled=1",params![key,now()])?;
+        }
+    }
+    Ok(())
+}
+#[derive(Deserialize)]
+pub struct Edit {
+    id: String,
+    revision: i64,
+}
+fn change_one(db: &mut Connection, edit: &Edit, operation: &str) -> Result<bool> {
+    let tx = db.transaction()?;
+    let (kind,state,deleted,rev,owner):(String,String,i64,i64,String)=tx.query_row(
+        "SELECT d.kind,d.state,d.deleted_at,d.revision,ifnull(a.account_id,d.id) FROM mail_address d LEFT JOIN mail_alias a ON a.id=d.id WHERE d.id=?",
+        [&edit.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
+    if rev != edit.revision {
+        return Err("记录已变化，请刷新后重试".into());
+    }
+    ensure_idle(&tx, &owner)?;
+    let t = now();
+    let main = kind == "ACCOUNT";
+    let (new, removed) = match operation {
+        "enable" | "disable" if deleted != 0 => return Err("请先恢复已移除地址".into()),
+        "enable" => ("ACTIVE", 0),
+        "disable" => ("DISABLED", 0),
+        "remove" if deleted == 0 => (state.as_str(), t),
+        "remove" => return Ok(false),
+        "restore" => (state.as_str(), 0),
+        _ => return Err("不支持的操作".into()),
+    };
+    if state == new && deleted == removed {
+        return Ok(false);
+    }
+    if !main && removed == 0 && operation != "disable" {
+        active(&tx, &owner)?;
+    }
+    if main&&removed!=0&&tx.query_row("SELECT EXISTS(SELECT 1 FROM mail_alias a JOIN mail_address d ON d.id=a.id WHERE a.account_id=? AND a.id<>a.account_id AND d.deleted_at=0)",[&owner],|r|r.get::<_,bool>(0))? {
+        return Err("请先处理仍关联的隐私地址".into())
+    }
+    if main && (new == "DISABLED" || removed != 0) {
+        tx.execute("UPDATE mail_schedule SET enabled=0,next_due_at=0,revision=revision+1,updated_at=?2 WHERE account_id=?1",params![owner,t])?;
+    }
+    tx.execute("UPDATE mail_address SET state=?1,deleted_at=?2,revision=revision+1,updated_at=?3 WHERE id=?4",params![new,removed,t,edit.id])?;
+    tx.commit()?;
+    Ok(true)
+}
+pub fn change(db: &mut Connection, items: &[Edit], operation: &str) -> Result<Value> {
+    if items.len() > 500 {
+        return Err("每批最多处理 500 条地址".into());
+    }
+    let results = items
+        .iter()
+        .map(|e| {
+            let (state, message) = match change_one(db, e, operation) {
+                Ok(true) => ("OK", "已更新".to_string()),
+                Ok(false) => ("UNCHANGED", "未变化".to_string()),
+                Err(err) => ("FAILED", err.to_string()),
+            };
+            json!({"id":e.id,"state":state,"message":message})
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"results":results}))
+}
+
+pub fn valid_folder(folder: &str) -> bool {
+    !folder.is_empty() && folder.len() <= 320 && !folder.chars().any(char::is_control)
+}

@@ -1,4 +1,5 @@
 mod close_window;
+mod mail;
 mod manual_launch;
 mod plan_sync;
 #[cfg(feature = "installed")]
@@ -29,6 +30,7 @@ use gpt_refresh_core::service::watcher::spawn_auth_watcher;
 
 /// 全局 Tauri 托管应用状态
 struct AppRuntimeState {
+    mail: mail::Runtime,
     engine: Arc<FingerprintGuardEngine<WindowsProcessController>>,
     watcher_enabled: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
@@ -263,6 +265,7 @@ pub fn run() {
         };
 
     let runtime = Arc::new(AppRuntimeState {
+        mail: mail::Runtime::default(),
         engine: Arc::clone(&engine),
         watcher_enabled: Arc::new(AtomicBool::new(initial_enabled)),
         shutdown_flag: Arc::new(AtomicBool::new(false)),
@@ -279,6 +282,7 @@ pub fn run() {
         .manage(close_window::PendingClose::default())
         .invoke_handler(tauri::generate_handler![
             installed_version,
+            mail::mail_command,
             #[cfg(feature = "installed")]
             updater::take_updated_from,
             #[cfg(feature = "installed")]
@@ -313,6 +317,7 @@ pub fn run() {
             #[cfg(feature = "installed")]
             updater::setup(app.handle())?;
             plan_sync::start(app.handle());
+            mail::start(app.handle(), Arc::clone(&runtime_for_setup));
             // 保持原生窗口隐藏，让 WebView2 先完成首屏绘制，避免首次唤起时才初始化图形资源。
             if start_minimized {
                 let handle = app.handle().clone();
@@ -416,6 +421,9 @@ pub fn run() {
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 runtime_for_exit.shutdown_flag.store(true, Ordering::SeqCst);
+                runtime_for_exit
+                    .mail
+                    .pause(std::time::Duration::from_secs(2));
             }
         });
 }
