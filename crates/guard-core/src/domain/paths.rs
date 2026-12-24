@@ -103,4 +103,22 @@ impl GuardPaths {
     pub fn log_file(&self) -> PathBuf {
         self.codex_dir.join("fingerprint_guard.log")
     }
+
+    /// Cockpit 根目录（由 cockpit_config_file 自动推导，测试沙箱与真实环境通用）
+    pub fn cockpit_root_dir(&self) -> PathBuf {
+        self.cockpit_config_file
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// Cockpit 实时账号索引 SQLite（只读查询 summaries 表的 account_id <-> email）
+    pub fn cockpit_accounts_db(&self) -> PathBuf {
+        self.cockpit_root_dir().join("codex_accounts.sqlite")
+    }
+
+    /// Cockpit 日志目录（只读解析 codex-api.log* 的 DirectIdentity 记录）
+    pub fn cockpit_logs_dir(&self) -> PathBuf {
+        self.cockpit_root_dir().join("logs")
+    }
 }

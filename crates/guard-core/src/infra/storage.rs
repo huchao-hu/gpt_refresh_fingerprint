@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -14,7 +15,7 @@ use crate::domain::identity::{extract_auth_identity, mask_email_hint, AuthReadRe
 use crate::domain::paths::GuardPaths;
 use crate::domain::state::SlotOwner;
 
-/// .codex-global-state 中需要清理的精确键集合
+/// .codex-global-state 中需要清理的精确键集合（覆盖 Codex 26.1218+ 跨号远控/移动端标记）
 const GLOBAL_STATE_EXACT_KEYS: &[&str] = &[
     "electron-local-remote-control-installation-id",
     "electron-local-remote-control-environment-id",
@@ -22,6 +23,9 @@ const GLOBAL_STATE_EXACT_KEYS: &[&str] = &[
     "environment-catalog-cache-v1",
     "environment-catalog-cache-v2",
     "electron-renderer-content-owner",
+    "codex-mobile-has-connected-device",
+    "electron-remote-control-catalog-ready",
+    "electron-remote-control-config-migration-completed",
 ];
 
 /// .codex-global-state 中需要清理的跨账号键前缀集合
@@ -359,7 +363,10 @@ pub fn clean_shared_cross_account_state(paths: &GuardPaths) {
                              'client-session-checkpoint',
                              'environment-catalog-cache-v1',
                              'environment-catalog-cache-v2',
-                             'electron-renderer-content-owner'
+                             'electron-renderer-content-owner',
+                             'codex-mobile-has-connected-device',
+                             'electron-remote-control-catalog-ready',
+                             'electron-remote-control-config-migration-completed'
                            )
                         OR key LIKE 'electron-account-remote-preference:%'
                         OR key LIKE 'electron-owner-atoms:%'
@@ -470,11 +477,14 @@ pub fn archive_active_profile(paths: &GuardPaths, account_key: &str) -> StorageR
     Ok(meta)
 }
 
-/// 初始化一套 100% 全新独立的设备/Statsig/浏览器指纹
-pub fn initialize_fresh_fingerprint(paths: &GuardPaths) -> StorageResult<String> {
+/// 使用指定 installation_id 初始化一套干净独立的设备/Statsig/浏览器环境
+pub fn initialize_fingerprint_with_id(
+    paths: &GuardPaths,
+    installation_id: &str,
+) -> StorageResult<String> {
     fs::create_dir_all(&paths.codex_dir)?;
-    let new_uuid = Uuid::new_v4().to_string();
-    fs::write(paths.installation_id_file(), new_uuid.as_bytes())?;
+    let normalized = installation_id.trim().to_string();
+    fs::write(paths.installation_id_file(), normalized.as_bytes())?;
 
     if paths.roaming_web_dir.exists() {
         let _ = fs::remove_dir_all(&paths.roaming_web_dir);
@@ -483,7 +493,83 @@ pub fn initialize_fresh_fingerprint(paths: &GuardPaths) -> StorageResult<String>
         let _ = fs::remove_file(paths.models_cache_file());
     }
     clean_shared_cross_account_state(paths);
-    Ok(new_uuid)
+    Ok(normalized)
+}
+
+/// 初始化一套 100% 全新独立的设备/Statsig/浏览器指纹
+pub fn initialize_fresh_fingerprint(paths: &GuardPaths) -> StorageResult<String> {
+    let new_uuid = Uuid::new_v4().to_string();
+    initialize_fingerprint_with_id(paths, &new_uuid)
+}
+
+/// 收集 _retired/ 历史作废目录中曾被作废的全部 installation_id（统一小写，用于防误复用拦截）
+pub fn collect_retired_installation_ids(paths: &GuardPaths) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    let Ok(entries) = fs::read_dir(paths.retired_root()) else {
+        return ids;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(dir.join("installation_id")) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                ids.insert(trimmed);
+            }
+        }
+        if let Some(meta_id) = fs::read_to_string(dir.join("profile_meta.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<ProfileMeta>(&s).ok())
+            .and_then(|m| m.installation_id)
+        {
+            let trimmed = meta_id.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !trimmed.starts_with('<') {
+                ids.insert(trimmed);
+            }
+        }
+    }
+    ids
+}
+
+/// 检查候选 installation_id 是否已被本机其他活跃账号（在线或已归档）占用，若冲突则返回占用者 account_key
+pub fn find_installation_id_conflict(
+    paths: &GuardPaths,
+    candidate_id: &str,
+    self_account_key: &str,
+) -> Option<String> {
+    let target = candidate_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+
+    if let SlotOwner::Account(active_key) = read_slot_owner(paths) {
+        if active_key != self_account_key
+            && read_installation_id(paths).eq_ignore_ascii_case(target)
+        {
+            return Some(active_key);
+        }
+    }
+
+    for key in list_archived_profile_keys(paths) {
+        if key == self_account_key {
+            continue;
+        }
+        let dir = paths.profiles_root().join(&key);
+        let saved = fs::read_to_string(dir.join("installation_id"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if saved
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case(target))
+            .unwrap_or(false)
+        {
+            return Some(key);
+        }
+    }
+    None
 }
 
 /// 原子还原老账号自己的专属指纹（稳定老设备、零跨号污染）
@@ -659,7 +745,7 @@ pub fn list_account_cards(paths: &GuardPaths) -> Vec<AccountCardDto> {
     let owner = read_slot_owner(paths);
     let active_key_opt = match &owner {
         SlotOwner::Account(key) => Some(key.as_str()),
-        SlotOwner::FreshPending => None,
+        SlotOwner::FreshPending | SlotOwner::FreshForced => None,
     };
 
     if let Some(active_key) = active_key_opt {

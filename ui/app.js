@@ -216,12 +216,19 @@ function renderTab(previous) {
   $("mRetiredCount").textContent = String(snap.retired.length);
 
   // 当前活跃槽位卡
-  const isPending = snap.activeSlot === "fresh_pending" || !snap.activeSlot;
-  $("ovSlotBadge").textContent = isPending ? "全新空白就绪" : "已绑定在线账号";
+  const isForced = snap.activeSlot === "fresh_forced";
+  const isPending = snap.activeSlot === "fresh_pending" || isForced || !snap.activeSlot;
+  $("ovSlotBadge").textContent = isForced
+    ? "强制全新就绪"
+    : isPending
+      ? "全新空白就绪"
+      : "已绑定在线账号";
   $("ovSlotBadge").className = `status-chip ${isPending ? "info" : "ok"}`;
-  $("ovEmail").textContent = isPending
-    ? "暂无在线账号（已就绪全新空白指纹，可直接切号或登录）"
-    : pickDisplayEmail(snap.currentEmail, snap.currentMaskedEmail);
+  $("ovEmail").textContent = isForced
+    ? "暂无在线账号（已启用强制全新指纹，下次登录将跳过 Cockpit 对齐）"
+    : isPending
+      ? "暂无在线账号（已就绪全新空白指纹，可直接切号或登录）"
+      : pickDisplayEmail(snap.currentEmail, snap.currentMaskedEmail);
   $("ovAccountKey").textContent = snap.activeSlot || "fresh_pending";
   $("ovInstallId").textContent = snap.currentInstallationId || "-";
   $("ovStatsigId").textContent = snap.currentStatsigId || "-";

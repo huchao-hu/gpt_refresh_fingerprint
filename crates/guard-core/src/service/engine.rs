@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 use crate::domain::identity::{extract_auth_identity, AuthReadResult, UserIdentity};
 use crate::domain::paths::GuardPaths;
 use crate::domain::state::{classify_transition, ObservedAuth, SlotOwner, TransitionDecision};
+use crate::infra::cockpit_identity::{self, CockpitAlignResult};
 use crate::infra::logger::AuditLogger;
 use crate::infra::process::ProcessController;
 use crate::infra::storage::{self, DashboardSnapshot};
 
 /// 切号前若 Codex 已被外部（Cockpit）关停，换完指纹后观察外部是否自动拉起的默认移交窗口
-const DEFAULT_LAUNCH_HANDOFF_WAIT: Duration = Duration::from_millis(1400);
+/// （适配 Codex 26.1218+ 实测 ~1.8s~2.5s 的 MSIX 冷启动耗时，杜绝双开撞车与二次重连）
+const DEFAULT_LAUNCH_HANDOFF_WAIT: Duration = Duration::from_millis(3500);
 
 /// 业务核心引擎：通过泛型注入 ProcessController，保障 100% 离线单元测试与并发安全
 pub struct FingerprintGuardEngine<P: ProcessController> {
@@ -86,9 +88,12 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
 
         match decision {
             TransitionDecision::Noop => Ok(None),
-            TransitionDecision::ClaimFresh { target } => {
+            TransitionDecision::ClaimFresh {
+                target,
+                skip_cockpit_align,
+            } => {
                 let email = identity_opt.map(|i| i.email.as_str()).unwrap_or_default();
-                self.handle_claim_fresh(&target, email)
+                self.handle_claim_fresh(&target, email, skip_cockpit_align)
             }
             TransitionDecision::ManualLogout { previous } => self.handle_manual_logout(&previous),
             TransitionDecision::SwitchAccount { previous, target } => {
@@ -98,10 +103,72 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         }
     }
 
+    /// 针对新号或已作废旧档的账号初始化指纹：
+    /// 优先尝试只读对齐 Cockpit 健康老 ID（通过合法 UUID + 非作废 + 无他号占用三重闸门），否则生成全新独立 UUID
+    fn prepare_new_account_fingerprint(
+        &self,
+        target: &str,
+        email: &str,
+        skip_cockpit_align: bool,
+    ) -> Result<(String, &'static str), String> {
+        if skip_cockpit_align {
+            let id =
+                storage::initialize_fresh_fingerprint(&self.paths).map_err(|e| e.to_string())?;
+            self.logger.info(&format!(
+                "[强制全新指纹->跳过对齐] 账号 {target} ({email}) 已按用户指令跳过 Cockpit 对齐，启用全新指纹 (installation_id={id})"
+            ));
+            return Ok((id, "强制全新指纹"));
+        }
+
+        match cockpit_identity::resolve_aligned_cockpit_installation_id(&self.paths, target, email)
+        {
+            CockpitAlignResult::Aligned {
+                installation_id,
+                source,
+            } => {
+                let id = storage::initialize_fingerprint_with_id(&self.paths, &installation_id)
+                    .map_err(|e| e.to_string())?;
+                self.logger.info(&format!(
+                    "[Cockpit对齐复用({source})] 账号 {target} ({email}) 已对齐 Cockpit 健康设备指纹，避免产生多余陌生设备 (installation_id={id})"
+                ));
+                Ok((id, "Cockpit健康对齐"))
+            }
+            CockpitAlignResult::RejectedRetired { installation_id } => {
+                let id = storage::initialize_fresh_fingerprint(&self.paths)
+                    .map_err(|e| e.to_string())?;
+                self.logger.warn(&format!(
+                    "[已作废ID拦截->全新指纹] 账号 {target} ({email}) 的 Cockpit ID ({installation_id}) 曾被作废，已自动拦截并分配全新指纹 (installation_id={id})"
+                ));
+                Ok((id, "作废拦截换新"))
+            }
+            CockpitAlignResult::RejectedOccupied {
+                installation_id,
+                owner_key,
+            } => {
+                let id = storage::initialize_fresh_fingerprint(&self.paths)
+                    .map_err(|e| e.to_string())?;
+                self.logger.warn(&format!(
+                    "[他号占用ID拦截->全新指纹] 账号 {target} ({email}) 查到的 Cockpit ID ({installation_id}) 已被 {owner_key} 占用，已自动隔离并分配全新指纹 (installation_id={id})"
+                ));
+                Ok((id, "冲突拦截换新"))
+            }
+            CockpitAlignResult::NotFound => {
+                let id = storage::initialize_fresh_fingerprint(&self.paths)
+                    .map_err(|e| e.to_string())?;
+                Ok((id, "全新独立指纹"))
+            }
+        }
+    }
+
     /// 空白新指纹认领：
     /// - 老号（已有归档档案）：无论通过 Cockpit 还是 Codex App 登录，一律还原其原有专属老指纹，绝不产生第 2 台指纹；
-    /// - 新号（或已作废旧指纹的降智号）：认领当前全新空白指纹。
-    fn handle_claim_fresh(&self, target: &str, email: &str) -> Result<Option<String>, String> {
+    /// - 新号（或已作废旧指纹的降智号）：未开启强制跳过时，优先只读对齐 Cockpit 健康老 ID，否则认领当前全新空白指纹。
+    fn handle_claim_fresh(
+        &self,
+        target: &str,
+        email: &str,
+        skip_cockpit_align: bool,
+    ) -> Result<Option<String>, String> {
         // 规则 1：老号优先严格还原专属旧指纹（哪怕当前 Codex App 空白登录页已打开，也先切回老指纹再重启进入）
         if storage::has_saved_profile(&self.paths, target) {
             if self.process.is_codex_running() {
@@ -119,7 +186,67 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             return Ok(Some("claim_fresh_restore_existing".to_string()));
         }
 
-        // 规则 2：全新账号（或已作废旧指纹的降智号）-> 绑定当前全新空白指纹
+        // 规则 2：若非「强制全新指纹」模式，优先检查 Cockpit 是否存在可安全复用的健康老 ID（支持 Cockpit 切号与 Codex 直登双通道）
+        if skip_cockpit_align {
+            self.logger.info(&format!(
+                "[强制全新指纹->跳过对齐] 账号 {target} ({email}) 已按用户指令跳过 Cockpit 对齐，直接绑定全新独立指纹"
+            ));
+        } else {
+            match cockpit_identity::resolve_aligned_cockpit_installation_id(
+                &self.paths,
+                target,
+                email,
+            ) {
+                CockpitAlignResult::Aligned {
+                    installation_id,
+                    source,
+                } => {
+                    let had_codex_before = self.process.has_any_codex_process();
+                    if had_codex_before {
+                        self.process.stop_codex_processes()?;
+                    }
+                    let aligned_id =
+                        storage::initialize_fingerprint_with_id(&self.paths, &installation_id)
+                            .map_err(|e| e.to_string())?;
+                    storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
+                        .map_err(|e| e.to_string())?;
+                    storage::write_active_meta(&self.paths, target, email)
+                        .map_err(|e| e.to_string())?;
+
+                    if !had_codex_before {
+                        return self.complete_handoff_or_launch(
+                            &format!("空白槽-Cockpit对齐复用({source})"),
+                            "claim_fresh_align_cockpit",
+                            target,
+                            email,
+                            &aligned_id,
+                        );
+                    }
+
+                    let launched = self.process.launch_codex_app()?;
+                    self.logger.info(&format!(
+                        "[空白槽-Cockpit对齐复用({source})] 账号 {target} ({email}) 已对齐 Cockpit 健康设备指纹并重启 Codex App (installation_id={aligned_id}, path={launched})"
+                    ));
+                    return Ok(Some("claim_fresh_align_cockpit_relaunch".to_string()));
+                }
+                CockpitAlignResult::RejectedRetired { installation_id } => {
+                    self.logger.warn(&format!(
+                        "[已作废ID拦截->全新指纹] 账号 {target} ({email}) 的 Cockpit ID ({installation_id}) 曾被作废，保持全新独立指纹"
+                    ));
+                }
+                CockpitAlignResult::RejectedOccupied {
+                    installation_id,
+                    owner_key,
+                } => {
+                    self.logger.warn(&format!(
+                        "[他号占用ID拦截->全新指纹] 账号 {target} ({email}) 的 Cockpit ID ({installation_id}) 已被 {owner_key} 占用，保持全新独立指纹"
+                    ));
+                }
+                CockpitAlignResult::NotFound => {}
+            }
+        }
+
+        // 规则 3：绑定当前全新空白指纹
         if self.process.is_codex_running() {
             // 原生登录页刚完成 OAuth 登录：不打断窗口，直接无缝认领当前全新指纹
             storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
@@ -142,6 +269,49 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             "[首次切号启动新号] 账号 {target} ({email}) 就绪并自动拉起 Codex App (installation_id={inst_id}, path={launched})"
         ));
         Ok(Some("claim_fresh_launch".to_string()))
+    }
+
+    /// 切换前 Codex 已由外部关停时的统一熔断复核 + 防双开移交逻辑
+    fn complete_handoff_or_launch(
+        &self,
+        mode_tag: &str,
+        action_code: &str,
+        target: &str,
+        email: &str,
+        target_uuid: &str,
+    ) -> Result<Option<String>, String> {
+        // 【熔断兜底】若换指纹过程中途被外部抢跑拉起进程（可能读到了旧指纹），立刻强杀并干净重启
+        if self.process.has_any_codex_process() {
+            self.logger.warn(&format!(
+                "[切号竞态熔断] {target} 换指纹途中检测到外部抢跑拉起 Codex，正在强制清理并干净重启"
+            ));
+            self.process.stop_codex_processes()?;
+            let _ = self.process.launch_codex_app()?;
+            self.logger.info(&format!(
+                "[切号隔离-{mode_tag}-熔断重启] -> {target} ({email}) (installation_id={target_uuid})"
+            ));
+            return Ok(Some(format!("{action_code}_circuit_break")));
+        }
+
+        // 【防双开移交】观察外部（Cockpit）是否正在自行拉起干净进程：已拉起则直接复用，绝不重复双开；超时未拉起则由本守护拉起
+        if !self.launch_handoff_wait.is_zero() {
+            let deadline = Instant::now() + self.launch_handoff_wait;
+            while Instant::now() < deadline {
+                if self.process.is_codex_running() {
+                    self.logger.info(&format!(
+                        "[切号隔离-{mode_tag}-抢先换指纹并复用拉起] -> {target} ({email}) (installation_id={target_uuid})"
+                    ));
+                    return Ok(Some(format!("{action_code}_handoff")));
+                }
+                thread::sleep(Duration::from_millis(70));
+            }
+        }
+
+        let _ = self.process.launch_codex_app()?;
+        self.logger.info(&format!(
+            "[切号隔离-{mode_tag}] -> {target} ({email}) (installation_id={target_uuid})"
+        ));
+        Ok(Some(action_code.to_string()))
     }
 
     /// 通道 B：Codex App 内点击退出登录 -> 关旧进程 -> 归档旧号 -> 初始化空白新指纹 -> 重开干净登录页
@@ -187,42 +357,22 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
                     .map_err(|e| e.to_string())?;
                 (id, "老号还原", "switch_restore")
             } else {
-                let id = storage::initialize_fresh_fingerprint(&self.paths)
-                    .map_err(|e| e.to_string())?;
-                (id, "新号初始化", "switch_fresh")
+                let (id, tag) = self.prepare_new_account_fingerprint(target, email, false)?;
+                (id, tag, "switch_fresh")
             };
 
         storage::write_slot_owner(&self.paths, &SlotOwner::Account(target.to_string()))
             .map_err(|e| e.to_string())?;
         storage::write_active_meta(&self.paths, target, email).map_err(|e| e.to_string())?;
 
-        // 【熔断兜底】若切换前 Codex 已关停，但换指纹过程中途被外部抢跑拉起进程（可能读到了旧指纹），
-        // 立刻强制终止该脏进程并重新干净启动
-        if !had_codex_before && self.process.has_any_codex_process() {
-            self.logger.warn(&format!(
-                "[切号竞态熔断] {previous} -> {target} 换指纹途中检测到外部抢跑拉起 Codex，正在强制清理并干净重启"
-            ));
-            self.process.stop_codex_processes()?;
-            let _ = self.process.launch_codex_app()?;
-            self.logger.info(&format!(
-                "[切号隔离-{mode_tag}-熔断重启] {previous} -> {target} ({email}) (installation_id={target_uuid})"
-            ));
-            return Ok(Some(format!("{action_code}_circuit_break")));
-        }
-
-        // 【防双开移交】若切换前 Codex 已由 Cockpit 关停且本守护已抢先换完指纹，
-        // 短暂观察 Cockpit 是否自行拉起干净进程：已拉起则直接复用，绝不重复双开；超时未拉起则由本守护自动拉起
-        if !had_codex_before && !self.launch_handoff_wait.is_zero() {
-            let deadline = Instant::now() + self.launch_handoff_wait;
-            while Instant::now() < deadline {
-                if self.process.is_codex_running() {
-                    self.logger.info(&format!(
-                        "[切号隔离-{mode_tag}-抢先换指纹并复用拉起] {previous} -> {target} ({email}) (installation_id={target_uuid})"
-                    ));
-                    return Ok(Some(format!("{action_code}_handoff")));
-                }
-                thread::sleep(Duration::from_millis(70));
-            }
+        if !had_codex_before {
+            return self.complete_handoff_or_launch(
+                mode_tag,
+                action_code,
+                target,
+                email,
+                &target_uuid,
+            );
         }
 
         let _ = self.process.launch_codex_app()?;
@@ -248,13 +398,14 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
 
         let new_uuid =
             storage::initialize_fresh_fingerprint(&self.paths).map_err(|e| e.to_string())?;
-        storage::write_slot_owner(&self.paths, &SlotOwner::FreshPending)
+        // 标记为 FreshForced：赋予用户“一票否决权”，下次登录 100% 跳过 Cockpit 对齐（防仅在 Cockpit 降智的号借用脏 ID）
+        storage::write_slot_owner(&self.paths, &SlotOwner::FreshForced)
             .map_err(|e| e.to_string())?;
         storage::clear_active_meta(&self.paths);
         let _ = self.process.launch_codex_app()?;
 
         self.logger.info(&format!(
-            "[手动强制新指纹] 已归档原账号并初始化全新空白指纹 ({new_uuid})，已拉起干净登录页"
+            "[手动强制新指纹] 已归档原账号并初始化全新空白指纹 ({new_uuid})，已标记 fresh_forced（下次登录跳过 Cockpit 对齐）并拉起干净登录页"
         ));
         Ok(new_uuid)
     }
@@ -369,7 +520,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
 
         let (current_email, current_masked_email) = match &owner {
             SlotOwner::Account(key) => storage::resolve_current_online_email(&self.paths, key),
-            SlotOwner::FreshPending => (String::new(), String::new()),
+            SlotOwner::FreshPending | SlotOwner::FreshForced => (String::new(), String::new()),
         };
 
         DashboardSnapshot {
@@ -747,6 +898,9 @@ mod tests {
                  INSERT INTO settings VALUES ('global', 'electron-owner-atoms:bbb', '{}');
                  INSERT INTO settings VALUES ('global', 'electron-owner-value:selected-project:ccc', '{}');
                  INSERT INTO settings VALUES ('global', 'electron-renderer-content-owner', '\"ccc\"');
+                 INSERT INTO settings VALUES ('global', 'codex-mobile-has-connected-device', 'true');
+                 INSERT INTO settings VALUES ('global', 'electron-remote-control-catalog-ready', 'true');
+                 INSERT INTO settings VALUES ('global', 'electron-remote-control-config-migration-completed', 'true');
                  INSERT INTO settings VALUES ('global', 'client-session-enabled', 'true');",
             )
             .unwrap();
@@ -758,6 +912,9 @@ mod tests {
             serde_json::json!({
                 "client-session-enabled": true,
                 "electron-renderer-content-owner": "deadbeef",
+                "codex-mobile-has-connected-device": true,
+                "electron-remote-control-catalog-ready": true,
+                "electron-remote-control-config-migration-completed": true,
                 "electron-owner-atoms:aaa": {},
                 "electron-owner-value:active-workspace-roots:aaa": ["G:\\demo"],
                 "electron-account-remote-preference:foo:aaa": true
@@ -1020,5 +1177,237 @@ mod tests {
         assert_eq!(engine.process.stops.load(Ordering::SeqCst), 1);
         assert_eq!(engine.process.launches.load(Ordering::SeqCst), 1);
         assert_ne!(storage::read_installation_id(&paths), uuid_a);
+    }
+
+    /// 辅助构造隔离沙箱内的 Cockpit 账号数据库与 codex-api.log（绝不触碰真实 Cockpit 目录）
+    fn setup_fake_cockpit_env(paths: &GuardPaths, accounts: &[(&str, &str)], log_lines: &[&str]) {
+        fs::create_dir_all(paths.cockpit_logs_dir()).unwrap();
+        let conn = Connection::open(paths.cockpit_accounts_db()).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS summaries (
+                source INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                account_id TEXT NOT NULL,
+                email TEXT NOT NULL,
+                last_used INTEGER NOT NULL,
+                PRIMARY KEY(source, position)
+            );",
+        )
+        .unwrap();
+        for (idx, (acct_id, email)) in accounts.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO summaries (source, position, account_id, email, last_used) VALUES (0, ?1, ?2, ?3, 1798090000)",
+                rusqlite::params![idx as i64, acct_id, email],
+            )
+            .unwrap();
+        }
+        fs::write(
+            paths.cockpit_logs_dir().join("codex-api.log.2026-12-24"),
+            log_lines.join("\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_cockpit_align_on_switch_direct_login_and_untested_fallback() {
+        let (_tmp, paths) = build_sandbox();
+        let healthy_switch_id = "43fa967c-3894-4dfc-813f-a8494280c3e9";
+        let healthy_direct_id = "3bf2db7f-bcb2-4b1f-a90e-553cedd3211e";
+        setup_fake_cockpit_env(
+            &paths,
+            &[
+                ("codex_sw_001", "digit_pouter9t@icloud.com"),
+                ("codex_dir_002", "direct_login@icloud.com"),
+                ("codex_untested_003", "never_tested@icloud.com"),
+            ],
+            &[
+                &format!(
+                    "2026-12-24T13:54:00+08:00 INFO [DirectIdentity] prepared account_id=codex_sw_001 installation_id={healthy_switch_id} session_id=s1"
+                ),
+                &format!(
+                    "2026-12-24T13:55:00+08:00 INFO [DirectIdentity] prepared account_id=codex_dir_002 installation_id={healthy_direct_id} session_id=s2"
+                ),
+            ],
+        );
+
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        let key_base = hash_identity_key("user-BASE");
+        storage::write_slot_owner(&paths, &SlotOwner::Account(key_base)).unwrap();
+
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
+        engine.process.running.store(true, Ordering::SeqCst);
+
+        // 1. 场景 A（Cockpit 切号）：写入 .cockpit_codex_auth.json -> 自动对齐复用 healthy_switch_id
+        fs::write(
+            paths.cockpit_auth_marker(),
+            serde_json::json!({
+                "account_id": "codex_sw_001",
+                "email": "digit_pouter9t@icloud.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-DIGIT",
+            "ws-d",
+            "digit_pouter9t@icloud.com",
+        );
+        let auth_digit = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_digit).unwrap();
+        assert_eq!(act.as_deref(), Some("switch_fresh"));
+        assert_eq!(storage::read_installation_id(&paths), healthy_switch_id);
+
+        // 2. 场景 B（未在 Cockpit 测过速的新号直接切号）：日志中无 DirectIdentity -> 自动分配全新独立 ID
+        fs::write(
+            paths.cockpit_auth_marker(),
+            serde_json::json!({
+                "account_id": "codex_untested_003",
+                "email": "never_tested@icloud.com"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-UNTESTED",
+            "ws-u",
+            "never_tested@icloud.com",
+        );
+        let auth_untested = extract_auth_identity(&paths.auth_file());
+        engine.process_observed_auth(&auth_untested).unwrap();
+        let untested_id = storage::read_installation_id(&paths);
+        assert_ne!(untested_id, healthy_switch_id);
+        assert_ne!(untested_id, healthy_direct_id);
+
+        // 3. 场景 C（直接从 Codex App 空白登录页手动登录，无对应 marker）：通过 codex_accounts.sqlite 反查并对齐 healthy_direct_id
+        fs::remove_file(paths.auth_file()).unwrap();
+        engine
+            .process_observed_auth(&AuthReadResult::SignedOut)
+            .unwrap();
+        engine.process.running.store(true, Ordering::SeqCst);
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-DIRECT",
+            "ws-dir",
+            "direct_login@icloud.com",
+        );
+        let auth_direct = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_direct).unwrap();
+        assert_eq!(act.as_deref(), Some("claim_fresh_align_cockpit_relaunch"));
+        assert_eq!(storage::read_installation_id(&paths), healthy_direct_id);
+    }
+
+    #[test]
+    fn test_cockpit_align_blocks_retired_id_and_occupied_conflict() {
+        let (_tmp, paths) = build_sandbox();
+        let shared_id_a = "aaaaaaaa-1111-4111-8111-111111111111";
+        let occupied_id_b = "bbbbbbbb-2222-4222-8222-222222222222";
+        setup_fake_cockpit_env(
+            &paths,
+            &[
+                ("codex_ret_a", "retire_test@icloud.com"),
+                ("codex_dup_c", "conflict_test@icloud.com"),
+            ],
+            &[
+                &format!(
+                    "2026-12-24T13:50:00+08:00 INFO [DirectIdentity] prepared account_id=codex_ret_a installation_id={shared_id_a}"
+                ),
+                &format!(
+                    "2026-12-24T13:51:00+08:00 INFO [DirectIdentity] prepared account_id=codex_dup_c installation_id={occupied_id_b}"
+                ),
+            ],
+        );
+
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
+
+        // 1. 账号 A 首次进入 Codex -> 对齐复用 Cockpit 的 shared_id_a
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-RET-A",
+            "ws-a",
+            "retire_test@icloud.com",
+        );
+        let auth_a = extract_auth_identity(&paths.auth_file());
+        let key_a = hash_identity_key("user-RET-A");
+        engine.process_observed_auth(&auth_a).unwrap();
+        assert_eq!(storage::read_installation_id(&paths), shared_id_a);
+
+        // 2. 账号 A 降智并点「作废旧指纹」 -> shared_id_a 进入 _retired/ 黑名单
+        engine.retire_account(&key_a).unwrap();
+
+        // 3. 过几天账号 A 重新直接登录 Codex App -> 虽然 Cockpit 日志里仍有 shared_id_a，但必须被 _retired/ 拦截并分配全新 ID！
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-RET-A",
+            "ws-a",
+            "retire_test@icloud.com",
+        );
+        engine.process_observed_auth(&auth_a).unwrap();
+        let new_id_a = storage::read_installation_id(&paths);
+        assert_ne!(new_id_a, shared_id_a);
+
+        // 4. 构造另一活跃老号已占用 occupied_id_b -> 账号 C 试图对齐时必须被冲突闸门拦截，杜绝跨号连坐
+        let other_dir = paths.profiles_root().join("acct_other_owner");
+        fs::create_dir_all(&other_dir).unwrap();
+        fs::write(other_dir.join("installation_id"), occupied_id_b).unwrap();
+
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-CONFLICT-C",
+            "ws-c",
+            "conflict_test@icloud.com",
+        );
+        let auth_c = extract_auth_identity(&paths.auth_file());
+        engine.process_observed_auth(&auth_c).unwrap();
+        let new_id_c = storage::read_installation_id(&paths);
+        assert_ne!(new_id_c, occupied_id_b);
+    }
+
+    #[test]
+    fn test_force_fresh_skips_cockpit_align_for_cockpit_degraded_account() {
+        let (_tmp, paths) = build_sandbox();
+        let cockpit_bad_id = "cccccccc-3333-4333-8333-333333333333";
+        setup_fake_cockpit_env(
+            &paths,
+            &[("codex_bad_only", "cockpit_degraded@icloud.com")],
+            &[&format!(
+                "2026-12-24T13:52:00+08:00 INFO [DirectIdentity] prepared account_id=codex_bad_only installation_id={cockpit_bad_id}"
+            )],
+        );
+
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        storage::write_slot_owner(&paths, &SlotOwner::FreshPending).unwrap();
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
+
+        // 用户在登录“仅在 Cockpit 就已降智”的号之前，主动点击「强制全新指纹」
+        let forced_uuid = engine.force_fresh_and_launch().unwrap();
+        assert_eq!(storage::read_slot_owner(&paths), SlotOwner::FreshForced);
+
+        // 登录该账号：即使 Cockpit 存在 cockpit_bad_id 且不在 _retired/ 中，也必须 100% 跳过对齐，沿用全新 forced_uuid
+        write_fake_auth(
+            &paths.auth_file(),
+            "user-BAD-COCKPIT",
+            "ws-bad",
+            "cockpit_degraded@icloud.com",
+        );
+        let auth_bad = extract_auth_identity(&paths.auth_file());
+        let act = engine.process_observed_auth(&auth_bad).unwrap();
+        assert_eq!(act.as_deref(), Some("claim_fresh_live"));
+        assert_eq!(storage::read_installation_id(&paths), forced_uuid);
+        assert_ne!(storage::read_installation_id(&paths), cockpit_bad_id);
+    }
+
+    #[test]
+    fn test_default_handoff_wait_covers_codex_26_1218_slow_launch() {
+        assert!(
+            DEFAULT_LAUNCH_HANDOFF_WAIT >= Duration::from_millis(3500),
+            "防双开移交窗口必须 >= 3500ms 以适配新版 Codex MSIX 冷启动耗时"
+        );
     }
 }

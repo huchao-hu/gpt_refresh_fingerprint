@@ -1,5 +1,14 @@
 # Codex Aegis 更新日志
 
+## v0.1.7
+
+### Cockpit 健康指纹对齐、防双开移交加固与深度状态清理
+
+- **Cockpit 健康指纹双通道只读对齐**：首次切入或作废旧档后重新进入 Codex App 时，自动只读反查 Cockpit（支持 `.cockpit_codex_auth.json` 与 `codex_accounts.sqlite` + `codex-api.log*`，同时覆盖 Cockpit 切号与 Codex App 直登）。若查到该账号在 Cockpit 已养熟且健康的老设备 ID，直接对齐复用实现 1 号 1 机，避免凭空多出陌生新设备触发风控；老号档案 100% 保持原指纹不动，未测速新号自动分配全新独立指纹。
+- **三重安全拦截与「强制全新指纹」一票否决**：只读对齐内置合法 UUID、`_retired/` 历史作废黑名单与他号占用冲突三重闸门，曾作废的降智 ID 绝不会被误复用；针对“仅在 Cockpit 就已降智”的账号，点击「强制全新指纹」后写入一次性 `fresh_forced` 标记，下次登录 100% 跳过 Cockpit 对齐并启用全新独立指纹，总览页同步显示「强制全新就绪」状态。
+- **防双开移交窗口升级（`1400ms → 3500ms`）**：适配新版 Codex App（`26.1218+`）较慢的 MSIX 冷启动耗时，彻底消除切号双开撞车、Cockpit `CODEX_START_CONFIRMATION_UNCERTAIN` 报错及短时间二次重启。
+- **跨账号远控状态键深度清洗**：扩展 `.codex-global-state.sqlite` 与 `.codex-global-state.json` 清洗清单，同步清除 `codex-mobile-has-connected-device`、`electron-remote-control-catalog-ready` 与 `electron-remote-control-config-migration-completed` 三项残留（零影响本地会话、项目与工作区配置）。
+
 ## v0.1.6
 
 ### 安装版更新体验改进
