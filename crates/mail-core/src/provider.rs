@@ -1,4 +1,4 @@
-//! Duck 地址创建只使用用户自行配置的授权。无“试创建”、重放或交叉服务授权。
+//! 创建任务按主邮箱路由到对应服务。记录每次提交结果，失败或结果未知时停止整批。
 use crate::jobs::{Job, Report};
 use crate::{email_key, id, now, vault, Mailbox, Result};
 use rusqlite::{params, Connection};
@@ -17,21 +17,46 @@ pub fn secret(db: &Connection, account: &str, channel: &str) -> Result<Zeroizing
     ))
 }
 
-enum Failure {
+pub(crate) enum Failure {
     Reauth,
     Limited,
     Rejected,
     Unknown,
     Offline,
+    Apple(String),
+    Unconfirmed { candidate: String, expired: bool },
+    AppleReauth,
 }
 impl Failure {
-    fn reason(&self) -> &'static str {
+    fn reason(&self) -> &str {
         match self {
             Self::Reauth => "授权已失效，请重新配置 Duck 令牌",
             Self::Limited => "服务商限制了创建频率，已停止本批任务",
             Self::Rejected => "服务商拒绝了创建请求",
             Self::Unknown => "无法确定服务商是否已创建，请先核对，程序不会重发",
             Self::Offline => "无法连接服务商，未发送创建请求",
+            Self::Apple(reason) => reason,
+            Self::AppleReauth => "iCloud 登录已失效，请重新登录",
+            Self::Unconfirmed { expired: true, .. } => {
+                "登录已过期，无法确认创建结果，请重新登录后手动核对"
+            }
+            Self::Unconfirmed { .. } => "未能核实 iCloud 候选地址，请手动拉取核对，未重复提交",
+        }
+    }
+}
+
+pub(crate) struct Created {
+    pub email: String,
+    pub remote: String,
+    pub state: &'static str,
+}
+
+impl Created {
+    fn duck(email: String) -> Self {
+        Self {
+            remote: email.trim_end_matches("@duck.com").to_owned(),
+            email,
+            state: "ACTIVE",
         }
     }
 }
@@ -81,6 +106,13 @@ fn send(client: &reqwest::blocking::Client, secret: &str) -> std::result::Result
 
 impl Mailbox {
     pub(crate) fn create_batch(&self, job: &Job, report: &mut Report) -> Result<()> {
+        let service = crate::storage::active(&*self.db()?, &job.account)?;
+        if service == "ICLOUD" {
+            return self.cloud_batch(job, report);
+        }
+        if !matches!(service.as_str(), "DUCK" | crate::storage::NETEASE) {
+            return Err("主邮箱不支持创建隐私地址".into());
+        }
         let token = secret(&*self.db()?, &job.account, "SERVICE")?;
         let client = reqwest::blocking::Client::builder()
             .user_agent("Codex-Aegis-Mail/1.0")
@@ -91,14 +123,14 @@ impl Mailbox {
             .timeout(Duration::from_secs(20))
             .build()
             .map_err(|_| "无法初始化安全连接")?;
-        self.run_batch(job, report, || send(&client, &token))
+        self.run_batch(job, report, |_| send(&client, &token).map(Created::duck))
     }
 
-    fn run_batch(
+    pub(crate) fn run_batch(
         &self,
         job: &Job,
         report: &mut Report,
-        mut create: impl FnMut() -> std::result::Result<String, Failure>,
+        mut create: impl FnMut(&str) -> std::result::Result<Created, Failure>,
     ) -> Result<()> {
         for n in 1..=job.count {
             if self.paused.load(Ordering::SeqCst) || job.cancelled() {
@@ -108,36 +140,48 @@ impl Mailbox {
             if self.db()?.execute("UPDATE mail_job_item SET state='SENDING',sent_at=?3,updated_at=?3 WHERE job_id=?1 AND ordinal=?2 AND state='PENDING'",params![job.id,n,now()])?!=1{
                 return Err("任务已处理，请刷新".into())
             }
-            let outcome = create();
+            let label = if job.count == 1 {
+                job.label.clone()
+            } else {
+                format!("{} {}", job.label, n)
+            };
+            let outcome = create(&label);
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let t = now();
             match outcome {
-                Ok(email) => {
-                    let label = if job.count == 1 {
-                        job.label.clone()
-                    } else {
-                        format!("{} {}", job.label, n)
-                    };
+                Ok(Created {
+                    email,
+                    remote,
+                    state,
+                }) => {
                     let key = id();
-                    let remote = email.trim_end_matches("@duck.com");
-                    tx.execute("INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at) VALUES(?1,'ALIAS',?2,?2,?3,?4,?4)",
-                        params![key,email,label,t])?;
-                    tx.execute("INSERT INTO mail_alias(id,account_id,service,remote_id,created_at,updated_at) VALUES(?1,?2,'DUCK',?3,?4,?4)",params![key,job.account,remote,t])?;
+                    tx.execute("INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at,state) VALUES(?1,'ALIAS',?2,?2,?3,?4,?4,?5)",
+                        params![key,email,label,t,state])?;
+                    tx.execute("INSERT INTO mail_alias(id,account_id,service,remote_id,created_at,updated_at) SELECT ?1,id,service,?3,?4,?4 FROM mail_account WHERE id=?2",params![key,job.account,remote,t])?;
                     tx.execute("UPDATE mail_job_item SET state='SUCCEEDED',result_key=?3,remote_id=?4,finished_at=?5,updated_at=?5 WHERE job_id=?1 AND ordinal=?2",params![job.id,n,email,remote,t])?;
                     tx.commit()?;
                     report.added += 1;
                 }
                 Err(reason) => {
                     let state = match reason {
-                        Failure::Unknown => "UNKNOWN",
+                        Failure::Unknown | Failure::Unconfirmed { .. } => "UNKNOWN",
                         Failure::Offline => "NOT_SENT",
                         _ => "FAILED",
                     };
-                    if matches!(reason, Failure::Reauth) {
+                    if matches!(
+                        reason,
+                        Failure::Reauth
+                            | Failure::AppleReauth
+                            | Failure::Unconfirmed { expired: true, .. }
+                    ) {
                         tx.execute("UPDATE mail_auth SET status='REAUTH',updated_at=?2 WHERE account_id=?1 AND channel='SERVICE'",params![job.account,t])?;
                     }
-                    tx.execute("UPDATE mail_job_item SET state=?3,error_code=?4,finished_at=?5,updated_at=?5 WHERE job_id=?1 AND ordinal=?2",params![job.id,n,state,reason.reason(),t])?;
+                    let candidate = match &reason {
+                        Failure::Unconfirmed { candidate, .. } => candidate.as_str(),
+                        _ => "",
+                    };
+                    tx.execute("UPDATE mail_job_item SET state=?3,error_code=?4,finished_at=?5,updated_at=?5,result_key=?6 WHERE job_id=?1 AND ordinal=?2",params![job.id,n,state,reason.reason(),t,candidate])?;
                     tx.commit()?;
                     return Err(reason.reason().into());
                 }
@@ -199,7 +243,7 @@ mod tests {
             panic!("expected a new scheduled task")
         };
         let mut report = Report::default();
-        let result = m.run_batch(&job, &mut report, || {
+        let result = m.run_batch(&job, &mut report, |_| {
             // 模拟已发出创建请求，服务商还未返回结果。另一线程提交现有预览。
             let error = std::thread::scope(|scope| {
                 scope
@@ -209,7 +253,7 @@ mod tests {
                     .unwrap_err()
             });
             assert!(error.to_string().contains("重新预览"));
-            Ok("user9@duck.com".into())
+            Ok(Created::duck("user9@duck.com".into()))
         });
         m.finish(&job, report, result).unwrap();
         let after = preview();
@@ -244,10 +288,10 @@ mod tests {
         };
         let mut report = Report::default();
         let mut calls = 0;
-        let result = m.run_batch(&job, &mut report, || {
+        let result = m.run_batch(&job, &mut report, |_| {
             calls += 1;
             if calls == 1 {
-                Ok("one@duck.com".into())
+                Ok(Created::duck("one@duck.com".into()))
             } else {
                 Err(Failure::Unknown)
             }
@@ -256,7 +300,7 @@ mod tests {
         assert!(result.is_err());
         m.finish(&job, report, result).unwrap();
         let info = call(&m, serde_json::json!({"action":"snapshot"}));
-        assert_eq!(info["aliases"].as_array().unwrap().len(), 2);
+        assert_eq!(info["aliases"].as_array().unwrap().len(), 3);
         let record = &info["jobs"][0];
         assert_eq!(record["state"], "UNKNOWN");
         let record = call(

@@ -85,6 +85,12 @@ enum Command {
         secret: String,
     },
     SaveAlias(storage::Alias),
+    AliasRemovalPreview {
+        items: Vec<storage::Edit>,
+    },
+    RemoveAliases {
+        items: Vec<receive::delete::Removal>,
+    },
     Change {
         items: Vec<storage::Edit>,
         operation: String,
@@ -222,6 +228,8 @@ impl Mailbox {
                 secret,
             } => self.add_163(&request_id, &email, label, Zeroizing::new(secret)),
             SaveAlias(a) => storage::save_alias(&mut *self.db()?, a),
+            AliasRemovalPreview { items } => self.read(|db| receive::delete::preview(db, &items)),
+            RemoveAliases { items } => receive::delete::remove(self, &items),
             Change { items, operation } => storage::change(&mut *self.db()?, &items, &operation),
             Authorize {
                 account_id,
@@ -437,7 +445,26 @@ impl Mailbox {
             }
         }
     }
-    /// 每个主邮箱只允许一个登录或拉取请求。网络期间不持有邮箱库或预览锁。
+    pub(crate) fn with_cloud_creation<T>(
+        &self,
+        account: &str,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        {
+            let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
+            if !slot.active_cloud.insert(account.to_owned()) {
+                return Err("此账户正在登录、拉取或创建隐私邮箱，请稍后再试".into());
+            }
+        }
+        let result = action();
+        self.preview
+            .lock()
+            .map_err(|_| SYNC_EXPIRED)?
+            .active_cloud
+            .remove(account);
+        result
+    }
+    /// 每个主邮箱只允许一个登录、拉取或创建请求。网络期间不持有邮箱库或预览锁。
     pub(crate) fn with_cloud(
         &self,
         account: &str,

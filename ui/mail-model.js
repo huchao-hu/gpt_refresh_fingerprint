@@ -29,16 +29,20 @@
     return { aliases, aliasCounts, aliasCount: keys.length, aliasKeys: uniqueKeys(keys) };
   }
 
+  // 直收地址与主邮箱共用同一个 ID。QQ 的服务标识与其 Duck 子地址相同。
+  const isDirect = a => !!a && (a.direct === true || (!!a.accountId && a.id === a.accountId));
+  const addressService = a => isDirect(a) && a.service === "DUCK" ? "QQ" : a.service;
+
   function filterAddresses(rows, filters, matched) {
     const { owner, service, status, term, match } = filters;
     const query = term.trim().toLowerCase();
     return rows.filter(a =>
       (status === "removed" ? !!a.deletedAt : !a.deletedAt && (status === "normal" || a.state === status)) &&
       (!owner || a.accountId === owner) &&
-      (!service || a.service === service) &&
+      (!service || addressService(a) === service) &&
       (!match || matched(a) === (match === "linked")) &&
       (!query || a.email.toLowerCase().includes(query) || (a.label || "").toLowerCase().includes(query) ||
-        a.service.toLowerCase().includes(query))
+        addressService(a).toLowerCase().includes(query))
     );
   }
 
@@ -68,5 +72,5 @@
     };
   }
 
-  window.MailModel = Object.freeze({ addressKey, uniqueKeys, indexAddresses, filterAddresses, refreshQueue });
+  window.MailModel = Object.freeze({ addressKey, uniqueKeys, indexAddresses, isDirect, addressService, filterAddresses, refreshQueue });
 })();

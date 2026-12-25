@@ -190,7 +190,7 @@ fn import_with_due_schedule() {
         let probe = Instant::now();
         m.tick().unwrap();
         let during = call(&m, json!({"action":"snapshot"}));
-        assert_eq!(during["aliases"].as_array().unwrap().len(), 1);
+        assert_eq!(during["aliases"].as_array().unwrap().len(), 2);
         assert!(during["jobs"].as_array().unwrap().is_empty());
         let sampled = probe.elapsed();
         assert!(m.wait_for_tick(Duration::from_secs(90)));
@@ -408,7 +408,7 @@ fn large_mailbox() {
         let snapshot = || call(&m, json!({"action":"snapshot"}));
         let data = snapshot();
         assert_eq!(data["accounts"].as_array().unwrap().len(), 100);
-        assert_eq!(data["aliases"].as_array().unwrap().len(), 10000);
+        assert_eq!(data["aliases"].as_array().unwrap().len(), 10040);
         assert_eq!(data["jobs"].as_array().unwrap().len(), 100);
         assert!(data["jobs"][0].get("items").is_none());
         let ids = data["aliases"]
@@ -418,7 +418,7 @@ fn large_mailbox() {
             .take(50)
             .map(|row| row["id"].clone())
             .collect::<Vec<_>>();
-        let known = json!({"count":10000,"first":ids[0]});
+        let known = json!({"count":10040,"first":ids[0]});
         drop(data);
         measure("snapshot", 5, snapshot);
         measure("task-refresh", 30, || {
@@ -430,7 +430,7 @@ fn large_mailbox() {
         measure("alias-added", 30, || {
             let delta = call(
                 &m,
-                json!({"action":"snapshot","summaryOnly":true,"knownAliases":{"count":9999,"first":ids[1]}}),
+                json!({"action":"snapshot","summaryOnly":true,"knownAliases":{"count":10039,"first":ids[1]}}),
             );
             assert!(delta.get("aliases").is_none());
             assert_eq!(delta["newAliases"][0]["id"], ids[0]);

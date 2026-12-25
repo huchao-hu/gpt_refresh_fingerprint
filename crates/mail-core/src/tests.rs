@@ -4,6 +4,7 @@ use rusqlite::params;
 use serde_json::json;
 
 pub struct NoFiles;
+mod privacy;
 
 #[test]
 fn local_delete_is_atomic_scoped_and_preserves_cursor_and_other_mail() {
@@ -140,14 +141,31 @@ fn addresses_have_single_owner_and_revision_and_no_implicit_mail() {
         json!({"action":"change","operation":"remove","items":[{"id":a,"revision":1},{"id":b,"revision":2}]}),
     );
     assert_eq!(changes["results"][0]["state"], "FAILED");
-    assert_eq!(changes["results"][1]["state"], "OK");
+    assert_eq!(changes["results"][1]["state"], "FAILED");
+    let preview = call(
+        &m,
+        json!({"action":"aliasRemovalPreview","items":[{"id":b,"revision":2}]}),
+    );
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"removeAliases","items":preview["items"]})
+        )["results"][0]["state"],
+        "OK"
+    );
     call(
         &m,
         json!({"action":"change","operation":"restore","items":[{"id":b,"revision":3}]}),
     );
     let info = snapshot(&m);
-    assert_eq!(info["aliases"][0]["label"], "updated");
-    assert_eq!(info["aliases"][0]["deletedAt"], 0);
+    let restored = info["aliases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == b)
+        .unwrap();
+    assert_eq!(restored["label"], "updated");
+    assert_eq!(restored["deletedAt"], 0);
     assert_eq!(info["accounts"][0]["imapStatus"], "PENDING");
     assert_eq!(info["jobs"], json!([]));
     assert!(m
@@ -167,7 +185,9 @@ fn addresses_have_single_owner_and_revision_and_no_implicit_mail() {
 }
 #[test]
 fn summary_returns_only_inserted_addresses_or_falls_back_for_out_of_order_rows() {
-    let (_dir, m, owner, first) = setup();
+    let (_dir, m, owner, _) = setup();
+    let initial = snapshot(&m);
+    let first = initial["aliases"][0]["id"].as_str().unwrap();
     let refresh = |count: usize, first: &str| {
         call(
             &m,
@@ -194,13 +214,13 @@ fn summary_returns_only_inserted_addresses_or_falls_back_for_out_of_order_rows()
     let t = now() + 10;
     let second = new_alias("second@duck.com", t);
     let third = new_alias("third@duck.com", t + 1);
-    let update = refresh(1, &first);
+    let update = refresh(2, first);
     assert_eq!(update["newAliases"][0]["id"], third);
     assert_eq!(update["newAliases"][1]["id"], second);
     assert!(update.get("aliases").is_none());
-    assert!(refresh(3, &third).get("newAliases").is_none());
+    assert!(refresh(4, &third).get("newAliases").is_none());
     new_alias("older@duck.com", 1);
-    assert_eq!(refresh(3, &third)["aliases"], snapshot(&m)["aliases"]);
+    assert_eq!(refresh(4, &third)["aliases"], snapshot(&m)["aliases"]);
 }
 
 #[test]
@@ -384,7 +404,16 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
     let info = snapshot(&m);
     assert_eq!(info["accounts"].as_array().unwrap().len(), 2);
-    assert_eq!(info["aliases"].as_array().unwrap().len(), 2);
+    assert_eq!(info["aliases"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        info["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["direct"] == true)
+            .count(),
+        1
+    );
     assert_eq!(info["jobs"], json!([]));
     let secondary = Mailbox::open(dir.path(), false, |_| {}).unwrap();
     for alias in ["a@duck.com", "b@icloud.com"] {
@@ -411,7 +440,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        6
+        7
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -441,7 +470,7 @@ fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        6
+        7
     );
     assert_eq!(
         db.query_row(
@@ -473,7 +502,7 @@ fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        6
+        7
     );
     assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
@@ -1343,7 +1372,9 @@ fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_
     drop(m);
     let mut db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
     db.execute_batch(
-        "ALTER TABLE mail_auth DROP COLUMN last_pull_at;
+        "DROP TRIGGER qq_delivery_address;
+        DELETE FROM mail_alias WHERE id=account_id AND service='DUCK';
+        ALTER TABLE mail_auth DROP COLUMN last_pull_at;
         PRAGMA user_version=5;
         UPDATE mail_auth SET login_region='CN',verified_at=100 WHERE channel='SERVICE';",
     )

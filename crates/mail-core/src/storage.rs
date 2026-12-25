@@ -11,9 +11,9 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        6 => return Ok(()),
-        1..=5 if read_only => return Err("请先在主窗口升级邮箱库".into()),
-        2..=5 => return migrate_message_metadata(db, version),
+        7 => return Ok(()),
+        1..=6 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        2..=6 => return migrate_message_metadata(db, version),
         1 => (),
         0 if !read_only => {
             let tx = db.transaction()?;
@@ -50,7 +50,10 @@ fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
     if version < 5 {
         tx.execute_batch(include_str!("migrate_v5.sql"))?;
     }
-    tx.execute_batch(include_str!("migrate_v6.sql"))?;
+    if version < 6 {
+        tx.execute_batch(include_str!("migrate_v6.sql"))?;
+    }
+    tx.execute_batch(include_str!("migrate_v7.sql"))?;
     tx.commit()?;
     Ok(())
 }
@@ -158,7 +161,7 @@ fn read_snapshot(
     let accounts = stmt
         .query_map([], account_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut data = json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":false,"sync":cfg!(windows),"directSync":cfg!(windows)}});
+    let mut data = json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":cfg!(windows),"sync":cfg!(windows),"directSync":cfg!(windows)}});
     data["accounts"] = Value::Array(accounts);
     data["jobs"] = Value::Array(crate::jobs::history(db)?);
     if summary_only {
@@ -195,6 +198,12 @@ fn address_index(db: &Connection, limit: Option<i64>) -> Result<Vec<Value>> {
         .query_map(rusqlite::params_from_iter(limit), |r| {
             let mut v = address(r)?;
             v["accountId"] = Value::String(r.get(7)?);
+            let direct = v["id"] == v["accountId"];
+            v["direct"] = direct.into();
+            // 库内 service 随主邮箱参与组合外键，子地址对外展示实际的别名服务。
+            if !direct && v["service"] == NETEASE {
+                v["service"] = "DUCK".into();
+            }
             Ok(v)
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -296,6 +305,7 @@ pub fn insert_163(tx: &Transaction<'_>, email: String, label: String) -> Result<
         VALUES(?1,?1,?2,?3,?3)",
         params![key, NETEASE, t],
     )?;
+    tx.execute("INSERT INTO mail_auth(account_id,channel,created_at,updated_at) VALUES(?1,'SERVICE',?2,?2)",params![key,t])?;
     Ok(key)
 }
 
@@ -367,13 +377,10 @@ pub fn save_alias(db: &mut Connection, a: Alias) -> Result<Value> {
     let tx = db.transaction()?;
     ensure_idle(&tx, &a.account_id)?;
     let service = active(&tx, &a.account_id)?;
-    if service == NETEASE {
-        return Err("网易 163 默认使用主邮箱地址，请在主邮箱中管理".into());
-    }
     let key = save_address(&tx, &a.address, "ALIAS")?;
     if a.address.id.is_empty() {
         let email = email_key(&a.address.email)?;
-        if (service == "DUCK" && !email.ends_with("@duck.com"))
+        if (matches!(service.as_str(), "DUCK" | NETEASE) && !email.ends_with("@duck.com"))
             || (service == "ICLOUD" && !email.ends_with("@icloud.com"))
         {
             return Err("隐私地址域名与该主邮箱的别名服务不匹配".into());
@@ -407,8 +414,8 @@ fn edit_state(tx: &Transaction<'_>, key: &str, address: &Address) -> Result<()> 
 }
 #[derive(Deserialize)]
 pub struct Edit {
-    id: String,
-    revision: i64,
+    pub(crate) id: String,
+    pub(crate) revision: i64,
 }
 fn change_one(db: &mut Connection, edit: &Edit, operation: &str) -> Result<bool> {
     let tx = db.transaction()?;
@@ -421,6 +428,9 @@ fn change_one(db: &mut Connection, edit: &Edit, operation: &str) -> Result<bool>
     ensure_idle(&tx, &owner)?;
     let t = now();
     let main = kind == "ACCOUNT";
+    if !main && operation == "remove" {
+        return Err("请先预览隐私邮箱及将删除的本地邮件".into());
+    }
     let (new, removed) = match operation {
         "enable" | "disable" if deleted != 0 => return Err("请先恢复已移除地址".into()),
         "enable" => ("ACTIVE", 0),

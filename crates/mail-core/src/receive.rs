@@ -12,7 +12,7 @@ use std::{collections::HashMap, sync::Arc};
 use zeroize::Zeroizing;
 
 mod archive;
-mod delete;
+pub(crate) mod delete;
 pub(crate) use delete::delete_messages;
 mod pop;
 mod qq;
@@ -20,7 +20,6 @@ use archive::{Archive, Original, Source};
 
 #[derive(Clone)]
 struct Settings {
-    direct: bool,
     host: String,
     login: String,
     folder: String,
@@ -33,6 +32,39 @@ impl Settings {
 
     fn qq_inbox(&self) -> bool {
         self.qq() && self.folder.eq_ignore_ascii_case("INBOX")
+    }
+
+    // 转发信常同时带有主地址与原始 Duck 地址。无法唯一识别时不能落入直收箱。
+    fn destination<'a>(
+        &self,
+        owner: &'a str,
+        aliases: &'a HashMap<String, String>,
+        mail: &imap::Fetched,
+    ) -> Option<&'a str> {
+        let netease = self.host == storage::NETEASE_HOST;
+        if !netease && !self.qq() {
+            return unique(aliases, &mail.recipients);
+        }
+        let mut child = None;
+        // 网易保留原来的密送收件行为。QQ 仅接收有明确直收证据的信件。
+        let mut direct = netease;
+        for address in &mail.recipients {
+            // metadata 对两种协议都已去空格并转为小写。旧资料包也可能有其他域名的转发地址。
+            match aliases.get(address).map(String::as_str) {
+                Some("") => return None,
+                Some(id) if id != owner => {
+                    if child.is_some_and(|old| old != id) {
+                        return None;
+                    }
+                    child = Some(id);
+                }
+                _ if address.ends_with("@duck.com") => return None,
+                Some(_) => direct = true,
+                None if address.eq_ignore_ascii_case(&self.login) => direct = true,
+                None => {}
+            }
+        }
+        child.or_else(|| (direct && !mail.duck_relay).then_some(owner))
     }
 }
 fn settings(db: &Connection, account: &str) -> Result<Settings> {
@@ -54,12 +86,11 @@ fn settings(db: &Connection, account: &str) -> Result<Settings> {
     {
         return Err("请先核对收件登录名和文件夹".into());
     }
-    let direct = service == storage::NETEASE;
-    if direct && (folder != "INBOX" || login != storage::validate_163(&email)?) {
+    if service == storage::NETEASE && (folder != "INBOX" || login != storage::validate_163(&email)?)
+    {
         return Err("网易 163 仅允许主邮箱地址和默认收件箱".into());
     }
     Ok(Settings {
-        direct,
         host,
         login,
         folder,
@@ -244,11 +275,8 @@ impl Mailbox {
             )?;
             let config = match channel {
                 "IMAP" => Some(settings(&db, account)?),
-                "SERVICE" if service == "DUCK" => None,
-                _ if service == storage::NETEASE => {
-                    return Err("网易 163 只使用 IMAP 收件授权".into())
-                }
-                _ => return Err("iCloud 远程别名授权暂不可用，请在 iCloud 中创建后添加地址".into()),
+                "SERVICE" if matches!(service.as_str(), "DUCK" | storage::NETEASE) => None,
+                _ => return Err("请通过 iCloud 登录完成授权".into()),
             };
             if reusing {
                 secret = provider::secret(&db, account, channel)?;
@@ -368,10 +396,13 @@ impl Mailbox {
                 return Err("请在主邮箱管理中重新验证并确认收件起点".into());
             }
             let mut aliases = HashMap::new();
-            if !cfg.direct {
+            {
+                // 已停用或移除的旧版非 Duck 域名只保留拦截标记，防止误入 QQ 直收。
                 let mut query = db.prepare_cached(
-                    "SELECT d.email_key,d.id FROM mail_alias a JOIN mail_address d ON d.id=a.id
-                     WHERE a.account_id=? AND d.state='ACTIVE' AND d.deleted_at=0",
+                    "SELECT d.email_key,CASE WHEN d.state='ACTIVE' AND d.deleted_at=0 THEN d.id ELSE '' END
+                     FROM mail_alias a JOIN mail_address d ON d.id=a.id
+                     WHERE a.account_id=? AND ((d.state='ACTIVE' AND d.deleted_at=0)
+                        OR (a.service='DUCK' AND d.email_key NOT LIKE '%@duck.com'))",
                 )?;
                 for row in query.query_map([a], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -469,6 +500,63 @@ impl Mailbox {
         Ok(())
     }
 
+    // 等待期间允许定时或手动创建地址。只对索引里没有的服务商地址查库，
+    // 避免每封邮件重读整张地址表。POP3 仅等开始时选择的目标，仍可沿用其只读快照。
+    fn resolve_delivery(
+        &self,
+        account: &str,
+        cfg: &Settings,
+        aliases: &mut Arc<HashMap<String, String>>,
+        mail: &imap::Fetched,
+    ) -> Result<Option<String>> {
+        let domain = if cfg.qq() || cfg.host == storage::NETEASE_HOST {
+            "@duck.com"
+        } else {
+            "@icloud.com"
+        };
+        let missing = mail.recipients.iter().filter(|email| {
+            email.ends_with(domain)
+                && !aliases.contains_key(*email)
+                && !email.eq_ignore_ascii_case(&cfg.login)
+        });
+        let mut pending = false;
+        if missing.clone().next().is_some() {
+            let db = self.db()?;
+            let mut query = db.prepare_cached(
+                "SELECT d.id FROM mail_address d JOIN mail_alias a ON a.id=d.id
+                 WHERE d.email_key=? AND a.account_id=? AND d.state='ACTIVE' AND d.deleted_at=0",
+            )?;
+            let mut updates = Vec::new();
+            let mut unknown = false;
+            for email in missing {
+                let id: Option<String> = query
+                    .query_row(params![email, account], |row| row.get(0))
+                    .optional()?;
+                if let Some(id) = id {
+                    updates.push((email.clone(), id));
+                } else {
+                    unknown = true;
+                }
+            }
+            if !updates.is_empty() {
+                Arc::make_mut(aliases).extend(updates)
+            }
+            if unknown {
+                pending=db.prepare_cached(
+                    "SELECT 1 FROM mail_job j JOIN mail_job_item i ON i.job_id=j.id
+                     WHERE j.account_id=? AND j.kind='CREATE_ALIAS' AND j.state='RUNNING' AND i.state='SENDING' LIMIT 1")?
+                    .exists([account])?;
+            }
+        }
+        let target = cfg.destination(account, aliases, mail);
+        if target.is_none() && pending {
+            return Err(
+                "隐私地址正在创建，来信归属尚未确定。已保留收件进度，请在创建完成后重新收取".into(),
+            );
+        }
+        Ok(target.map(str::to_owned))
+    }
+
     fn scan<S: imap::Transport>(
         &self,
         job: &Job,
@@ -492,14 +580,6 @@ impl Mailbox {
             return Err("收件范围已变动，请先在主邮箱中验证并确认新起点".into());
         }
         let mut start = current.next;
-        // 163 按登录的主邮箱归档，包括密送或未列出收件人地址的来信。
-        let destination = |recipients: &[String]| {
-            if cfg.direct {
-                Some(a.as_str())
-            } else {
-                unique(aliases, recipients)
-            }
-        };
         while start < upper.1 {
             if stopped() {
                 return Ok(());
@@ -511,12 +591,12 @@ impl Mailbox {
                     return Ok(());
                 }
                 let mut original = Original::new();
-                let mut target = None;
+                let mut target = Ok(None);
                 let mail = conn.fetch_matching(
                     uid,
-                    |recipients| {
-                        target = destination(recipients);
-                        target.is_some()
+                    |mail| {
+                        target = self.resolve_delivery(a, cfg, aliases, mail);
+                        matches!(target, Ok(Some(_)))
                     },
                     |bytes| {
                         if !stopped() {
@@ -536,7 +616,7 @@ impl Mailbox {
                         return Ok(());
                     }
                     let tx = db.transaction()?;
-                    if let Some(alias) = target {
+                    if let Some(alias) = target?.as_deref() {
                         let archive = Archive {
                             account: a,
                             alias,
@@ -752,6 +832,48 @@ pub fn messages(
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn duck_routing_precedes_direct_for_qq_and_netease() {
+        for (host, login, direct) in [
+            ("imap.qq.com", "me@qq.com", false),
+            ("imap.163.com", "me@163.com", true),
+        ] {
+            let settings = Settings {
+                host: host.into(),
+                login: login.into(),
+                folder: "INBOX".into(),
+                revision: 1,
+            };
+            let map = HashMap::from([
+                (login.to_string(), "owner".into()),
+                ("one@duck.com".into(), "one".into()),
+                ("two@duck.com".into(), "two".into()),
+                ("legacy@example.org".into(), "legacy".into()),
+                ("removed@example.org".into(), String::new()),
+            ]);
+            let route = |emails: &[&str]| {
+                let header = format!("To: {}\r\n\r\n", emails.join(", "));
+                settings.destination(
+                    "owner",
+                    &map,
+                    &imap::mime::metadata(header.as_bytes(), None, 0),
+                )
+            };
+            assert_eq!(route(&[login]), Some("owner"));
+            assert_eq!(route(&[]), direct.then_some("owner"));
+            assert_eq!(route(&[login, "ONE@Duck.com", "one@duck.com"]), Some("one"));
+            assert_eq!(route(&[login, "missing@duck.com"]), None);
+            assert_eq!(route(&[login, "one@duck.com", "missing@duck.com"]), None);
+            assert_eq!(route(&[login, "one@duck.com", "two@duck.com"]), None);
+            assert_eq!(route(&["legacy@example.org", login]), Some("legacy"));
+            assert_eq!(route(&["removed@example.org", login]), None);
+            let header=format!("Received: from relay.duckduckgo.com by mail.qq.com for <{login}>; Thu, 24 Dec 2026 23:11:59 +0800\r\nTo: {login}\r\n\r\n");
+            let mail = imap::mime::metadata(header.as_bytes(), None, 0);
+            assert!(mail.duck_relay);
+            assert_eq!(settings.destination("owner", &map, &mail), None);
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn wait_mailbox(service: &str) -> (tempfile::TempDir, Arc<Mailbox>, String) {
         use crate::tests::{call, ready};
@@ -896,8 +1018,8 @@ pub(super) mod tests {
         for item in [
             json!({"action":"saveAlias","accountId":id,"email":"other@163.com"}),
             json!({"action":"create","accountId":id,"count":1,"label":"","requestId":"no-create"}),
-            json!({"action":"saveSchedule","accountId":id,"enabled":false,"cron":"0 0 9 * * *","zone":"UTC","count":1,"revision":0}),
-            json!({"action":"authorize","channel":"SERVICE","accountId":id,"secret":"sample"}),
+            json!({"action":"saveSchedule","accountId":id,"enabled":true,"cron":"0 0 9 * * *","zone":"UTC","count":1,"revision":0}),
+            json!({"action":"authorize","channel":"SERVICE","accountId":id,"secret":"invalid token"}),
             json!({"action":"saveAccount","service":"NETEASE163","email":"paper@163.com","revision":1,"id":id,"folder":"Junk"}),
             json!({"action":"saveAccount","service":"NETEASE163","email":"paper@163.com","revision":1,"id":id,"imapLogin":"another@163.com"}),
         ] {

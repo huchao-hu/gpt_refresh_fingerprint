@@ -475,7 +475,7 @@ fn uid_and_peek_leave_flags_alone_and_use_server_delivery_time() {
     let mail = session
         .fetch_matching(
             54,
-            |r| r == ["test@example.org"],
+            |mail| mail.recipients == ["test@example.org"],
             |bytes| {
                 assert_eq!(bytes, raw.as_bytes());
                 received = true;

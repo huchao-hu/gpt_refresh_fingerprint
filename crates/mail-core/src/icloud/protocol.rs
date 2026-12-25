@@ -1,4 +1,4 @@
-//! Apple Account 只读清单客户端。所有请求固定目标，禁止重定向，不把 Apple 响应、凭据或链接写入错误。
+//! Apple Account 客户端。所有请求固定目标，禁止重定向和自动重发，不把 Apple 响应、凭据或链接写入错误。
 use super::proof::{Challenge, Exchange};
 use crate::{id, Result};
 use cookie_store::CookieStore;
@@ -21,6 +21,7 @@ const CLIENT: &str = "af1139274f266b22b68c2a3e7ad932cb3c0bbe854e13a79af78dcc7313
 const FORMAT: &str = "Apple 服务响应异常，请稍后重试";
 const NETWORK: &str = "无法连接 Apple 服务，请检查网络后重试";
 const CAP: u64 = 4 * 1024 * 1024;
+const COMPLETE: &str = "/account/manage/email/private/add/complete";
 
 pub(super) struct Reply {
     pub status: u16,
@@ -71,6 +72,14 @@ impl Transport for Client {
         })?;
         let status = res.status().as_u16();
         let headers = res.headers().clone();
+        // 已明确拒绝的请求不再读取错误正文，避免正文读取中断掩盖 401、403 或限流。
+        if matches!(status, 401 | 403 | 429) {
+            return Ok(Reply {
+                status,
+                headers,
+                data: Vec::new(),
+            });
+        }
         let mut data = Vec::new();
         res.take(CAP + 1)
             .read_to_end(&mut data)
@@ -181,7 +190,9 @@ impl Flow<'_> {
         let url = Url::parse(&format!("{base}{path}")).map_err(|_| FORMAT)?;
         let s = &mut self.session;
         let mut req = Request::new(
-            if body.is_some() {
+            if path == COMPLETE {
+                Method::PUT
+            } else if body.is_some() {
                 Method::POST
             } else {
                 Method::GET
@@ -251,7 +262,8 @@ impl Flow<'_> {
             *req.body_mut() = Some(serde_json::to_vec(&data).map_err(|_| FORMAT)?.into())
         }
         let reply = self.transport.send(req)?;
-        if (self.stopped)() {
+        // 已经发出的创建确认有明确结果时必须保存，取消只阻止后续请求。
+        if path != COMPLETE && (self.stopped)() {
             return Err("拉取已取消".into());
         }
         if site != Site::Bootstrap {
@@ -365,7 +377,7 @@ impl Flow<'_> {
         Ok(true)
     }
 
-    pub fn list(&mut self, on_read: impl FnOnce()) -> Result<Option<Vec<u8>>> {
+    pub(super) fn account_key(&mut self) -> Result<Option<String>> {
         let account = self.request(Site::Account, "/account/manage", None, "")?;
         if account.status == 401 {
             return Ok(None);
@@ -376,7 +388,36 @@ impl Flow<'_> {
             .as_str()
             .filter(|v| !v.is_empty())
             .ok_or(FORMAT)?;
+        Ok(Some(key.to_owned()))
+    }
+
+    pub(super) fn candidate(&mut self, key: &str) -> Result<Reply> {
+        self.request(
+            Site::Account,
+            "/account/manage/email/private/add",
+            Some(json!({})),
+            key,
+        )
+    }
+
+    pub(super) fn confirm(&mut self, key: &str, email: &str, label: &str) -> Result<Reply> {
+        self.request(
+            Site::Account,
+            COMPLETE,
+            Some(json!({"emailAddress":email,"label":label,"note":""})),
+            key,
+        )
+    }
+
+    pub fn list(&mut self, on_read: impl FnOnce()) -> Result<Option<Vec<u8>>> {
+        let Some(key) = self.account_key()? else {
+            return Ok(None);
+        };
         on_read();
+        self.list_with_key(&key)
+    }
+
+    pub(super) fn list_with_key(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
         let response = self.request(Site::Account, "/account/manage/email/private", None, key)?;
         if response.status == 401 {
             return Ok(None);

@@ -1,8 +1,11 @@
-//! 手动拉取仅补充本机缺少的 iCloud 隐私地址，不改动已有地址或 Apple 端数据。
+//! 登录、手动拉取和创建各自独立，按主邮箱复用 Apple 会话。
 use crate::{email_key, id, now, storage, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+mod create;
+#[cfg(all(test, windows))]
+mod create_tests;
 mod login;
 mod proof;
 mod protocol;
@@ -20,10 +23,14 @@ pub(crate) struct Owner {
 }
 
 pub(crate) fn owner(db: &Connection, key: &str) -> Result<Owner> {
+    storage::ensure_idle(db, key)?;
+    account_owner(db, key)
+}
+
+fn account_owner(db: &Connection, key: &str) -> Result<Owner> {
     if storage::active(db, key)? != "ICLOUD" {
         return Err("仅 iCloud 主邮箱可拉取隐私邮箱".into());
     }
-    storage::ensure_idle(db, key)?;
     Ok(db.query_row(
         "SELECT d.id,d.email,d.revision,coalesce(nullif(a.service_login,''),d.email)
          FROM mail_address d JOIN mail_account a ON a.id=d.id WHERE d.id=?",
@@ -84,41 +91,44 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Vec<Alias>> {
     let mut aliases = Vec::with_capacity(active.len() + inactive.len());
     for (rows, enabled) in [(active, true), (inactive, false)] {
         for r in rows {
-            let field = |keys: &[&str]| {
-                keys.iter()
-                    .find_map(|k| r[*k].as_str())
-                    .unwrap_or("")
-                    .trim()
-            };
-            let raw = field(&["hme", "emailAddress", "email"]);
-            let remote = field(&["anonymousId", "id", "privateEmailId"]);
-            let label = field(&["label"]);
-            let key = email_key(raw).ok();
-            let flag = r.get("isActive").or_else(|| r.get("active"));
-            let kind = match key.as_deref().and_then(|email| email.split_once('@')) {
-                Some((_, "privaterelay.appleid.com")) => AddressKind::AppleRelay,
-                Some((_, "icloud.com"))
-                    if storage::label_ok(label).is_ok()
-                        && remote.chars().count() <= 255
-                        && !remote.chars().any(char::is_control)
-                        && flag.is_none_or(Value::is_boolean) =>
-                {
-                    AddressKind::Private
-                }
-                _ => AddressKind::Invalid,
-            };
-            let live =
-                enabled && flag.and_then(Value::as_bool).unwrap_or(true) && r["isDisabled"] != true;
-            aliases.push(Alias {
-                email: key.unwrap_or_else(|| raw.chars().take(320).collect()),
-                remote: remote.to_owned(),
-                label: label.to_owned(),
-                state: if live { "ACTIVE" } else { "DISABLED" },
-                kind,
-            });
+            aliases.push(parse_alias(r, enabled));
         }
     }
     Ok(aliases)
+}
+
+fn parse_alias(r: &Value, enabled: bool) -> Alias {
+    let field = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| r[*k].as_str())
+            .unwrap_or("")
+            .trim()
+    };
+    let raw = field(&["hme", "emailAddress", "email"]);
+    let remote = field(&["anonymousId", "id", "privateEmailId"]);
+    let label = field(&["label"]);
+    let key = email_key(raw).ok();
+    let flag = r.get("isActive").or_else(|| r.get("active"));
+    let kind = match key.as_deref().and_then(|email| email.split_once('@')) {
+        Some((_, "privaterelay.appleid.com")) => AddressKind::AppleRelay,
+        Some((_, "icloud.com"))
+            if storage::label_ok(label).is_ok()
+                && remote.chars().count() <= 255
+                && !remote.chars().any(char::is_control)
+                && flag.is_none_or(Value::is_boolean) =>
+        {
+            AddressKind::Private
+        }
+        _ => AddressKind::Invalid,
+    };
+    let live = enabled && flag.and_then(Value::as_bool).unwrap_or(true) && r["isDisabled"] != true;
+    Alias {
+        email: key.unwrap_or_else(|| raw.chars().take(320).collect()),
+        remote: remote.to_owned(),
+        label: label.to_owned(),
+        state: if live { "ACTIVE" } else { "DISABLED" },
+        kind,
+    }
 }
 
 #[derive(PartialEq)]

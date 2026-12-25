@@ -68,3 +68,13 @@ test("没有 CID 时按唯一附件名匹配本地图片，重名时不猜测", 
   assert.equal(resolve("same.png"), "");
   assert.equal(resolve("https://example.test/图 1.png"), "");
 });
+
+test("独立的邮件 HTML 文档隐藏滚动条，保留滚动与资源隔离", () => {
+  const doc = { createElement: () => ({ content: { querySelectorAll: () => [] } }) };
+  const page = { window: {}, document: doc, URL };
+  vm.runInNewContext(readFileSync(join(__dirname, "../ui/mail-view.js"), "utf8"), page);
+  const html = page.window.MailView.render("<p>长邮件</p>", [], false);
+  assert.match(html, /scrollbar-width:\s*none/);
+  assert.doesNotMatch(html, /overflow:\s*hidden/);
+  assert.match(html, /default-src 'none'/);
+});

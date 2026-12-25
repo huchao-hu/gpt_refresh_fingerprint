@@ -20,6 +20,7 @@ pub(crate) fn metadata(header: &[u8], date: Option<i64>, size: u32) -> Fetched {
     let message = MessageParser::default().parse_headers(header);
     let mut mail = Fetched {
         recipients: Vec::new(),
+        duck_relay: false,
         subject: String::new(),
         sender: String::new(),
         received_at: date.unwrap_or_default(),
@@ -45,7 +46,25 @@ pub(crate) fn metadata(header: &[u8], date: Option<i64>, size: u32) -> Fetched {
     for field in RECIPIENT_FIELDS.split_ascii_whitespace() {
         if field == "RECEIVED" {
             for value in message.header_values(field) {
-                if let Some(address) = value.as_received().and_then(|v| v.for_()) {
+                let Some(received) = value.as_received() else {
+                    continue;
+                };
+                if !mail.duck_relay {
+                    mail.duck_relay =
+                        [received.from(), received.by()]
+                            .into_iter()
+                            .flatten()
+                            .any(|host| {
+                                let mail_parser::Host::Name(name) = host else {
+                                    return false;
+                                };
+                                let host = name.trim_end_matches('.').to_ascii_lowercase();
+                                matches!(host.as_str(), "duck.com" | "duckduckgo.com")
+                                    || host.ends_with(".duck.com")
+                                    || host.ends_with(".duckduckgo.com")
+                            });
+                }
+                if let Some(address) = received.for_() {
                     recipients.insert(address.trim().to_lowercase());
                 }
             }

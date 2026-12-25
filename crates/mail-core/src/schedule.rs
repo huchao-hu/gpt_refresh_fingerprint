@@ -99,14 +99,6 @@ pub fn save(db: &mut Connection, rule: Rule) -> Result<Value> {
     }
     let tx = db.transaction()?;
     let t = now();
-    if tx.query_row(
-        "SELECT service FROM mail_account WHERE id=?1",
-        [&rule.account_id],
-        |r| r.get::<_, String>(0),
-    )? == crate::storage::NETEASE
-    {
-        return Err("网易 163 不支持定时创建隐私邮箱".into());
-    }
     let next = if rule.enabled {
         jobs::ready(&tx, &rule.account_id, "SERVICE")?;
         timing.next(t)?

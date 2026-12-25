@@ -1,5 +1,5 @@
 //! 只在 QQ 默认收件箱等待期间运行。IMAP 仍拥有唯一的增量游标。
-use super::{imap, pop, unique, Archive, Inbox, Job, Mailbox, Original, Settings, Source};
+use super::{imap, pop, Archive, Inbox, Job, Mailbox, Original, Settings, Source};
 use crate::{wait::Window, Result};
 use rusqlite::params;
 use std::{
@@ -76,7 +76,9 @@ impl<'a> Watch<'a> {
     }
 
     fn target(&self, mail: &imap::Fetched) -> Option<(&str, i64)> {
-        let alias = unique(&self.aliases, &mail.recipients)?;
+        let alias = self
+            .cfg
+            .destination(&self.job.account, &self.aliases, mail)?;
         let arrival = mail.qq_received?;
         (arrival >= self.initialized && self.window.matches_qq(alias, arrival))
             .then_some((alias, arrival))

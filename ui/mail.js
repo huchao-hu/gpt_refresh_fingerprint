@@ -2,6 +2,7 @@
   "use strict";
 
   const iconPaths = {
+    lock: '<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 1 1 10 0v3m-5 5v3"/>',
     trash: '<path d="M3 6h18M9 6V4c0-1 .5-1.5 1.5-1.5h3C14.5 2.5 15 3 15 4v2m-9.5 0 1.1 13a2 2 0 0 0 2 2h6.8a2 2 0 0 0 2-2l1.1-13M10 10v7m4-7v7"/>',
     pull: '<path d="M6.7 17.5A4.9 4.9 0 0 1 6 8a6.4 6.4 0 0 1 12.3 1.1 4.4 4.4 0 0 1 .1 8.4M12 11v10m-3.3-3.3L12 21l3.3-3.3"/>',
     letter: '<rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m3.5 6 7.4 5.2q1.1.8 2.2 0L20.5 6"/>',
@@ -50,14 +51,17 @@
 
   // 只有进入邮箱页才获取本机数据。手动收件和后台创建计划相互独立。
   const pageSize = 50;
-  const { addressKey, uniqueKeys, indexAddresses, filterAddresses, refreshQueue } = window.MailModel;
+  const { addressKey, uniqueKeys, indexAddresses, isDirect, addressService, filterAddresses, refreshQueue } = window.MailModel;
   const $ = id => document.getElementById(id);
   const panel = () => $("panel-mail");
   const work = () => $("mailWork");
   const dialog = () => $("mailDialog");
-  const direct = m => m?.service === "NETEASE163";
-  const service = m => (direct(m) ? "网易 163" : m.service === "ICLOUD" ? "iCloud" : "Duck");
-  const logo = (m, master = false) => (direct(m) ? "netease" : m.service === "ICLOUD" ? "cloud" : master ? "qq" : "duck");
+  const netease = m => m?.service === "NETEASE163";
+  const masterName = m => netease(m) ? "网易 163" : m.service === "ICLOUD" ? "iCloud" : "QQ";
+  const aliasService = m => m.service === "ICLOUD" ? "iCloud" : "Duck";
+  const service = a => ({ QQ: "QQ", NETEASE163: "网易 163", ICLOUD: "iCloud", DUCK: "Duck" })[addressService(a)];
+  const logo = (m, master = false) =>
+    netease(m) ? "netease" : m.service === "ICLOUD" ? "cloud" : master || isDirect(m) ? "qq" : "duck";
   const enabled = m => !!m && !m.deletedAt && m.state === "ACTIVE";
   const reference = ({ id, revision }) => ({ id, revision });
   // 同页的邮件和任务共享格式化器，避免为每行重复解析区域和时区选项。
@@ -157,8 +161,14 @@
   const owner = id => ui.accounts.get(id);
   const selected = () => ui.aliases.get(ui.selected);
   const writable = () => !ui.data.readOnly;
-  const supports = m => !direct(m) && !!ui.data.capabilities?.[m.service === "ICLOUD" ? "icloud" : "duck"];
+  const canChangeAlias = a => !!a && !isDirect(a) && writable() && !ui.mask &&
+    (!a.deletedAt || (owner(a.accountId) && !owner(a.accountId).deletedAt));
+  const aliasPageRows = () => pageItems(ui.visible, ui.aliasPage);
+  const removedView = () => ui.filters.status === "removed";
+  const supports = m => !!m && !!ui.data.capabilities?.[m.service === "ICLOUD" ? "icloud" : "duck"];
+  const readyToCreate = m => enabled(m) && supports(m) && m.serviceStatus === "READY";
   const canPull = m => m?.service === "ICLOUD" && !!ui.data.capabilities?.sync;
+  const canLogin = m => m?.service === "ICLOUD" && (supports(m) || canPull(m));
   const redact = t => (ui.mask ? "••••••" : esc(t));
   const addr = t => (ui.mask ? "••••••@••••.•••" : esc(t));
   const errorText = e => (ui.mask ? "操作未完成。关闭隐私打码后可查看详情。" : String(e?.message || e || "操作失败"));
@@ -176,7 +186,7 @@
       v
     )}" aria-label="${ph}" placeholder="${ph}" ${ui.mask ? "disabled" : ""}></label>`;
 
-  // 只核对双方唯一、未打码的收件地址。163 的收件地址就是主邮箱本身。
+  // 只核对双方唯一、未打码的收件地址。直收地址也参与匹配。
   function matched(a) {
     if (ui.mask || !enabled(a)) return false;
     const key = addressKey(a.email);
@@ -198,16 +208,26 @@
     resetQuery();
     ui.offset = ui.scroll = 0;
     ui.list = null;
+    ui.prefetched = false;
     ui.listVersion++;
     ui.detailVersion++;
   }
   function reconcile() {
     ui.visible = filterAddresses(ui.data.aliases, ui.filters, matched);
-    const index = ui.visible.findIndex(a => a.id === ui.selected);
-    ui.aliasPage = Math.max(0, Math.floor(index / pageSize));
+    let index = ui.visible.findIndex(a => a.id === ui.selected);
     if (index < 0) {
-      choose(ui.visible[0]?.id);
+      index = Math.min(ui.nextAliasIndex ?? 0, ui.visible.length - 1);
+      choose(ui.visible[index]?.id);
       ui.detail = false;
+    }
+    ui.nextAliasIndex = undefined;
+    const page = Math.max(0, Math.floor(index / pageSize));
+    if (ui.aliasPage !== page) ui.aliasPicked.clear();
+    ui.aliasPage = page;
+    // 快照新增、移除或调整排序时，只保留本页仍可操作的原勾选。
+    if (ui.aliasPicked.size) {
+      const available = new Set(aliasPageRows().filter(canChangeAlias).map(a => a.id));
+      for (const id of ui.aliasPicked) if (!available.has(id)) ui.aliasPicked.delete(id);
     }
   }
   function tip(text, failed = false) {
@@ -243,7 +263,7 @@
       ) {
         if (action === "importPreview" || action === "syncPreview") discardPreview(reply?.previewId);
         // 写入已提交但原弹窗已离开，仍需让当前页面看到本地新数据。
-        if (["importApply", "syncApply", "deleteMessages"].includes(action) && reply && ui) refresh();
+        if (["importApply", "syncApply", "deleteMessages", "removeAliases", "change", "saveAlias"].includes(action) && reply && ui) refresh();
         if (ui && (reply?.status === "LOGGED_IN" || reply?.status === "REAUTH" || reply?.lastPullAt)) refresh(false, true);
         if (action === "jobDetail" && reply?.totalAddresses > pageSize && ui?.modal?.id !== args.jobId)
           releaseJobDetail(args.jobId);
@@ -256,21 +276,24 @@
   }
   async function refreshData(current, { load, summaryOnly, accounts }) {
     if (ui !== current) return;
+    const { snapshotVersion } = current;
     try {
-      const lightweight = summaryOnly && !!ui.data && writable();
+      const lightweight = !ui.freshInbox && summaryOnly && !!ui.data && writable();
       const known = ui.data?.aliases;
       const data = await call("snapshot", lightweight ? {
         summaryOnly: true,
         knownAliases: { count: known.length, first: known[0]?.id || "" },
       } : {});
-      if (current !== ui) return;
-      if (!ui.data) {
+      if (current !== ui || snapshotVersion !== ui.snapshotVersion) return;
+      const fresh = ui.freshInbox;
+      if (!ui.data || fresh) {
         // 旧任务留在任务记录里，避免每次打开都把过去的归档数当作新收取结果。
         for (const j of data.jobs) {
-          if (j.kind === "RECEIVE" && (j.state === "SUCCEEDED" || (j.wait && j.state !== "RUNNING")))
-            ui.dismissed.add(j.id);
+          if (j.kind !== "RECEIVE" || j.state === "RUNNING") continue;
+          if (fresh ? !fresh.running.has(j.id) : (j.state === "SUCCEEDED" || j.wait)) ui.dismissed.add(j.id);
         }
       }
+      ui.freshInbox = null;
       if (data.newAliases?.length) {
         data.aliases = data.newAliases.concat(known);
         delete data.newAliases;
@@ -288,15 +311,15 @@
       if (ui.modal?.kind === "jobs") jobsDialog(ui.modal.filter);
       if (ui.modal?.kind === "job" && !ui.modal.finished) jobDialog(ui.modal.id).catch(fail);
       const affectsInbox = load && (!accounts || accounts.has(selected()?.accountId));
-      if (affectsInbox || (hasAddresses && !ui.list)) await loadMessages();
+      if (affectsInbox || (hasAddresses && !ui.list)) await loadMessages(!!fresh);
     } catch (e) {
-      if (current !== ui) return;
+      if (current !== ui || snapshotVersion !== ui.snapshotVersion) return;
       if (e === stale) {
         // 打码切换使旧快照失效，保留最后一次任务通知的刷新范围。
         refresh(load, summaryOnly, accounts);
         return;
       }
-      if (!ui.data)
+      if (!ui.data || ui.freshInbox)
         work().innerHTML = blank("warn", "无法读取本机邮箱", errorText(e), btn("重新加载", "reload", "sync"));
       else fail(e);
     }
@@ -311,8 +334,9 @@
         row.contentState === old.contentState && row.size === old.size && row.gptRelated === old.gptRelated;
     });
   }
-  async function loadMessages() {
-    if (!ui?.data || ui.tab !== "inbox" || !selected() || ui.read || (ui.single && !ui.detail)) return;
+  async function loadMessages(prefetch = false) {
+    if (!ui?.data || ui.freshInbox || ui.tab !== "inbox" || !selected() || ui.read || (!prefetch && ui.single && !ui.detail)) return;
+    if (selected().deletedAt && !isDirect(selected())) return;
     clearTimeout(ui.searchTimer);
     const version = ++ui.listVersion;
     const { selected: aliasId, query, unread: unreadOnly, gptOnly, offset } = ui;
@@ -326,6 +350,7 @@
       // 从详情返回后仍复查本地数据，只有实际变化才替换行和勾选控件。
       const unchanged = samePage(ui.list, list);
       ui.list = list;
+      ui.prefetched = prefetch && ui.single && !ui.detail;
       if (!unchanged) renderLetters();
     } catch (e) {
       if (e === stale || version !== ui?.listVersion) return;
@@ -356,6 +381,7 @@
       return;
     }
     ui.mask = !!privacy;
+    ui.aliasPicked.clear();
     ui.epoch++;
     cancelAliasSearch();
     ui.countKey = "";
@@ -380,7 +406,8 @@
       return refresh();
     }
     const current = (ui = {
-      tab: "inbox",
+      tab: "masters",
+      snapshotVersion: 0,
       single: panel().clientWidth < 800,
       mask: !!privacy,
       keys: [],
@@ -396,6 +423,7 @@
       reload: refreshQueue(options => refreshData(current, options)),
       pending: new Set(),
       picked: new Set(),
+      aliasPicked: new Set(),
       waitStarts: new Map(),
       dismissed: new Set(),
       aliases: new Map(),
@@ -524,14 +552,17 @@
         active?.classList.remove("active");
         active?.setAttribute("aria-pressed", "false");
         const index = pageItems(visible, aliasPage).findIndex(a => a.id === aliasId);
-        const row = list.children[index];
+        const row = list.children[index]?.querySelector(".alias-row");
         row?.classList.add("active");
         row?.setAttribute("aria-pressed", "true");
       }
       if (keepLetters) updateInboxStatus(shell);
       else if (newInbox) work().querySelector(".inbox").outerHTML = reading ? inbox() : shell;
     }
-    if (showList && newList && ui.aliasScroll) $("aliasList").scrollTop = ui.aliasScroll;
+    if (showList && newList) {
+      if (ui.aliasScroll) $("aliasList").scrollTop = ui.aliasScroll;
+      updateAliasSelection();
+    }
     if (reading && !keepReader) {
       ui.read.single = single;
       mountOriginal();
@@ -561,16 +592,16 @@
 
   // 后台任务事件可能触发重绘，保留搜索框的焦点、光标及各处独立滚动位置。
   function render() {
+    if (ui.freshInbox) return;
     clearTimeout(ui.waitTimer);
     const { accounts, aliases, readOnly } = ui.data;
     const active = accounts.filter(m => !m.deletedAt),
-      hasAliasService = active.some(m => !direct(m)),
       masters = ui.tab === "masters";
     const focus = work().contains(document.activeElement) ? document.activeElement : null;
     const positions = Array.from(work().querySelectorAll(".list-scroll[id]:not(#aliasList)"), el => [el, el.scrollTop]);
     if ($("pageSubtitle"))
       $("pageSubtitle").textContent = masters
-        ? hasAliasService ? "管理收件授权、隐私地址服务与定时创建计划" : "管理主邮箱和收件授权"
+        ? "管理收件授权、隐私地址服务与定时创建计划"
         : "按隐私地址查看本地邮件，手动收取新邮件";
     const add =
       btn("导入旧邮箱", "import", "upload", "secondary", readOnly) +
@@ -595,15 +626,11 @@
     const acts = masters
       ? add
       : btn("任务记录", "jobs", "history", "secondary task") +
+        (removedView() ? btn("返回地址列表", "inbox", "back") : btn("已移除 " + (aliases.length - ui.aliasCount), "removed", "history")) +
         cloudShortcut(active) +
-        (hasAliasService ? btn("创建隐私邮箱", "newAlias", "plus", "secondary", readOnly) : "");
+        btn("新增隐私邮箱", "newAlias", "plus", "primary", readOnly);
     const toolbar = `<div class="toolbar">
-      <div class="tabs">${tab("inbox", "tray", "隐私邮箱", ui.aliasCount)}${tab(
-        "masters",
-        "layers",
-        "主邮箱",
-        active.length
-      )}</div>
+      <div class="tabs">${tab("masters", "layers", "主邮箱", active.length)}${tab("inbox", "tray", "隐私邮箱", ui.aliasCount)}</div>
       <div class="line toolbar-actions">${acts}</div></div>`;
     if (masters) {
       ui.panes = null;
@@ -647,6 +674,42 @@
       throw e;
     }
   }
+  function updateAliasSelection() {
+    const bar = $("mailAliasSelection");
+    if (!bar || ui.mask || !writable()) return;
+    const rows = aliasPageRows().filter(canChangeAlias);
+    const { size } = ui.aliasPicked;
+    const restore = removedView();
+    const title = (restore ? "恢复所选" : "移除所选") + (size ? ` (${size})` : "");
+    bar.setAttribute("data-picked", String(size > 0));
+    bar.innerHTML = check("全选本页", "mailAliasPickAll", !!size && size === rows.length, rows.length ? "" : "disabled") +
+      (size ? link("取消选择", "clearAliasPicked") : "") +
+      btn(title, "changePickedAliases", restore ? "history" : "trash", "secondary compact" + (restore ? "" : " remove"), !size);
+    $("mailAliasPickAll").indeterminate = size > 0 && size < rows.length;
+    for (const box of $("aliasList").querySelectorAll("[data-alias-pick]"))
+      box.checked = ui.aliasPicked.has(box.dataset.aliasPick);
+  }
+  function addressRow(a, i) {
+    const active = a.id === ui.selected && !ui.single;
+    const locked = isDirect(a);
+    const actionable = canChangeAlias(a);
+    const box = writable() && !ui.mask
+      ? `<label class="check"><input type="checkbox" aria-label="选择 ${addr(a.email)}"
+          ${actionable ? `data-alias-pick="${esc(a.id)}"` : "disabled"}></label>`
+      : "";
+    const action = locked
+      ? `<span class="alias-lock" role="img" aria-label="直收主地址受保护" title="直收地址随主邮箱管理，不能单独移除">${ico("lock", 15)}</span>`
+      : !actionable ? "" : a.deletedAt
+        ? mini("history", "restoreAlias:" + i, "恢复 " + addr(a.email))
+        : mini("trash", "removeAlias:" + i, "移除 " + addr(a.email));
+    return `<div class="alias-entry">${box}
+      <button class="alias-row ${active ? "active" : ""}" data-mail="alias:${i}" aria-pressed="${active}">
+        ${badge(logo(a), false, !!a.deletedAt || a.state === "DISABLED")}<span class="alias-body">
+        <span class="line"><span class="alias-name clip">${redact(
+          a.label || service(a) + (locked ? " 直收" : " 隐私邮箱")
+        )}</span><span class="mail-counter" id="mailBadge${i}">${addressCounter(a)}</span></span>
+        <span class="alias-address clip">${addr(a.email)}</span></span></button>${action}</div>`;
+  }
   function addresses() {
     const { status, service: provider, owner: id, term, match } = ui.filters;
     const tags = [
@@ -656,13 +719,15 @@
       match === "linked" ? "已匹配账号" : match === "other" ? "未匹配账号" : "",
     ].filter(Boolean);
     const list = ui.visible;
-    const empty = ui.data.aliases.length
+    const empty = removedView() && !term && tags.length === 1
+      ? blank("history", "没有已移除的地址", "移除的隐私地址会显示在这里。")
+      : ui.data.aliases.length
       ? blank("search", "没有匹配的地址", "检查筛选条件或搜索词。", link("清除筛选", "clearFilters"))
       : blank(
           "at",
           "还没有隐私地址",
           "可以创建新地址，或添加已有的转发地址。",
-          link("创建隐私邮箱", "newAlias", "plus", !writable())
+          link("新增隐私邮箱", "newAlias", "plus", !writable())
         );
     return `<div class="paper">
       <div class="line alias-find">${search("aliasQuery", "搜索地址或标签", ui.aliasDraft ?? term)}
@@ -670,31 +735,17 @@
         "filter"
       )}</button></div>
       ${
-        tags.length
+        tags.length || term
           ? `<div class="filter-chips">${tags.map(a => `<span class="tiny-pill clip">${a}</span>`).join("")}${link(
               "清除",
               "clearFilters"
             )}</div>`
           : ""
       }
-      <div class="alias-list list-scroll ${ui.single ? "wide-alias" : ""}" id="aliasList">
-      ${
-        list.length
-          ? pageItems(list, ui.aliasPage)
-              .map((a, i) => {
-                const active = a.id === ui.selected && !ui.single;
-                return `<button class="alias-row ${
-                  active ? "active" : ""
-                }" data-mail="alias:${i}" aria-pressed="${active}">
-          ${badge(logo(a), false, !!a.deletedAt || a.state === "DISABLED")}<span class="alias-body">
-          <span class="line"><span class="alias-name clip">${redact(
-            a.label || (direct(a) ? "网易 163" : service(a) + " 隐私邮箱")
-          )}</span><span class="mail-counter" id="mailBadge${i}">${addressCounter(a)}</span></span>
-          <span class="alias-address clip">${addr(a.email)}</span></span></button>`;
-              })
-              .join("")
-          : empty
-      }</div>
+      ${writable() && !ui.mask ? '<div id="mailAliasSelection" class="alias-selection line" role="group" aria-label="选择隐私地址"></div>' : ""}
+      <div class="alias-list list-scroll ${ui.single ? "wide-alias" : ""}" id="aliasList" tabindex="0">
+        ${list.length ? aliasPageRows().map(addressRow).join("") : empty}
+      </div>
       <div class="panel-bottom"><span>共 ${list.length} 个地址</span>${pager(
         "aliasPage",
         ui.aliasPage,
@@ -729,7 +780,8 @@
     update();
   }
   function waitingNotice(job, alias) {
-    const qq = alias.service === "DUCK" && owner(alias.accountId)?.folder?.toUpperCase() === "INBOX";
+    const m = owner(alias.accountId);
+    const qq = m?.service === "DUCK" && m.folder?.toUpperCase() === "INBOX";
     const hint = {
       PUSH: "已开启推送，收到通知后立即检查",
       POLL: "邮箱不支持推送，已切换为每 5 秒检查",
@@ -764,7 +816,7 @@
   }
   async function loadReceipt() {
     const a = selected();
-    if (!a) return;
+    if (!a || a.deletedAt) return;
     const job = ui.data.jobs.find(j => j.accountId === a.accountId && j.kind === "RECEIVE");
     if (job?.wait || job?.state !== "SUCCEEDED" || ui.dismissed.has(job.id) || ui.receipt?.jobId === job.id) return;
     const receipt = { jobId: job.id, aliasId: a.id };
@@ -782,12 +834,12 @@
   }
   function inboxMessage(a, m) {
     if (a.deletedAt && (!m || m.deletedAt))
-      return direct(m)
-        ? note("主邮箱和默认地址已一同移除。恢复后可继续手动收取新邮件。", "warn")
-        : note("原主邮箱已移除，请先在批量管理中恢复主邮箱。", "warn", link("管理主邮箱", "masters"));
-    if (a.deletedAt) return note("已从本机移除，历史邮件仍可查看。恢复后才可继续收件。", "warn");
+      return note("原主邮箱已移除，请先在批量管理中恢复主邮箱。", "warn", link("批量管理", "bulk", "layers"));
+    if (a.deletedAt) return note("该地址已从本机移除。恢复地址也无法找回已删除的邮件、图片和附件。", "warn");
     if (!enabled(m))
       return note("主邮箱已停用或移除，已保存的历史邮件仍可查看。", "warn", link("管理主邮箱", "masters"));
+    if (!enabled(a) && isDirect(a))
+      return note("直收地址随主邮箱管理。", "", link("管理主邮箱", "manage:" + m.id, "", !writable()));
     if (!enabled(a))
       return note("此地址已停用，已保存的历史邮件仍可查看。", "", link("重新启用", "enableAlias", "", !writable()));
     if (!writable())
@@ -796,7 +848,7 @@
     if (pending?.wait) return waitingNotice(pending, a);
     if (pending)
       return note(
-        direct(m) ? "正在检查默认收件箱，只收取新邮件。" : "正在检查对应主邮箱，来信将按隐私地址分开保存。",
+        netease(m) ? "正在检查默认收件箱，只收取新邮件。" : "正在检查对应主邮箱，来信将按隐私地址分开保存。",
         "",
         link("停止", "stopReceive")
       );
@@ -849,8 +901,8 @@
       m.imapStatus !== "READY" ||
       m.cursorState === "RANGE_CHANGED" ||
       m.tlsEnabled === false;
-    const edit = direct(a)
-      ? mini("edit", "manage:" + a.accountId, "管理网易 163 邮箱", !writable() || !!a.deletedAt)
+    const edit = a.deletedAt ? "" : isDirect(a)
+      ? mini("edit", "manage:" + a.accountId, "管理" + service(a) + " 邮箱", !writable() || !!a.deletedAt)
       : mini("edit", "editAlias", "编辑隐私地址", !writable() || !!a.deletedAt);
     const strip = ui.single
       ? `<div class="narrow-strip">${link("地址列表", "aliases", "back")}<span class="muted-t clip">${redact(
@@ -862,29 +914,32 @@
       : btn("等待新邮件", "waitForMail", "timer", "secondary receive start-wait", blocked || busy);
     const checking = busy && !waiting;
     const receive = a.deletedAt
-      ? direct(a)
-        ? btn("恢复主邮箱", "restore163", "history", "secondary", !writable() || !m)
-        : btn("恢复地址", "restoreAlias", "history", "secondary", !writable() || !m || !!m.deletedAt)
+      ? isDirect(a) ? "" : btn("恢复地址", "restoreAlias", "history", "secondary", !canChangeAlias(a))
       : `<div class="line receive-actions">${waitButton}${btn(
           checking ? "收取中…" : "收取新邮件", "receive", checking ? "sync" : "receive", "primary receive", blocked || busy
         )}</div>`;
-    return `<article class="inbox paper">${strip}
+    const head = `<article class="inbox paper">${strip}
       <div class="content-head"><div class="line spread">
         <div class="grow"><div class="line"><div class="address${
           !ui.mask && a.email.length > 50 ? " long" : ""
         }">${addr(a.email)}</div>
           ${ui.mask ? "" : mini("copy", "copy", "复制地址")}${!ui.single ? edit : ""}</div>
           <div class="line muted-t"><span class="clip">${service(a)} · ${
-            direct(a) ? "主邮箱直收" : "转发至 " + addr(m?.email || "未知主邮箱")
+            isDirect(a) ? "主邮箱直收" : "转发至 " + addr(m?.email || "未知主邮箱")
           }</span>
           ${matched(a) ? '<span class="tiny-pill">已匹配账号</span>' : ""}</div></div>${receive}
-      </div></div>
+      </div></div>`;
+    if (a.deletedAt && !isDirect(a)) {
+      return head + inboxMessage(a, m) + blank("history", "仅可恢复隐私地址",
+        "服务器上的原邮件和已另存的文件不受影响。") + "</article>";
+    }
+    return head + `
       <div class="line find-row">${search("mailQuery", "搜索本地邮件的主题或发件人", ui.query)}
         ${check("GPT 相关", "mailGptOnly", ui.gptOnly, 'title="筛选发件人或主题含 OpenAI、GPT 的本地邮件"')}
         ${check("只看未读", "mailUnread", ui.unread)}</div>
       ${inboxMessage(a, m)}
       ${canDeleteMail() ? '<div class="mail-selection line" id="mailSelection" role="group" aria-label="选择邮件" hidden></div>' : ""}
-      <div class="list-scroll" id="letters"></div>
+      <div class="list-scroll" id="letters" tabindex="0"></div>
       <div class="panel-bottom"><span id="mailCount"></span><span id="mailPages" class="line"></span>
         <span class="line">${ico("clock", 13)}${
           m?.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取"
@@ -915,7 +970,7 @@
       `收件起点为 ${fullDate(m.initializedAt)}。点击「收取新邮件」查看设置完成后送达的新信。`
     );
   }
-  const canDeleteMail = () => writable() && !ui.mask;
+  const canDeleteMail = () => writable() && !ui.mask && !!selected() && !selected().deletedAt && !owner(selected().accountId)?.deletedAt;
   function updateSelection() {
     const bar = $("mailSelection"), items = ui.list?.items || [];
     if (!bar || !canDeleteMail()) return;
@@ -1156,35 +1211,24 @@
   }
 
   function authPill(m, imap = false) {
-    if (!imap && canPull(m))
+    if (!imap && canLogin(m))
       return m.serviceStatus === "READY" ? pill("已登录", "good") :
         m.serviceStatus === "REAUTH" ? pill("登录已过期", "warn") : pill("未登录", "info-b");
     if (!imap && !supports(m)) return pill("手动添加");
     const status = imap ? m.imapStatus : m.serviceStatus;
     if (imap && m.cursorState === "RANGE_CHANGED") return pill("待确认起点", "warn");
-    if (status === "READY") return pill(imap ? "连接正常" : m.service === "DUCK" ? "已配置" : "已授权", "good");
+    if (status === "READY") return pill(imap ? "连接正常" : "已配置", "good");
     if (status === "FAILED") return pill("验证失败", "bad");
     if (status === "REAUTH") return pill("需重新授权", "warn");
     return pill(imap ? "待验证" : "待授权", "warn");
   }
-  function directData(m) {
-    return `<div class="master-data">
-        <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>${authPill(m, true)}</div>
-        <div class="data-cell"><span class="meta">${ico("folder", 15)}收件范围</span><strong>默认收件箱</strong></div>
-        <div class="data-cell"><span class="meta">${ico("at", 14)}隐私邮箱</span>
-          <div class="line"><strong>主邮箱本身</strong>${link("查看地址", "of:" + m.id, "next")}</div></div>
-      </div>
-      <div class="master-foot"><div class="line">${ico("clock", 15)}
-        ${m.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取"}</div>
-        ${link("更新授权", "directAuth:" + m.id, "shield", !enabled(m) || !writable())}</div>`;
-  }
   function masterList(active) {
     ui.masterPage = Math.min(ui.masterPage, Math.max(0, Math.ceil(active.length / pageSize) - 1));
-    const hint = active.some(direct) ? "网易 163 使用主邮箱地址直接收件" : "收件与别名服务分别授权";
+    const hint = "收件与别名服务分别授权，QQ 和网易 163 可直接收件";
     return `<div class="line spread"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
       ${pager("masterPage", ui.masterPage, active.length)}
       <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>
-      <div class="list-scroll stack" id="mailMasterList">${
+      <div class="list-scroll stack" id="mailMasterList" tabindex="0">${
         active.length
           ? pageItems(active, ui.masterPage)
               .map(m => {
@@ -1201,36 +1245,31 @@
                     ? `${scheduleText(plan)} 创建 ${esc(plan.count)} 个`
                     : "定时创建已暂停"
                   : "尚未设置定时创建";
-                const auth = supports(m) && m.serviceStatus !== "READY" && enabled(m);
-                const canCreate = enabled(m) && supports(m) && m.serviceStatus === "READY";
+                const auth = !cloud && supports(m) && m.serviceStatus !== "READY" && enabled(m);
+                const hasDirect = isDirect(ui.aliases.get(m.id));
                 return `<article class="paper master">
           <div class="line master-line">${badge(logo(m, true), true)}
             <div class="grow"><div class="line"><span class="name clip">${redact(m.label || "未命名主邮箱")}</span>
-              <span class="tiny-pill">${direct(m) ? "网易 163" : cloud ? "iCloud" : "QQ"} 主邮箱</span>${enabled(m) ? "" : pill("已停用")}</div>
+              <span class="tiny-pill">${masterName(m)} 主邮箱</span>${enabled(m) ? "" : pill("已停用")}</div>
               <div class="mailid clip">${addr(m.email)}</div></div>
-              ${canPull(m) && num ? link("添加已有地址", "newAlias:" + m.id, "plus", !enabled(m) || !writable()) : ""}
+              ${btn("新增隐私邮箱", "newAlias:" + m.id, "plus", "secondary compact", !enabled(m) || !writable())}
               ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div>
-          ${direct(m) ? directData(m) : `<div class="master-data">
-            <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>${authPill(m, true)}</div>
-            <div class="data-cell"><span class="meta">${ico(logo(m), 15)}${canPull(m) ? "iCloud 登录" : service(m) + " 别名服务"}</span>
-              <div class="line">${authPill(m)}${
-                auth ? link("去授权", "service:" + m.id, "", !writable()) : ""
-              }</div></div>
-            <div class="data-cell"><span class="meta">${ico(
-              "at",
-              14
-            )}${canPull(m) ? "本机隐私邮箱" : "隐私邮箱"}</span><div class="line"><strong>${num} 个</strong>
-              ${
-                num
-                  ? link("查看地址", "of:" + m.id, "next")
-                  : link("添加地址", "newAlias:" + m.id, "plus", !writable() || !enabled(m))
-              }</div></div>
+          <div class="master-data">
+            <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>
+              <div class="line">${authPill(m, true)}${netease(m) ? link("更新授权", "directAuth:" + m.id, "", !enabled(m) || !writable()) : ""}</div></div>
+            <div class="data-cell"><span class="meta">${ico(cloud ? "cloud" : "duck", 15)}${cloud ? "iCloud 登录" : "Duck 别名服务"}</span>
+              <div class="line">${authPill(m)}${auth ? link("去授权", "service:" + m.id, "", !writable()) : ""}</div></div>
+            <div class="data-cell"><span class="meta">${ico("at", 14)}${cloud ? "本机隐私邮箱" : "隐私邮箱"}</span>
+              <div class="line"><strong>${num} 个</strong>${link("查看地址", "of:" + m.id, "next")}</div></div>
           </div>
-          ${canPull(m) ? `<div class="master-foot cloud-foot"><div class="line">${ico("history", 15)}上次拉取　${
+          ${canLogin(m) ? `<div class="master-foot cloud-foot"><div class="line">${ico("history", 15)}上次拉取　${
             m.lastPullAt ? fullDate(m.lastPullAt, "Asia/Shanghai") : "暂无记录"}</div>${cloudActions(m)}</div>` : ""}
-          ${canPull(m) && !plan ? "" : `<div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
+          ${hasDirect ? `<div class="master-foot"><div class="line">${ico("tray", 15)}
+            ${netease(m) ? "默认收件箱 · " : ""}1 个直收地址 · ${Math.max(0, num - 1)} 个 Duck 地址</div>
+            <span>${m.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取"}</span></div>` : ""}
+          <div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
             <div class="line">${plan?.lastResult && !ui.mask ? resultPill(plan.lastResult) : ""}
-            ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!canCreate && !plan))}</div></div>`}`}
+            ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!readyToCreate(m) && !plan))}</div></div>
         </article>`;
               })
               .join("")
@@ -1291,7 +1330,7 @@
     host.innerHTML = `<div class="line dialog-top">${ico(icon, 20)}<h2 id="mailDialogTitle" class="grow">${esc(
       title
     )}</h2>${mini("x", "close", "关闭弹窗")}</div>
-      <div class="dialog-main">${content}</div>
+      <div class="dialog-main" tabindex="0">${content}</div>
       <div id="mailError" aria-live="polite"></div>
       <div class="dialog-foot">${leading ? `<div class="grow">${leading}</div>` : ""}${buttons}</div>`;
     if (!host.open) host.showModal();
@@ -1315,7 +1354,7 @@
   function mainOptions(accounts) {
     return accounts.map(m => [
       m.id,
-      m.email + " · " + service(m) + (m.deletedAt ? " · 已移除" : enabled(m) ? "" : " · 已停用"),
+      m.email + " · " + masterName(m) + (m.deletedAt ? " · 已移除" : enabled(m) ? "" : " · 已停用"),
     ]);
   }
   function filtersDialog() {
@@ -1330,6 +1369,7 @@
           "mailService",
           [
             ["", "所有服务商"],
+            ["QQ", "QQ（主邮箱本身）"],
             ["DUCK", "Duck"],
             ["ICLOUD", "iCloud"],
             ["NETEASE163", "网易 163（主邮箱本身）"],
@@ -1371,15 +1411,18 @@
       </div>
       <div class="line spread muted-t"><span class="line">${ico("shield", 14)}IMAP · TLS · 993</span>仅默认收件箱 INBOX</div>`;
   }
-  function newMainSettings(isDirect) {
-    if (isDirect)
-      return secret163() + note("验证后，主邮箱地址会自动出现在「隐私邮箱」中。仅手动收取验证后的全部新邮件，不导入历史邮件。");
+  function newMainSettings(provider) {
+    if (provider === "NETEASE163")
+      return secret163() + note("验证后自动添加主邮箱直收地址。仅手动收取验证后的新邮件，不导入历史邮件。");
+    const hint = provider === "ICLOUD"
+      ? "保存后分别配置收件和 iCloud 登录。测试连接只记录收件起点，不下载邮件。"
+      : "保存后自动添加 QQ 直收地址，验证收件后即可使用。创建 Duck 地址需另行授权。";
     return connectionOptions() +
       `<div class="details">${pair("收件文件夹", "INBOX")}${pair("连接方式", "IMAP · TLS")}</div>` +
-      note("保存后分别验证收件与别名服务。测试连接只记录收件起点，不下载邮件。");
+      note(hint);
   }
   function newMainDialog(provider = "DUCK", email = "", label = "") {
-    const isDirect = provider === "NETEASE163";
+    const is163 = provider === "NETEASE163";
     present(
       { kind: "newMain", service: provider },
       "添加主邮箱",
@@ -1393,24 +1436,28 @@
           )
           .join("")}</div></div>
         <div class="fields">${field("主邮箱地址", "mailEmail", email,
-          `type="email" maxlength="254" placeholder="${isDirect ? "name@163.com" : "请输入 QQ 邮箱地址"}" required`)}
+          `type="email" maxlength="254" placeholder="${is163 ? "name@163.com" : "请输入 QQ 邮箱地址"}" required`)}
           ${field("显示名称（选填）", "mailLabel", label, 'maxlength="32" placeholder="例如 工作邮箱"')}</div>
-        <div class="stack" id="mailSettings">${newMainSettings(isDirect)}</div>`,
-      cancel + (isDirect ? btn("验证并添加", "saveMain", "shield", "primary") : primary("保存并配置", "saveMain"))
+        <div class="stack" id="mailSettings">${newMainSettings(provider)}</div>`,
+      cancel + (is163 ? btn("验证并添加", "saveMain", "shield", "primary") : primary("保存并配置", "saveMain"))
     );
   }
   function switchProvider(value) {
     const modal = ui.modal;
     if (modal?.kind !== "newMain" || modal.busy || !providers[value]) return;
-    const wasDirect = direct(modal);
+    const was163 = netease(modal);
     modal.service = value;
-    const isDirect = direct(modal);
-    $("mailEmail").placeholder = isDirect ? "name@163.com" : value === "ICLOUD" ? "请输入 iCloud 邮箱地址" : "请输入 QQ 邮箱地址";
+    const is163 = netease(modal);
+    $("mailEmail").placeholder = is163 ? "name@163.com" : value === "ICLOUD" ? "请输入 iCloud 邮箱地址" : "请输入 QQ 邮箱地址";
     $("mailError").replaceChildren();
-    if (isDirect === wasDirect) return;
-    // 切换收件方式时移除原来的凭据输入框，不带入其他服务商。
-    $("mailSettings").innerHTML = newMainSettings(isDirect);
-    dialog().querySelector('[data-mail="saveMain"]').innerHTML = isDirect ? ico("shield") + "验证并添加" : "保存并配置";
+    // 切换收件方式时不保留授权码。QQ 和 iCloud 共用的高级设置保留输入。
+    const previous = !was163 && !is163 && { login: $("mailLogin").value, folder: $("mailFolder").value };
+    $("mailSettings").innerHTML = newMainSettings(value);
+    if (previous) {
+      $("mailLogin").value = previous.login;
+      $("mailFolder").value = previous.folder;
+    }
+    dialog().querySelector('[data-mail="saveMain"]').innerHTML = is163 ? ico("shield") + "验证并添加" : "保存并配置";
   }
   function connectionOptions(m = {}) {
     return `<details class="connection-options"><summary>高级收件设置</summary>
@@ -1437,6 +1484,8 @@
         ${pair("收件方式", "手动收取 · 默认收件箱")}
         ${pair("收件起点", fullDate(m.initializedAt))}
         ${pair("隐私邮箱", "主邮箱本身")}
+        <div class="pair"><div class="line"><strong>Duck 别名服务</strong>${authPill(m)}</div>
+          ${btn(m.serviceStatus === "READY" ? "更新授权" : "前往授权", "authorize", "shield", "secondary compact", !enabled(m) || !supports(m))}</div>
         ${pair("GPT 账号", matched(ui.aliases.get(m.id)) ? pill("已匹配账号", "good") : "未匹配")}
        </div>` +
         (enabled(m) ? note("显示名称和启用状态会同步到「隐私邮箱」。") : note("已停用收件。启用并保存后可更新授权。", "warn")),
@@ -1447,10 +1496,10 @@
   }
   function manageDialog(m) {
     if (!m) return;
-    if (direct(m)) return manage163(m);
+    if (netease(m)) return manage163(m);
     const blocked = !enabled(m);
     const imap = btn("测试连接", "imap", "sync", "secondary compact", blocked || m.tlsEnabled === false);
-    const action = canPull(m)
+    const action = canLogin(m)
       ? cloudActions(m)
       : supports(m)
         ? btn(m.serviceStatus === "READY" ? "更新授权" : "前往授权", "authorize", "shield", "secondary compact", blocked)
@@ -1460,8 +1509,8 @@
         ? note("导入的配置未使用默认安全连接。保存后将使用 TLS 端口 993，并重置收件授权。", "warn")
         : blocked
           ? note("主邮箱已停用，启用并保存后可验证授权。", "warn")
-          : canPull(m)
-            ? note("在应用内登录 Apple 账户后可拉取已有隐私地址。收件仍使用单独的应用专用密码。")
+          : canLogin(m)
+            ? note("登录后可创建、定时创建或手动拉取隐私地址。收件仍使用单独的应用专用密码。")
             : !supports(m)
               ? note("当前版本暂不支持该服务的远端创建和同步。可以添加已有转发地址，收件授权独立可用。")
               : note("两种授权可以单独更新。重新验证不会清空已存邮件。");
@@ -1482,11 +1531,11 @@
           <div class="muted-t">${esc(m.folder || "INBOX")} · ${
             m.tlsEnabled === false ? "待启用 TLS" : "安全连接"
           } · 手动收取</div></div>${imap}</div>
-        <div class="pair"><div class="grow"><div class="line"><strong>${canPull(m) ? "iCloud 登录" : service(m) + " 别名服务"}</strong>${authPill(
+        <div class="pair"><div class="grow"><div class="line"><strong>${canLogin(m) ? "iCloud 登录" : aliasService(m) + " 别名服务"}</strong>${authPill(
           m
         )}</div>
           <div class="muted-t">${
-            canPull(m) ? "登录后手动拉取地址" : supports(m) ? "用于创建和管理隐私地址" : "本机登记已有隐私地址"
+            canLogin(m) ? "使用已保存的 Apple 登录状态" : supports(m) ? "用于创建和管理隐私地址" : "本机登记已有隐私地址"
           }</div></div>${action}</div>
        </div>${info}`,
       cancel + primary("保存", "saveMain"),
@@ -1495,7 +1544,8 @@
     );
   }
   function authDialog(m, channel) {
-    if (direct(m)) {
+    if (channel === "SERVICE" && m.service === "ICLOUD") return cloudLogin(m);
+    if (channel === "IMAP" && netease(m)) {
       return present(
         { kind: "auth", account: m, channel: "IMAP" },
         "更新网易 163 授权",
@@ -1508,14 +1558,12 @@
     }
     const imap = channel === "IMAP",
       cloud = m.service === "ICLOUD";
-    const title = imap ? "验证收件授权" : "配置 " + service(m) + " 别名授权";
+    const title = imap ? "验证收件授权" : "配置 Duck 别名授权";
     const name = imap
       ? cloud
         ? "Apple 专用密码"
         : "QQ 邮箱 IMAP 授权码"
-      : cloud
-        ? "iCloud 授权凭据"
-        : "Duck 授权令牌";
+      : "Duck 授权令牌";
     const status = imap ? m.imapStatus : m.serviceStatus;
     const canRetest = imap && status === "READY";
     const hint = imap ? "请使用邮箱服务商生成的专用凭据，勿填写登录密码。" : "请核对服务商的转发目标与本主邮箱一致。";
@@ -1524,7 +1572,7 @@
       title,
       "shield",
       `<div class="line">${badge(logo(m, true), true)}<div><h3>${addr(m.email)}</h3>
-        <p class="muted-t">${imap ? "安全连接 · IMAP · " + esc(m.folder) : service(m) + " 隐私地址"}</p></div></div>` +
+        <p class="muted-t">${imap ? "安全连接 · IMAP · " + esc(m.folder) : "Duck 隐私地址"}</p></div></div>` +
         field(
           name,
           "mailSecret",
@@ -1557,7 +1605,7 @@
     if (result.needsReset) return rangeDialog(m, result);
     if (channel === "IMAP") {
       const current = owner(m.id);
-      if (direct(m)) return verified163(current || m, false);
+      if (netease(m)) return verified163(current || m, false);
       present(
         { kind: "baseline", account: current },
         "收件连接验证成功",
@@ -1615,7 +1663,7 @@
                     selection.has(m.id),
                     `data-bulk="${esc(m.id)}" ${writable() ? "" : "disabled"}`
                   ),
-              direct(m) ? "主邮箱本身" : count + " 个",
+              count + " 个",
               m.deletedAt ? pill("已移除") : enabled(m) ? pill("已启用", "good") : pill("已停用"),
               m.deletedAt
                 ? link("恢复", "restoreMain:" + (page * pageSize + i), "", !writable())
@@ -1625,7 +1673,7 @@
             ];
           })
         ) +
-        note("有独立隐私地址的主邮箱无法移除。网易 163 与自身地址同步移除或恢复，已存邮件仍可查看。"),
+        note("有独立隐私地址的主邮箱无法移除。QQ 和网易 163 的直收地址随主邮箱移除或恢复，直收邮件仍可查看。"),
       btn("启用", "bulk:enable") +
         btn("停用", "bulk:disable") +
         btn("从本机移除", "bulk:remove", "", "secondary remove"),
@@ -1685,8 +1733,8 @@
       "warn",
       `<div class="details">${rows.map((m, i) => pair("主邮箱 " + (i + 1), addr(m.email))).join("")}</div>` +
         note(
-          (rows.some(direct) ? "网易 163 的默认地址会随主邮箱一同移除。" : "") +
-            (rows.every(direct) ? "" : "仍有独立隐私地址的主邮箱将跳过。") +
+          (rows.some(m => isDirect(ui.aliases.get(m.id))) ? "直收地址会随主邮箱一同移除。" : "") +
+            "仍有独立隐私地址的主邮箱将跳过。" +
             "移除后将停止收件，历史邮件保留在本机，可在批量管理中恢复。",
           "warn"
         ),
@@ -1778,17 +1826,17 @@
     const m = ui.modal.account;
     const email = m ? m.email : validEmail("mailEmail");
     const label = $("mailLabel").value.trim();
-    if (!m && direct(ui.modal)) return add163(email, label);
+    if (!m && netease(ui.modal)) return add163(email, label);
     const args = {
       ...(m ? { ...reference(m), state: state() } : {}),
       email,
       label,
       service: m ? m.service : ui.modal.service,
-      folder: direct(m) ? "INBOX" : $("mailFolder").value.trim() || "INBOX",
-      imapLogin: direct(m) ? email : $("mailLogin").value.trim() || email,
+      folder: netease(m) ? "INBOX" : $("mailFolder").value.trim() || "INBOX",
+      imapLogin: netease(m) ? email : $("mailLogin").value.trim() || email,
     };
     const { id } = await call("saveAccount", args);
-    if (!direct(m)) ui.tab = "masters";
+    if (!netease(m)) ui.tab = "masters";
     closeDialog();
     const current = ui;
     await refresh(false);
@@ -1797,83 +1845,80 @@
     else tip(m ? "已更新主邮箱资料。" : "主邮箱已保存，请在管理中配置授权。");
   }
   function aliasDialog(id) {
-    const accounts = ui.data.accounts.filter(m => enabled(m) && !direct(m));
+    const accounts = ui.data.accounts.filter(enabled);
     if (!accounts.length)
       return present(
         { kind: "noAccount" },
         "请先启用主邮箱",
         "letter",
-        "<p>启用或恢复 QQ、iCloud 主邮箱后即可添加隐私地址。</p>",
+        "<p>启用或恢复 QQ、网易 163 或 iCloud 主邮箱后即可添加隐私地址。</p>",
         cancel + primary("管理主邮箱", "masters"),
         "short"
       );
-    const m = accounts.find(a => a.id === (id || selected()?.accountId)) || accounts[0];
+    const m = accounts.find(a => a.id === (id || ui.filters.owner || selected()?.accountId)) || accounts[0];
     present(
-      { kind: "newAlias", requestId: crypto.randomUUID() },
-      "创建隐私邮箱",
+      { kind: "newAlias", requestId: crypto.randomUUID(), existing: false },
+      "新增隐私邮箱",
       "at",
       select("主邮箱与服务商", "mailOwner", mainOptions(accounts), m.id) +
-        `<div class="fields">${field("用途标签", "mailLabel", "", 'maxlength="30" placeholder="可选"')}
-        <div id="mailAmount">${field("创建数量", "mailCountInput", 1, 'type="number" min="1" max="100"')}</div></div>
-        <div id="mailExisting" hidden>${field(
-          "已有隐私邮箱地址",
-          "mailEmail",
-          "",
-          'type="email" required maxlength="254"'
-        )}</div>
-        <div class="details">${pair("收件邮箱", '<span id="mailTarget"></span>')}${pair(
-          "创建方式",
-          '<span id="mailBatchName"></span>'
-        )}</div>
+        `<div class="tabs alias-modes" role="group" aria-label="新增方式">
+          <button type="button" data-mail="aliasMode:create" aria-pressed="true">${ico("plus")}创建新地址</button>
+          <button type="button" data-mail="aliasMode:existing" aria-pressed="false">${ico("letter")}添加已有地址</button>
+        </div>
+        <div id="mailExisting" hidden>${field("已有隐私邮箱地址", "mailEmail", "", 'type="email" required maxlength="254"')}</div>
+        <div class="fields">${field("用途标签", "mailLabel", "", 'maxlength="30" placeholder="可选"')}
+          <div id="mailAmount">${field("创建数量", "mailCountInput", 1, 'type="number" min="1" max="100" step="1" required')}</div></div>
+        <div class="details">${pair("地址服务", '<span id="mailBatchName"></span>')}
+          ${pair("收件邮箱", '<span id="mailTarget"></span>')}</div>
         <div id="mailCreateNote"></div>`,
-      cancel + primary("创建 1 个", "create"),
-      "medium",
-      link("添加已有地址", "toggleExisting")
+      cancel + primary("创建 1 个", "create")
     );
     updateAliasForm();
   }
   function updateAliasForm() {
     const m = owner($("mailOwner").value);
-    const available = supports(m);
-    const existing = ui.modal.existing || !available;
+    const { existing } = ui.modal;
     const amount = $("mailCountInput").valueAsNumber;
     const valid = Number.isInteger(amount) && amount >= 1 && amount <= 100;
+    for (const b of dialog().querySelectorAll("[data-mail^='aliasMode:']"))
+      b.setAttribute("aria-pressed", String(existing === (b.dataset.mail === "aliasMode:existing")));
     const action = dialog().querySelector('[data-mail="create"]');
-    const toggle = dialog().querySelector('[data-mail="toggleExisting"]');
-    toggle.hidden = !available;
-    toggle.textContent = existing ? "创建新地址" : "添加已有地址";
     action.textContent = existing ? "添加到本机" : valid ? `创建 ${amount} 个` : "创建";
-    action.disabled = !existing && (m.serviceStatus !== "READY" || !valid);
-    $("mailTarget").textContent = m.email;
-    $("mailAmount").hidden = !!existing;
+    action.disabled = !enabled(m) || (!existing && (!readyToCreate(m) || !valid));
+    $("mailAmount").hidden = existing;
     $("mailExisting").hidden = !existing;
-    $("mailEmail").placeholder = `输入已有的 ${service(m)} 隐私地址`;
-    $("mailBatchName").textContent = existing
-      ? "添加已有转发地址"
-      : !valid
-        ? "请输入 1 至 100"
-        : amount === 1
-          ? "单个创建"
-          : `批量创建 · ${amount} 个`;
-    $("mailCreateNote").innerHTML = existing
-      ? note(
-          (available || canPull(m) ? "" : "请先在 iCloud 创建隐私地址。") +
-            "仅在本机登记，请确认该地址已转发至所选主邮箱。",
-          "info",
-          canPull(m) ? cloudActions(m) : ""
-        )
-      : m.serviceStatus !== "READY"
-        ? note("此主邮箱的别名服务需要授权。", "warn", link("前往授权", "service:" + m.id))
-        : note("创建后保存到隐私邮箱列表。每个地址单独记录结果，不会自动收取邮件。");
+    $("mailTarget").textContent = m?.email || "主邮箱不可用";
+    if (!m) return;
+    const cloud = m.service === "ICLOUD";
+    $("mailEmail").placeholder = `输入已有的 ${aliasService(m)} 隐私地址`;
+    $("mailBatchName").textContent = aliasService(m) + (existing ? " · 本机登记" : cloud ? " · 隐藏邮件地址" : " · @duck.com");
+    let info;
+    if (existing) info = note("仅在本机登记，请确认已有地址已转发至所选主邮箱。");
+    else if (!supports(m)) info = note("当前版本不支持在线创建，可添加已有地址。", "warn");
+    else if (!readyToCreate(m)) info = cloud
+      ? note("请先登录 iCloud，再创建隐私地址。", "warn", link(cloudLoginLabel(m), "cloudLogin:" + m.id))
+      : note(`请先配置转发至此 ${masterName(m)} 邮箱的 Duck 账户。`, "warn", link("前往授权", "service:" + m.id));
+    else if (!valid) info = note("创建数量应为 1 至 100 的整数。", "warn");
+    else info = note((cloud ? "使用已登录的 iCloud+ 账户创建，转发目标沿用 Apple 账户设置。"
+      : "使用转发至此主邮箱的 Duck 账户创建。") + "创建后不会自动收件。");
+    $("mailCreateNote").innerHTML = info + (cloud ? "" :
+      `<p class="muted-t alias-hint">${ico("shield", 14)}${masterName(m)} 主地址已自动加入直收列表，无需重复添加。</p>`);
   }
   async function createAlias() {
     const m = owner($("mailOwner").value);
+    if (!enabled(m)) throw Error("请先启用主邮箱。");
     const accountId = m.id,
       label = $("mailLabel").value.trim();
-    if (!enabled(m)) throw Error("请先启用主邮箱。");
-    if (ui.modal.existing || !supports(m)) {
-      const { id } = await call("saveAlias", { accountId, label, email: validEmail("mailEmail") });
+    if (ui.modal.existing) {
+      const email = validEmail("mailEmail");
+      const key = addressKey(email);
+      const duplicate = key && ui.data.aliases.find(a => addressKey(a.email) === key);
+      if (isDirect(duplicate)) throw Error("该主邮箱已有直收地址，无需重复添加。");
+      if (duplicate?.deletedAt) throw Error("此地址已移除，请到「已移除」中恢复原记录。");
+      if (duplicate) throw Error("该隐私邮箱已存在，请勿重复添加。");
+      const { id } = await call("saveAlias", { accountId, label, email });
       closeDialog();
+      cancelAliasSearch();
       ui.filters = filterDefaults();
       ui.tab = "inbox";
       choose(id);
@@ -1882,7 +1927,7 @@
       if (ui && selected()?.id === id) tip("已添加到本机，不会自动收件。");
       return;
     }
-    if (m.serviceStatus !== "READY") throw Error("请先配置别名服务。");
+    if (!readyToCreate(m)) throw Error(m.service === "ICLOUD" ? "请先登录 iCloud。" : "请先配置 Duck 别名服务。");
     const { jobId } = await call("create", {
       accountId,
       label,
@@ -1893,6 +1938,7 @@
     await refresh(false);
   }
   function editAliasDialog(a) {
+    if (!canChangeAlias(a) || a.deletedAt) return;
     present(
       { kind: "editAlias", alias: a },
       "编辑隐私邮箱",
@@ -1907,26 +1953,97 @@
       btn("从本机移除", "removeAlias", "", "secondary remove compact")
     );
   }
-  function confirmAlias(a, restore) {
-    const details = `<div class="details">${pair("隐私邮箱", addr(a.email))}${pair(
-      "所属主邮箱",
-      addr(owner(a.accountId)?.email)
-    )}</div>`;
-    present(
-      { kind: "confirmAlias", alias: a },
-      restore ? "恢复这个隐私地址？" : "从本机移除这个地址？",
-      restore ? "history" : "warn",
-      details +
-        (restore
-          ? "<p>请核对原主邮箱和转发关系。恢复后保留原启停状态，不会自动检查新信。</p>"
-          : "<p>将停止为这个地址收件。历史邮件保留在本机，可在「已移除」中恢复。服务商处的地址不受影响。</p>"),
-      cancel +
-        (restore ? primary("恢复地址", "confirmRestore") : btn("从本机移除", "confirmRemove", "", "danger remove")),
-      "short"
-    );
+  // 预览以完整地址为单位，独立于右侧邮件的筛选条件、页码和已选邮件。
+  async function confirmAliases(candidates, restore) {
+    const rows = candidates.filter(a => canChangeAlias(a) && !!a.deletedAt === restore);
+    if (!rows.length) return;
+    const title = (restore ? "仅恢复 " : "移除 ") + rows.length + " 个隐私地址？";
+    let items = rows.map(reference);
+    let messages = 0, withAttachments = 0;
+    if (!restore) {
+      present({ kind: "aliasPreview" }, title, "trash", note("正在核对本机邮件和附件…"), cancel);
+      dialog().removeAttribute("aria-busy");
+      const preview = await call("aliasRemovalPreview", { items });
+      if (preview.items?.length !== rows.length || !preview.items.every((item, i) =>
+        item.id === rows[i].id && item.revision === rows[i].revision && typeof item.stamp === "string" && item.stamp &&
+        Number.isSafeInteger(item.messages) && item.messages >= 0 && Number.isSafeInteger(item.withAttachments) &&
+        item.withAttachments >= 0 && item.withAttachments <= item.messages))
+        throw Error("无法核对所选地址的邮件，请刷新后重新选择。");
+      items = preview.items;
+      for (const item of items) {
+        messages += item.messages;
+        withAttachments += item.withAttachments;
+      }
+    }
+    const linked = rows.filter(matched).length;
+    const targets = rows.map((a, i) => {
+      const info = [a.label, owner(a.accountId)?.email, !restore && matched(a) ? "已匹配 GPT 账号" : ""];
+      return `<div class="line deletion-row"><div class="grow"><strong>${addr(a.email)}</strong>
+        <div class="muted-t">${esc(info.filter(Boolean).join(" · "))}</div></div>
+        ${restore ? "" : `<strong>${items[i].messages} 封</strong>`}</div>`;
+    }).join("");
+    const warning = restore
+      ? note("只恢复地址和原启停状态。已删除的邮件、图片和附件无法找回。恢复后不会自动收件，也不保证补收移除期间的邮件。")
+      : `<div class="line deletion-warn">${ico("warn", 17)}<div>
+          <b>将永久删除 ${messages} 封本地邮件，其中 ${withAttachments} 封含附件。</b><br>
+          这些地址的全部本地邮件、正文、内嵌图片和附件都将删除，恢复地址也无法找回。</div></div>`;
+    const impact = restore
+      ? "恢复后会按地址重新匹配 GPT 账号。请确认服务商的转发设置。"
+      : `已匹配 ${linked} 个 GPT 账号。服务器原信、已另存的文件和 GPT 账号不受影响。仅停止本机收件，服务商转发设置不变。` +
+        (rows.some(a => a.service === "ICLOUD") ? "iCloud 拉取会跳过已移除的地址。" : "");
+    present({ kind: "confirmAliases", rows, items, restore, messages }, title, restore ? "history" : "trash",
+      warning + `<div class="mail-deletion-list" tabindex="0">${targets}</div>` + note(impact),
+      cancel + (restore ? primary("仅恢复地址", "confirmRestore") :
+        btn(messages ? "移除并永久删除邮件" : "移除地址", "confirmRemove", "trash", "secondary danger-submit")),
+      restore ? "medium" : "medium delete-mail");
+  }
+  async function applyAliasChange(modal, restore) {
+    if (modal?.kind !== "confirmAliases" || modal.restore !== restore || !writable() || ui.mask) return;
+    const { rows, items, messages } = modal;
+    let results;
+    try {
+      ({ results } = await call(restore ? "change" : "removeAliases", restore ? { items, operation: "restore" } : { items }));
+    } catch (e) {
+      if (e === stale) return;
+      // 写入结果不明时丢弃这次预览，不自动重试。
+      closeDialog();
+      ui.aliasPicked.clear();
+      updateAliasSelection();
+      tip(errorText(e), true);
+      return refresh();
+    }
+    ui.aliasPicked.clear();
+    updateAliasSelection();
+    const changed = results.filter(r => r.state === "OK");
+    if (changed.length) ui.snapshotVersion++;
+    if (changed.some(r => r.id === ui.selected)) {
+      ui.nextAliasIndex = ui.visible.findIndex(a => a.id === ui.selected);
+      choose();
+      ui.detail = false;
+      ui.countVersion++;
+      // 快照返回前先卸载旧正文、图片以及附件操作。
+      render();
+    }
+    if (changed.length === rows.length) {
+      closeDialog();
+      tip(restore ? `已恢复 ${changed.length} 个地址，已删除的邮件不会恢复。`
+        : `已移除 ${changed.length} 个地址，永久删除 ${messages} 封本地邮件。`);
+    } else {
+      const byId = new Map(results.map(r => [r.id, r]));
+      present({ kind: "results" }, restore ? "地址恢复结果" : "地址移除结果", "layers",
+        note("请核对处理结果。如需重试，请重新选择未完成的地址。", "warn") +
+        table(["隐私地址", "处理结果", "状态"], rows.map(a => {
+          const result = byId.get(a.id);
+          return [addr(a.email), esc(result?.message || (result ? "—" : "结果未知，请刷新核对。")),
+            result?.state === "OK" ? pill("成功", "good") :
+              result?.state === "UNCHANGED" ? pill("未变化") : pill("失败", "warn")];
+        })), done);
+    }
+    await refresh();
   }
   async function saveAlias() {
     const a = ui.modal.alias;
+    if (!canChangeAlias(a) || a.deletedAt) return;
     await call("saveAlias", {
       ...reference(a),
       email: a.email,
@@ -1974,7 +2091,7 @@
     const blocked = !enabled(m) || !writable();
     return `<div class="line cloud-actions">${
       btn(cloudLoginLabel(m), "cloudLogin:" + m.id, "shield", ready ? "secondary compact" : "primary compact", blocked)
-    }${btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary compact", blocked || !ready)}</div>`;
+    }${btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary compact", blocked || !ready || !canPull(m))}</div>`;
   }
   function cloudShortcut(accounts) {
     const options = accounts.filter(m => canPull(m) && enabled(m));
@@ -1991,7 +2108,7 @@
       cancel + cloudActions(m));
   }
   function cloudLogin(m) {
-    if (!canPull(m) || !enabled(m) || !writable()) return;
+    if (!canLogin(m) || !enabled(m) || !writable()) return;
     const cn = m.region === "CN" || m.region === "CHINA";
     const region = (value, title, host, checked) =>
       `<label><input type="radio" name="cloudRegion" id="mailCloud${value}" ${checked ? "checked" : ""}>
@@ -2144,7 +2261,7 @@
         n ? cancel + btn(`保存 ${n} 个新地址`, "applyPreview", "down", "primary", !modal.confirmed) : done,
         "large cloud-review", totals.APPLE_RELAY
           ? `<span class="muted-t">跳过 ${totals.APPLE_RELAY} 个 Apple 登录专用地址</span>`
-          : '<span class="muted-t">只新增，不覆盖或删除</span>');
+          : '<span class="muted-t">仅新增，跳过本机已移除地址</span>');
     }
     const controls =
       rowCount > pageSize
@@ -2301,8 +2418,8 @@
       { kind: "schedule", account: m, sequence: 0 },
       "定时创建隐私邮箱",
       "calendar",
-      `<div class="schedule-summary"><div class="line">${badge(logo(m), true)}
-        <div><h3>${addr(m.email)}</h3><p class="muted-t">${service(m)} 别名服务</p></div></div>
+      `<div class="schedule-summary"><div class="line">${badge(m.service === "ICLOUD" ? "cloud" : "duck", true)}
+        <div><h3>${addr(m.email)}</h3><p class="muted-t">${aliasService(m)} 别名服务</p></div></div>
         ${toggle(running ? "已启用" : "已暂停", "mailPlanSwitch", running)}</div>
       <div id="mailScheduleFields" class="stack">
         <div class="fields">${select("重复频率", "mailFrequency", frequencies, frequency)}
@@ -2362,6 +2479,12 @@
       if (save.disabled) $("mailPlanInfo").innerHTML = note("新计划需启用后才能保存。");
       return;
     }
+    if (!readyToCreate(owner(modal.account.id))) {
+      $("mailPlanInfo").innerHTML = note(modal.account.service === "ICLOUD" ?
+        "请先登录 iCloud 后再启用计划。" : "请先启用主邮箱并配置 Duck 授权。", "warn");
+      $("mailTimes").textContent = "暂无可用计划";
+      return;
+    }
     $("mailTimes").setAttribute("aria-busy", "true");
     modal.previewTimer = setTimeout(async () => {
       try {
@@ -2396,7 +2519,11 @@
   async function saveSchedule(remove = false) {
     const m = ui.modal.account;
     if (remove) await call("deleteSchedule", { accountId: m.id, revision: m.schedule.revision });
-    else await call("saveSchedule", readSchedule());
+    else {
+      const plan = readSchedule();
+      if (plan.enabled && !readyToCreate(owner(m.id))) throw Error("请先启用主邮箱并完成别名服务授权。");
+      await call("saveSchedule", plan);
+    }
     closeDialog();
     tip(remove ? "定时计划已删除。" : "定时计划已保存。");
     await refresh(false);
@@ -2489,7 +2616,7 @@
     const unsent = items.filter(v => ["NOT_SENT", "UNSENT", "SKIPPED"].includes(v.state)).length;
     const rows = items.map(v => [
       String(Number(v.ordinal)).padStart(2, "0"),
-      esc(v.email || v.error || "—"),
+      esc(v.email || v.error || "—") + (v.email && v.error ? `<small>${esc(v.error)}</small>` : ""),
       resultPill(v.state),
     ]);
     const counts = Object.keys(job.counts || {}).map(key => [
@@ -2564,15 +2691,40 @@
   function navigate(tab, filters) {
     closeDialog();
     cancelAliasSearch();
+    ui.aliasPicked.clear();
     ui.tab = tab;
     if (filters) ui.filters = filters;
     choose();
     reconcile();
-    ui.detail = !!filters?.owner && direct(selected());
+    ui.detail = !!filters?.owner && ui.visible.length === 1 && isDirect(selected());
     render();
-    loadMessages();
+    return loadMessages();
+  }
+  function clearFilters() {
+    closeDialog();
+    cancelAliasSearch();
+    clearTimeout(ui.waitTimer);
+    clearTimeout(ui.tipTimer);
+    $("mailTip").replaceChildren();
+    // 重置只作废旧的本机读取。收件和等待任务继续运行，完成时仍可提示。
+    ui.snapshotVersion++;
+    ui.countVersion++;
+    ui.countKey = "";
+    ui.aliasPicked.clear();
+    ui.dismissed.clear();
+    ui.freshInbox = { running: new Set(ui.data.jobs.filter(j => j.state === "RUNNING").map(j => j.id)) };
+    ui.tab = "inbox";
+    ui.filters = filterDefaults();
+    ui.detail = false;
+    ui.panes = null;
+    ui.nextAliasIndex = undefined;
+    ui.masterPage = ui.aliasPage = ui.aliasScroll = 0;
+    choose();
+    work().innerHTML = blank("tray", "正在重新加载本机地址和邮件", "");
+    return refresh();
   }
   function setFilters(filters) {
+    ui.aliasPicked.clear();
     ui.filters = filters;
     const previous = ui.selected;
     reconcile();
@@ -2622,6 +2774,17 @@
   }
   function change(e) {
     const { id, name, value, checked } = e.target;
+    if (writable() && !ui.mask && (id === "mailAliasPickAll" || e.target.hasAttribute("data-alias-pick"))) {
+      const all = id === "mailAliasPickAll";
+      for (const a of aliasPageRows()) {
+        if (!canChangeAlias(a) || (!all && a.id !== e.target.dataset.aliasPick)) continue;
+        if (checked) ui.aliasPicked.add(a.id);
+        else ui.aliasPicked.delete(a.id);
+      }
+      updateAliasSelection();
+      if (all) $("mailAliasPickAll").focus?.({ preventScroll: true });
+      return;
+    }
     if (canDeleteMail() && (id === "mailPickAll" || e.target.hasAttribute("data-pick"))) {
       const ids = id === "mailPickAll" ? (ui.list?.items || []).map(m => m.id) : [e.target.dataset.pick];
       for (const key of ids) checked ? ui.picked.add(key) : ui.picked.delete(key);
@@ -2650,6 +2813,10 @@
       if (ui.picked.size) {
         ui.picked.clear();
         return updateSelection();
+      }
+      if (ui.aliasPicked.size) {
+        ui.aliasPicked.clear();
+        return updateAliasSelection();
       }
       if (ui.read) backInbox();
       else if (ui.single && ui.detail && !e.target.matches("input")) dispatch("aliases");
@@ -2695,7 +2862,10 @@
         render();
         $("mailMasterList").scrollTop = 0;
         return;
+      case "removed":
+        return navigate("inbox", { ...filterDefaults(), status: "removed" });
       case "aliasPage":
+        ui.aliasPicked.clear();
         ui.aliasPage = Number(param);
         choose(ui.visible[ui.aliasPage * pageSize].id);
         render();
@@ -2708,6 +2878,11 @@
           cancelAliasSearch();
           $("aliasQuery").value = ui.filters.term;
         }
+        if (ui.single && target.id === ui.selected && ui.prefetched && ui.list?.items) {
+          ui.prefetched = false;
+          ui.detail = true;
+          return render();
+        }
         if (!ui.single && target.id === ui.selected) {
           if (ui.read) return backInbox();
           if (ui.list?.error) return loadMessages();
@@ -2716,7 +2891,7 @@
         choose(target.id);
         ui.detail = true;
         render();
-        $("letters").scrollTop = 0;
+        if ($("letters")) $("letters").scrollTop = 0;
         // 普通切换立即查询。旧地址还在加载时只保留最后一次选择，不等待旧请求完成。
         if (!ui.switching) return loadSelection();
         ui.searchTimer = setTimeout(loadSelection, 40);
@@ -2741,9 +2916,7 @@
         closeDialog();
         return setFilters(ui.filters);
       case "clearFilters":
-        cancelAliasSearch();
-        closeDialog();
-        return setFilters(filterDefaults());
+        return clearFilters();
       case "clearQuery":
         resetQuery();
         render();
@@ -2828,18 +3001,6 @@
         return authDialog(owner(param), "IMAP");
       case "remove163":
         return bulkConfirm([m]);
-      case "restore163":
-        return present(
-          { kind: "restore163", account: owner(a.accountId) },
-          "恢复网易 163 主邮箱？",
-          "history",
-          `<div class="details">${pair("主邮箱", addr(a.email))}</div>` +
-            note("同时恢复「隐私邮箱」中的默认地址，保留原收件进度和本地邮件。"),
-          cancel + primary("确认恢复", "confirmRestore163"),
-          "short"
-        );
-      case "confirmRestore163":
-        return changeAddresses([m], "restore");
       case "saveMain":
         return saveMain();
       case "inboxAuth":
@@ -2879,8 +3040,8 @@
         return changeAddresses([modal.rows[Number(param)]], "restore");
       case "newAlias":
         return aliasDialog(param);
-      case "toggleExisting":
-        modal.existing = !modal.existing;
+      case "aliasMode":
+        modal.existing = param === "existing";
         return updateAliasForm();
       case "create":
         return createAlias();
@@ -2888,16 +3049,21 @@
         return editAliasDialog(a);
       case "saveAlias":
         return saveAlias();
+      case "clearAliasPicked":
+        ui.aliasPicked.clear();
+        return updateAliasSelection();
+      case "changePickedAliases":
+        return confirmAliases(aliasPageRows().filter(row => ui.aliasPicked.has(row.id)), removedView());
       case "removeAlias":
-        return confirmAlias(modal.alias, false);
-      case "confirmRemove":
-        return changeAddresses([modal.alias], "remove");
-      case "enableAlias":
-        return changeAddresses([a], "enable");
+        return confirmAliases([param == null ? modal?.alias : aliasPageRows()[Number(param)]], false);
       case "restoreAlias":
-        return confirmAlias(a, true);
+        return confirmAliases([param == null ? a : aliasPageRows()[Number(param)]], true);
+      case "confirmRemove":
       case "confirmRestore":
-        return changeAddresses([modal.alias], "restore");
+        return applyAliasChange(modal, action === "confirmRestore");
+      case "enableAlias":
+        if (canChangeAlias(a) && !a.deletedAt) return changeAddresses([a], "enable");
+        return;
       case "schedule":
         return scheduleDialog(owner(param));
       case "saveSchedule":
@@ -2979,6 +3145,7 @@
         "aliasPage",
         "masterPage",
         "of",
+        "removed",
         "clearFilters",
         "clearQuery",
         "nextPage",
@@ -3010,6 +3177,8 @@
             preview: "请选择资料包，正在等待预览…",
             loginIcloud: "正在验证 Apple 账户…",
             confirmMailDelete: "正在删除本机邮件…",
+            confirmRemove: "正在移除地址和本机邮件…",
+            confirmRestore: "正在恢复地址…",
             applyPreview: "正在保存本机资料…",
           };
           $("mailError").innerHTML = note(status[action] || "正在处理，请稍候…");

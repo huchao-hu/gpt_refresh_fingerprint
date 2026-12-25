@@ -904,7 +904,16 @@ mod tests {
             assert!(m.import_reads.lock().unwrap().is_none());
             let data = call(&m, json!({"action":"snapshot"}));
             assert_eq!(data["jobs"][0]["state"], state);
-            assert_eq!(data["aliases"].as_array().unwrap().len(), 1);
+            assert_eq!(data["aliases"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                data["aliases"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["direct"] == true)
+                    .count(),
+                1
+            );
         }
     }
 
@@ -948,7 +957,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
         assert_eq!(count(&m.db().unwrap(), "mail_import_map"), 0);
         m.db()

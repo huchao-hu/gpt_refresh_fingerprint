@@ -1,5 +1,6 @@
+#[cfg(all(test, windows))]
+use super::owner;
 use super::{
-    owner,
     protocol::{self, Flow, Session, Transport},
     Owner, CHANGED,
 };
@@ -166,23 +167,10 @@ impl Mailbox {
     ) -> Result<Outcome> {
         let account = &target.id;
         let reauth = || Ok(Outcome::Prompt(json!({"status":"REAUTH"})));
-        let blob: Option<Vec<u8>> = self.read(|db| {
-            Ok(db
-                .query_row(
-                    "SELECT protected_value FROM mail_auth
-                 WHERE account_id=? AND channel='SERVICE' AND status='READY'",
-                    [account],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })?;
-        let Some(blob) = blob else { return reauth() };
-        let bytes = vault::open(&blob, &format!("{account}:icloud-session:v1"))?;
-        let Some(session) = Session::restore(&bytes, &target.login) else {
+        let Some(session) = self.restore_cloud_session(target)? else {
             self.save_cloud_session(target, None, stopped)?;
             return reauth();
         };
-        drop(bytes);
         let mut flow = Flow {
             transport,
             stopped,
@@ -211,7 +199,20 @@ impl Mailbox {
         Ok(outcome)
     }
 
-    fn save_cloud_session(
+    pub(super) fn restore_cloud_session(&self, target: &Owner) -> Result<Option<Session>> {
+        let account = &target.id;
+        let blob: Option<Vec<u8>> = self.read(|db| {
+            Ok(db.query_row(
+                "SELECT protected_value FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND status='READY'",
+                [account], |row| row.get(0)
+            ).optional()?)
+        })?;
+        let Some(blob) = blob else { return Ok(None) };
+        let bytes = vault::open(&blob, &format!("{account}:icloud-session:v1"))?;
+        Ok(Session::restore(&bytes, &target.login))
+    }
+
+    pub(super) fn save_cloud_session(
         &self,
         target: &Owner,
         session: Option<&Session>,
@@ -230,7 +231,8 @@ impl Mailbox {
         };
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        if owner(&tx, account)? != *target {
+        // 登录、拉取与创建互斥。创建任务自身占有运行中的作业，保存会话时只校验归属与版本。
+        if super::account_owner(&tx, account)? != *target {
             return Err(CHANGED.into());
         }
         if stopped() {
@@ -248,7 +250,7 @@ impl Mailbox {
         } else {
             tx.execute(
                 "UPDATE mail_auth SET protected_value=X'',status='REAUTH',updated_at=?2
-                 WHERE account_id=?1 AND channel='SERVICE'",
+                 WHERE account_id=?1 AND channel='SERVICE' AND status='READY'",
                 params![account, t],
             )?;
         }

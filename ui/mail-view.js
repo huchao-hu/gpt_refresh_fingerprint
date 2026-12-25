@@ -87,6 +87,7 @@
     const policy = `default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline'; img-src data:${remote ? " https:" : ""}`;
     return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy}">
       <meta name="referrer" content="no-referrer"><style>
+      *{scrollbar-width:none!important}::-webkit-scrollbar{display:none!important}
       body{margin:0;color:#202124;background:white;font:14px/1.5 Arial,sans-serif;overflow-wrap:anywhere}
       img{max-width:100%}pre{white-space:pre-wrap}a{color:#1967d2;text-decoration:underline}
       </style></head><body>${template.innerHTML}</body></html>`;

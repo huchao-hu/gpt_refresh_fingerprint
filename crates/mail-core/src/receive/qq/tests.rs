@@ -73,6 +73,238 @@ fn delivery(uid: u32, to: &str, internal: i64, received: i64) -> String {
 }
 
 #[test]
+fn pending_creation_cannot_advance_past_uncertain_delivery() {
+    let (_dir, m, owner, child) = setup();
+    ready(&m, &owner, "IMAP");
+    ready(&m, &owner, "SERVICE");
+    let Reservation::Started(job) = jobs::reserve(
+        &m.db().unwrap(),
+        Work::Receive { alias_id: child },
+        &id(),
+        0,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let Reservation::Started(create) = jobs::reserve(
+        &m.db().unwrap(),
+        Work::Create {
+            account_id: owner.clone(),
+            label: "定时创建".into(),
+            count: 1,
+        },
+        &id(),
+        now(),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    m.db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_job_item SET state='SENDING' WHERE job_id=?",
+            [&create.id],
+        )
+        .unwrap();
+    let replies = format!(
+        "* SEARCH 54\r\na3 OK search\r\n{}",
+        delivery(54, "first@duck.com, owner@qq.com", now(), now())
+    );
+    let (session, commands) = imap::tests::open_at(55, &replies);
+    let error = m
+        .receive_with(&job, &mut Report::default(), |_, _, _, _| Ok(session))
+        .unwrap_err();
+    assert!(error.to_string().contains("已保留收件进度"));
+    assert!(!String::from_utf8(commands.take())
+        .unwrap()
+        .contains("BODY.PEEK[]"));
+    assert_eq!(
+        super::super::cursor(&m.db().unwrap(), &owner, "INBOX")
+            .unwrap()
+            .unwrap()
+            .next,
+        54
+    );
+}
+
+#[test]
+fn new_address_created_while_checking_mail_receives_its_first_message() {
+    use crate::{provider::Created, tests::call};
+    use serde_json::json;
+    for (service, email) in [
+        ("DUCK", "first@duck.com"),
+        (crate::storage::NETEASE, "first@duck.com"),
+        ("ICLOUD", "first@icloud.com"),
+    ] {
+        let (_dir, m, alias) = crate::receive::tests::wait_mailbox(service);
+        let owner = call(&m, json!({"action":"snapshot"}))["accounts"][0]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ready(&m, &owner, "SERVICE");
+        let Reservation::Started(receive) = jobs::reserve(
+            &m.db().unwrap(),
+            Work::Receive {
+                alias_id: alias.clone(),
+            },
+            &id(),
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let t = now();
+        let replies = format!(
+            "* SEARCH 54\r\na3 OK search\r\n{}",
+            delivery(54, email, t, t)
+        );
+        let (session, _) = imap::tests::open_at(55, &replies);
+        let mut report = Report::default();
+        m.receive_with(&receive, &mut report, |_, _, _, _| {
+            // 收件已经读取地址索引，此时定时任务完成新地址的入库。
+            let Reservation::Started(create) = jobs::reserve(
+                &m.db().unwrap(),
+                Work::Create {
+                    account_id: owner.clone(),
+                    label: "定时创建".into(),
+                    count: 1,
+                },
+                &id(),
+                t,
+            )
+            .unwrap() else {
+                panic!()
+            };
+            let mut created = Report::default();
+            let result = m.run_batch(&create, &mut created, |_| {
+                Ok(Created {
+                    email: email.into(),
+                    remote: "first".into(),
+                    state: "ACTIVE",
+                })
+            });
+            assert!(result.is_ok());
+            m.finish(&create, created, result).unwrap();
+            Ok(session)
+        })
+        .unwrap();
+        assert_eq!(report.added, 1, "{service}");
+        let db = m.db().unwrap();
+        assert!(db.prepare("SELECT 1 FROM mail_message m JOIN mail_address d ON m.alias_id=d.id WHERE m.uid=54 AND d.email=? AND m.account_id=?").unwrap().exists(params![email,owner]).unwrap());
+    }
+}
+
+#[test]
+fn direct_and_forwarded_recipients_do_not_end_each_others_wait() {
+    use crate::tests::call;
+    use serde_json::json;
+    for (service, address) in [
+        ("DUCK", "owner@qq.com"),
+        (crate::storage::NETEASE, "owner@163.com"),
+    ] {
+        let (_dir, m, original) = crate::receive::tests::wait_mailbox(service);
+        let snapshot = call(&m, json!({"action":"snapshot"}));
+        let owner = snapshot["accounts"][0]["id"].as_str().unwrap();
+        let child = if service == "DUCK" {
+            original
+        } else {
+            call(
+                &m,
+                json!({"action":"saveAlias","accountId":owner,"email":"note@duck.com"}),
+            )["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let t = now() / 1000 * 1000;
+        let Reservation::Started(job) = jobs::reserve(
+            &m.db().unwrap(),
+            Work::Wait {
+                alias_id: owner.into(),
+                started_at: t,
+            },
+            &id(),
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let replies = format!(
+            "* SEARCH 54 55\r\na3 OK search\r\n{}{}",
+            delivery(
+                54,
+                &format!("note@duck.com\r\nDelivered-To: {address}"),
+                t,
+                t
+            ),
+            delivery(55, address, t, t)
+        );
+        let (session, _) = imap::tests::open_at(56, &replies);
+        let mut report = Report::default();
+        m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+            .unwrap();
+        assert_eq!(report.added, 2);
+        assert_eq!(report.wait.unwrap().matched, 1);
+        for (alias, subject) in [(owner, "GPT 55"), (child.as_str(), "GPT 54")] {
+            let list =
+                crate::receive::messages(&m.db().unwrap(), alias, "", true, true, 0, 10).unwrap();
+            assert_eq!(list["total"], 1);
+            assert_eq!(list["items"][0]["subject"], subject);
+        }
+    }
+}
+
+#[test]
+fn pop_direct_watch_skips_forwarded_unknown_and_conflicting_recipients() {
+    let (_dir, m, account, child) = setup();
+    ready(&m, &account, "IMAP");
+    let t = now();
+    let Reservation::Started(job) = jobs::reserve(
+        &m.db().unwrap(),
+        Work::Wait {
+            alias_id: account.clone(),
+            started_at: t,
+        },
+        &id(),
+        0,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    let db = m.db().unwrap();
+    let inbox = Inbox {
+        cfg: super::super::settings(&db, &account).unwrap(),
+        current: super::super::cursor(&db, &account, "INBOX")
+            .unwrap()
+            .unwrap(),
+        aliases: Arc::new(HashMap::from([
+            ("owner@qq.com".into(), account.clone()),
+            ("note@duck.com".into(), child),
+        ])),
+    };
+    drop(db);
+    let watch = Watch::new(&m, &job, job.wait().unwrap(), &inbox);
+    for to in [
+        "note@duck.com",
+        "gone@duck.com",
+        "note@duck.com, gone@duck.com",
+    ] {
+        let (header, _) = message(t, &format!("owner@qq.com\r\nX-Original-To: {to}"));
+        let parsed = imap::mime::metadata(header.as_bytes(), None, 0);
+        assert!(watch.target(&parsed).is_none());
+    }
+    let (header, raw) = message(t, "owner@qq.com");
+    let direct = format!(
+        "+OK 1 100\r\n+OK 1 q1\r\n+OK\r\n{header}.\r\n+OK 1 {}\r\n+OK\r\n{raw}.\r\n+OK\r\n",
+        raw.len()
+    );
+    let hit = watch
+        .probe(&mut client(&direct), &mut HashSet::new())
+        .unwrap();
+    assert_eq!(hit, Some((account, true)));
+}
+
+#[test]
 fn qq_delivery_orders_by_receipt_and_keeps_original_date_in_detail() {
     let (_dir, m, alias) = crate::receive::tests::wait_mailbox("DUCK");
     let work = Work::Receive {

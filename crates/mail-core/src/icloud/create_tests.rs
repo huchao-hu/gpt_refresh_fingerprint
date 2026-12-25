@@ -1,0 +1,190 @@
+use super::protocol::{Reply, Session, Transport};
+use super::*;
+use crate::{
+    jobs::{reserve, Report, Reservation, Work},
+    tests::{call, setup},
+};
+use reqwest::{blocking::Request, header::HeaderMap};
+use std::cell::RefCell;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Confirmation {
+    Http(u16),
+    Disconnected,
+    Empty,
+    Errors,
+    NestedFailure,
+    Mismatch,
+}
+use Confirmation::*;
+
+struct Mock {
+    confirmation: Confirmation,
+    found: bool,
+    paths: RefCell<Vec<String>>,
+}
+
+impl Transport for Mock {
+    fn send(&self, req: Request) -> Result<Reply> {
+        let path = req.url().path();
+        self.paths
+            .borrow_mut()
+            .push(format!("{} {path}", req.method()));
+        if path.contains("email/private") {
+            assert_eq!(req.headers()["x-apple-api-key"], "fixture")
+        }
+        let body =
+            || serde_json::from_slice::<Value>(req.body().unwrap().as_bytes().unwrap()).unwrap();
+        let mut status = 200;
+        let data = match path {
+            "/account/manage/gs/ws/token" => json!({}),
+            "/account/manage" => json!({"apiKey":"fixture"}),
+            "/account/manage/email/private/add" => {
+                assert_eq!(body(), json!({}));
+                json!({"privateEmail":{"emailAddress":"New@iCloud.com"}})
+            }
+            "/account/manage/email/private/add/complete" => {
+                assert_eq!(
+                    body(),
+                    json!({"emailAddress":"new@icloud.com","label":"测试 1","note":""})
+                );
+                match self.confirmation {
+                    Disconnected => return Err("模拟提交后断线".into()),
+                    Empty => json!({}),
+                    Errors => json!({"errors":["invalid"]}),
+                    NestedFailure => json!({"privateEmail":{"success":false}}),
+                    Mismatch => json!({"emailAddress":"other@icloud.com"}),
+                    Http(code) => {
+                        status = code;
+                        json!({"id":"new-id","emailAddress":"new@icloud.com"})
+                    }
+                }
+            }
+            "/account/manage/email/private" => {
+                let mut rows = vec![json!({"emailAddress":"unrelated@icloud.com"})];
+                if self.found {
+                    rows.push(json!({"emailAddress":"NEW@icloud.com","id":"new-id"}))
+                }
+                json!({"privateEmailList":rows,"inactivePrivateEmailList":[]})
+            }
+            _ => panic!("unexpected request {path}"),
+        };
+        Ok(Reply {
+            status,
+            headers: HeaderMap::new(),
+            data: serde_json::to_vec(&data).unwrap(),
+        })
+    }
+}
+
+#[test]
+fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
+    for (confirmation, found, expected) in [
+        (Http(200), false, "SUCCEEDED"),
+        (Disconnected, true, "SUCCEEDED"),
+        (Disconnected, false, "UNKNOWN"),
+        (Empty, false, "UNKNOWN"),
+        (Empty, true, "SUCCEEDED"),
+        (Mismatch, false, "UNKNOWN"),
+        (Errors, false, "FAILED"),
+        (NestedFailure, false, "FAILED"),
+        (Http(503), false, "UNKNOWN"),
+        (Http(401), false, "FAILED"),
+        (Http(429), false, "FAILED"),
+    ] {
+        let (_dir, m, _, _) = setup();
+        let a = call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","email":"owner@icloud.com"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target = owner(&m.db().unwrap(), &a).unwrap();
+        m.save_cloud_session(&target, Some(&Session::default()), &|| false)
+            .unwrap();
+        let successful = expected == "SUCCEEDED";
+        let work = Work::Create {
+            account_id: a.clone(),
+            label: if successful {
+                "测试 1".into()
+            } else {
+                "测试".into()
+            },
+            count: if successful { 1 } else { 3 },
+        };
+        let Reservation::Started(job) = reserve(
+            &m.db().unwrap(),
+            work,
+            "create-fixture",
+            if found { now() } else { 0 },
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let mock = Mock {
+            confirmation,
+            found,
+            paths: RefCell::new(Vec::new()),
+        };
+        let mut report = Report::default();
+        let result = m.cloud_batch_with(&job, &mut report, &mock);
+        assert_eq!(result.is_ok(), successful, "{confirmation:?} {result:?}");
+        m.finish(&job, report, result).unwrap();
+        let mut paths = vec![
+            "GET /account/manage/gs/ws/token",
+            "GET /account/manage",
+            "POST /account/manage/email/private/add",
+            "PUT /account/manage/email/private/add/complete",
+        ];
+        if matches!(confirmation, Disconnected | Empty | Mismatch | Http(503)) {
+            paths.push("GET /account/manage/email/private");
+        }
+        assert_eq!(*mock.paths.borrow(), paths);
+        let state = call(&m, json!({"action":"snapshot"}));
+        assert_eq!(state["jobs"][0]["state"], expected);
+        if !successful {
+            let detail = call(&m, json!({"action":"jobDetail","jobId":job.id}));
+            assert_eq!(detail["items"][1]["state"], "NOT_SENT");
+            assert_eq!(detail["items"][2]["state"], "NOT_SENT");
+            if expected == "UNKNOWN" {
+                assert_eq!(detail["items"][0]["email"], "new@icloud.com");
+                assert!(!detail["items"][0]["error"].as_str().unwrap().is_empty());
+            }
+        }
+        let db = m.db().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT last_pull_at FROM mail_auth WHERE account_id=? AND channel='SERVICE'",
+                [&a],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM mail_alias WHERE account_id=?",
+                [&a],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            i64::from(successful)
+        );
+        if successful {
+            assert!(db.prepare("SELECT 1 FROM mail_address d JOIN mail_alias a ON a.id=d.id WHERE a.account_id=? AND d.label='测试 1' AND a.remote_id='new-id' AND d.email='new@icloud.com'").unwrap().exists([&a]).unwrap());
+        }
+        if confirmation == Http(401) {
+            assert!(jobs_reauth(&db, &a));
+        }
+    }
+}
+
+fn jobs_reauth(db: &Connection, a: &str) -> bool {
+    db.prepare(
+        "SELECT 1 FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND status='REAUTH'",
+    )
+    .unwrap()
+    .exists([a])
+    .unwrap()
+}

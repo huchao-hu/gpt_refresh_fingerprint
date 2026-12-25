@@ -28,6 +28,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct Fetched {
     pub recipients: Vec<String>,
+    pub duck_relay: bool,
     pub subject: String,
     pub sender: String,
     pub received_at: i64,
@@ -306,7 +307,7 @@ impl<S: Read + Write> Session<S> {
     pub fn fetch_matching(
         &mut self,
         uid: u32,
-        wants_body: impl FnOnce(&[String]) -> bool,
+        wants_body: impl FnOnce(&Fetched) -> bool,
         consume: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<Option<Fetched>, String> {
         if uid == 0 || uid >= self.next_uid {
@@ -331,7 +332,7 @@ impl<S: Read + Write> Session<S> {
         let date = row.internal_date().map(|v| v.timestamp_millis());
         let mut mail = mime::metadata(row.header().ok_or(READ_ERROR)?, date, size);
         drop(meta);
-        if !wants_body(&mail.recipients) || size as usize > MAX_BYTES {
+        if !wants_body(&mail) || size as usize > MAX_BYTES {
             return Ok(Some(mail));
         }
 

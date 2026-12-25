@@ -97,13 +97,7 @@ pub(crate) struct Report {
 }
 
 pub fn ready(db: &Connection, account: &str, channel: &str) -> Result<()> {
-    let service = storage::active(db, account)?;
-    if channel == "SERVICE" && service == storage::NETEASE {
-        return Err("网易 163 直接使用主邮箱地址，无需创建隐私邮箱".into());
-    }
-    if channel == "SERVICE" && service != "DUCK" {
-        return Err("此服务商暂不支持远程创建，请添加已有地址".into());
-    }
+    storage::active(db, account)?;
     let ok:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM mail_auth WHERE account_id=?1 AND channel=?2 AND status='READY')",params![account,channel],|r|r.get(0))?;
     if !ok {
         return Err("请先在主邮箱管理中完成相应授权".into());

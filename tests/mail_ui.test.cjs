@@ -56,6 +56,13 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       this.writes = (this.writes || 0) + 1;
       this.html = markup;
       for (const [, id] of markup.matchAll(/\bid="([\w-]+)"/g)) dom.set(id, new Element(id));
+      for (const [, id, options] of markup.matchAll(/<select id="([\w-]+)"[^>]*>(.*?)<\/select>/gs)) {
+        const option = options.match(/value="([^"]*)" selected/) || options.match(/value="([^"]*)"/);
+        if (option) dom.get(id).value = option[1];
+      }
+      for (const [, id, value] of markup.matchAll(/<input id="([\w-]+)" value="(\d+)"[^>]*type="number"/g)) {
+        dom.get(id).valueAsNumber = Number(value);
+      }
     }
     get innerHTML() {
       return this.html;
@@ -75,6 +82,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     querySelector(selector) {
       if (selector === '[data-mail="saveMain"]') return dom.get("saveMain");
       if (selector === '[data-mail="saveSchedule"]') return dom.get("saveSchedule");
+      if (selector === '[data-mail="create"]') return dom.get("create");
       return null;
     }
     checkValidity() {
@@ -98,6 +106,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
   dom.set(root.id, root);
   dom.set("saveMain", new Element("saveMain"));
   dom.set("saveSchedule", new Element("saveSchedule"));
+  dom.set("create", new Element("create"));
   const store = {
     accounts: [account],
     aliases,
@@ -184,6 +193,10 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
   };
   return {
     api: page.window.MailUI,
+    async openInbox(options) {
+      await page.window.MailUI.open(options);
+      await click("inbox");
+    },
     timers,
     advance(ms) {
       now += ms;
@@ -197,6 +210,9 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     listeners,
     calls,
     click,
+    pickAlias: (aliasPick, checked) => root.events.get("change")({
+      target: { dataset: { aliasPick }, checked, hasAttribute: attr => attr === "data-alias-pick" },
+    }),
     change: id => root.events.get("change")({ target: { ...el(id), hasAttribute: () => false } }),
     input: (id, value) => root.events.get("input")({ target: { id, value, checked: value } }),
     provider: value => root.events.get("change")({ target: { name: "mailProvider", value, hasAttribute: () => false } }),
@@ -214,10 +230,95 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
   };
 }
 
+test("每次进入默认先显示主邮箱，只查本机快照；查看地址后按主邮箱筛选", async () => {
+  const view = fixture({ data: {
+    accounts: [account, { ...account, id: "other", email: "other@example.test" }],
+    aliases: [aliases[0], { ...aliases[1], accountId: "other" }],
+  } });
+  for (let i = 0; i < 2; i++) {
+    view.calls.length = 0;
+    await view.api.open();
+    assert.deepEqual(view.calls, [{ action: "snapshot" }]);
+    assert.match(view.body(), /data-mail="masters" class="current"[\s\S]*主邮箱[\s\S]*data-mail="inbox"[\s\S]*隐私邮箱/);
+    assert.match(view.body(), /data-mail="of:other"/);
+    await view.click("of:other");
+    assert.match(view.body(), /second@example\.test/);
+    assert.doesNotMatch(view.body(), /first@example\.test/);
+    assert.equal(view.calls.at(-1).aliasId, "alias-b");
+    view.api.close();
+  }
+});
+
+test("清除筛选重读本机快照、未读数及首页，选中同一地址也清空两侧查询、勾选和旧收件提示", async () => {
+  const view = fixture({ handle: {
+    messages: () => ({ total: 73, items: [message] }),
+  } });
+  await view.api.open();
+  await view.click("of:owner");
+  view.input("aliasQuery", "first");
+  view.input("mailQuery", "报价");
+  view.input("mailGptOnly", true);
+  view.input("mailUnread", true);
+  await view.flushSearch();
+  await view.click("nextPage");
+  await view.flushSearch();
+  view.store.jobs = [{ id: "old", kind: "RECEIVE", accountId: account.id, state: "FAILED", summary: "测试收件失败" }];
+  await view.api.refresh();
+  assert.match(view.body(), /测试收件失败/);
+  view.el("mailPickAll").checked = true;
+  view.change("mailPickAll");
+  view.input("aliasQuery", "second");
+  view.el("aliasList").scrollTop = 175;
+  view.el("letters").scrollTop = 150;
+  view.calls.length = 0;
+  await view.click("clearFilters");
+  await view.flushSearch();
+  assert.deepEqual(view.calls, [
+    { action: "snapshot" }, { action: "unreadCounts", aliasIds: ["alias-a", "alias-b"] },
+    { action: "messages", aliasId: "alias-a", query: "", unreadOnly: false, gptOnly: false, offset: 0, limit: 50 },
+  ]);
+  assert.equal(view.el("aliasList").scrollTop, 0);
+  assert.equal(view.el("letters").scrollTop, 0);
+  assert.doesNotMatch(view.body() + view.el("mailSelection").html, /测试收件失败|value="报价"|value="first"|已选 1 封|clearFilters/);
+  view.api.close();
+});
+
+test("清除筛选丢弃迟到的收件提示、列表和正文，保留正在等待的新任务", async () => {
+  let finishReceipt, finishList, finishDetail;
+  const view = fixture({ handle: {
+    jobDetail: () => new Promise(done => { finishReceipt = done; }),
+    messages: r => r.query && !finishList ? new Promise(done => { finishList = done; }) : { total: 1, items: [{ ...message, readAt: 1 }] },
+    detail: () => new Promise(done => { finishDetail = done; }),
+  } });
+  await view.openInbox();
+  view.store.jobs = [{ id: "old", kind: "RECEIVE", accountId: account.id, state: "SUCCEEDED" }];
+  await view.api.refresh();
+  view.input("mailQuery", "旧");
+  const search = view.flushSearch();
+  await tick();
+  await view.click("clearFilters");
+  finishReceipt({ count: 12, added: 12 });
+  finishList({ total: 1, items: [{ ...message, subject: "旧主题" }] });
+  await search;
+  await tick();
+  assert.doesNotMatch(view.body() + view.letters(), /新增 12 封|旧主题/);
+  assert.equal(view.calls.filter(r => r.action === "jobDetail").length, 1);
+  const read = view.click("read:0");
+  view.store.jobs = [{ id: "live", kind: "RECEIVE", accountId: account.id, aliasId: "alias-a",
+    state: "RUNNING", wait: { deadline: Date.now() + 60000, mode: "PUSH" } }];
+  await view.click("clearFilters");
+  finishDetail({ body: "旧正文" });
+  await read;
+  assert.doesNotMatch(view.body(), /旧正文/);
+  assert.match(view.body(), /正在等待新邮件/);
+  assert.ok(!view.calls.some(r => ["cancel", "receive", "waitForMail"].includes(r.action)));
+  view.api.close();
+});
+
 test("进入、刷新、任务通知只加载本机资料，离开释放监听与正文", async () => {
   const view = fixture();
   assert.equal(view.calls.length, 0);
-  await view.api.open();
+  await view.openInbox();
   assert.equal(view.listeners.size, 1);
   assert.match(view.body(), /first@example.test/);
   assert.match(view.body(), /Duck 隐私邮箱/);
@@ -247,7 +348,7 @@ test("进入、刷新、任务通知只加载本机资料，离开释放监听�
 test("账号联动只认唯一的完整地址，打码不泄露地址、标签、发件人或主题", async () => {
   const view = fixture();
   const exact = { email: "FIRST@example.test", accountKey: "not-shown" };
-  await view.api.open({ accounts: [exact] });
+  await view.openInbox({ accounts: [exact] });
   assert.match(view.body(), /已匹配账号/);
   assert.doesNotMatch(view.body(), /not-shown/);
   for (const accounts of [
@@ -273,7 +374,7 @@ test("账号联动只认唯一的完整地址，打码不泄露地址、标签�
 
 test("按 GPT 账号筛选随本地快照更新，打码时清除关联条件，不主动收件", async () => {
   const view = fixture();
-  await view.api.open({ accounts: [{ email: aliases[0].email }] });
+  await view.openInbox({ accounts: [{ email: aliases[0].email }] });
   await view.click("filters");
   view.el("mailStatus").value = "normal";
   view.el("mailMatch").value = "linked";
@@ -305,7 +406,7 @@ test("邮件详情统一为北京时间，保留原始时区，跨天和负时�
       messages: () => ({ total: 1, items: [{ ...message, receivedAt }] }),
       detail: () => ({ body: "延迟投递", headers: { date } }),
     } });
-    await view.api.open();
+    await view.openInbox();
     await view.click("read:0");
     const visible = view.body().replace(/<[^>]+>/g, "");
     assert.match(visible, /北京时间/);
@@ -328,7 +429,7 @@ test("HTML 原文使用独立沙箱，可切换纯文本和按封加载外部图
     images: [{id:"0", cid:"abc", src:"data:image/png;base64,YWJj"}],
     attachments: [{id:"0",name:"logo.png",size:3}],
   }) } });
-  await view.api.open();
+  await view.openInbox();
   await view.click("read:0");
   // 先在惰性模板中设置安全原文，避免空白 iframe 挂载后再导航一次。
   assert.match(view.body(), /<template id="mailOriginalMount"><iframe id="mailOriginal"[^>]*><\/iframe><\/template>/);
@@ -362,7 +463,7 @@ test("正文、主题与附件名称仅显示为文本，另存为使用地址�
       savePart: () => ({ saved: true }),
     },
   });
-  await view.api.open();
+  await view.openInbox();
   assert.doesNotMatch(view.letters(), /<script>/);
   await view.click("read:0");
   assert.doesNotMatch(view.body(), /<img|<script>|<iframe>/);
@@ -395,7 +496,7 @@ test("切换地址或开启打码时丢弃迟到的列表和正文", async () =>
         }),
     },
   });
-  const first = view.api.open();
+  const first = view.openInbox();
   await tick();
   await view.click("alias:1");
   resolveList({ total: 1, items: [{ ...message, subject: "旧地址" }] });
@@ -416,7 +517,7 @@ test("读信完成前切换地址，旧正文不显示，原地址的未读数�
     data: { aliases: structuredClone(aliases) },
     handle: { detail: () => new Promise(done => { finish = done; }) },
   });
-  await view.api.open();
+  await view.openInbox();
   const first = view.click("read:0");
   await view.click("alias:1");
   view.store.aliases[0].unread = 0;
@@ -443,7 +544,7 @@ test("收件结束的快照返回前打码，收件按钮仍应从进行中恢�
       },
     },
   });
-  await view.api.open();
+  await view.openInbox();
   assert.match(view.body(), /正在检查/);
   job.state = "SUCCEEDED";
   view.notify("SUCCEEDED", "RECEIVE");
@@ -459,7 +560,7 @@ test("收件结束的快照返回前打码，收件按钮仍应从进行中恢�
 
 test("批量创建的每条成功通知都可见新地址，保留当前选择", async () => {
   const view = fixture({ data: { aliases: structuredClone(aliases) } });
-  await view.api.open();
+  await view.openInbox();
   await view.click("alias:1");
   view.store.aliases.unshift({ ...aliases[0], id: "new-alias", email: "created@duck.com", unread: 0 });
   view.notify("RUNNING", "CREATE_ALIAS");
@@ -483,7 +584,7 @@ test("收件已提交但任务状态仍在读取时，按钮保持忙碌并防�
       },
     },
   });
-  await view.api.open();
+  await view.openInbox();
   const pending = view.click("receive");
   await tick();
   assert.match(view.body(), /收取中/);
@@ -506,7 +607,7 @@ test("手动收取按主邮箱防重、可停止，不随地址切换自动发�
       cancel: () => ({}),
     },
   });
-  await view.api.open();
+  await view.openInbox();
   const receive = view.click("receive");
   await view.click("alias:1");
   await view.click("receive");
@@ -541,7 +642,7 @@ test("等待由事件更新，倒计时不查后台，切换地址不改目标�
       return { jobId: job.id };
     },
   } });
-  await view.api.open();
+  await view.openInbox();
   assert.match(view.body(), /等待新邮件.*收取新邮件/s);
   await view.click("waitForMail");
   const job = view.store.jobs[0];
@@ -588,7 +689,7 @@ test("等待提交期间可停止，按原编号取消，关闭面板释放定�
     waitForMail: () => new Promise(resolve => { finish = resolve; }),
     cancel: () => ({ stopping: true }),
   } });
-  await view.api.open();
+  await view.openInbox();
   const start = view.click("waitForMail");
   assert.match(view.body(), /正在连接并检查/);
   await view.click("stopReceive");
@@ -607,7 +708,7 @@ test("已有等待重新打开时恢复截止时间，超时不续期，打码�
   const job = { id:"wait-1", state:"RUNNING", accountId:account.id, kind:"RECEIVE", aliasId:"alias-a",
     wait: { mode:"PUSH", deadline:Date.now()+15500 } };
   const view = fixture({ data:{jobs:[job]} });
-  await view.api.open({privacy:true});
+  await view.openInbox({privacy:true});
   assert.doesNotMatch(view.body(),/first@example/);
   assert.match(view.el("mailCountdown").textContent,/00:1[56]/);
   view.advance(17000);
@@ -623,7 +724,7 @@ test("已有等待重新打开时恢复截止时间，超时不续期，打码�
 
 test("只读状态允许查看本地历史，拒绝收件和启用操作", async () => {
   const view = fixture({ data: { readOnly: true }, handle: { detail: () => ({ body: "测试正文" }) } });
-  await view.api.open();
+  await view.openInbox();
   assert.match(view.body(), /当前窗口只读/);
   await view.click("receive");
   await view.click("waitForMail");
@@ -645,7 +746,7 @@ test("窄窗口先选地址，折叠侧栏回到双栏，长列表只挂载当�
   }));
   const view = fixture({ data: { aliases: many } });
   view.root.clientWidth = 664;
-  await view.api.open();
+  await view.openInbox();
   assert.equal(view.calls.length, 2);
   assert.equal(view.body().match(/class="alias-row/g).length, 50);
   await view.click("aliasPage:1");
@@ -665,7 +766,7 @@ test("窄窗口从邮件返回同页地址恢复滚动，翻页后从顶部开�
   }));
   const view = fixture({ data: { aliases: many } });
   view.root.clientWidth = 664;
-  await view.api.open();
+  await view.openInbox();
   await view.click("aliasPage:1");
   view.el("aliasList").scrollTop = 1030;
   await view.click("alias:32");
@@ -679,7 +780,7 @@ test("窄窗口从邮件返回同页地址恢复滚动，翻页后从顶部开�
 
 test("双栏重复点击当前地址保留勾选、查询和滚动，独立刷新仍会查库", async () => {
   const view = fixture();
-  await view.api.open();
+  await view.openInbox();
   view.input("mailQuery", "报价");
   view.input("mailGptOnly", true);
   await view.flushSearch();
@@ -699,7 +800,7 @@ test("双栏重复点击当前地址保留勾选、查询和滚动，独立刷�
 
 test("地址联想只提交最后一个词，关闭和打码丢弃未执行的搜索", async () => {
   const view = fixture();
-  await view.api.open();
+  await view.openInbox();
   view.calls.length = 0;
   for (const term of ["se", "sec", "second@"]) view.input("aliasQuery", term);
   assert.equal(view.calls.length, 0);
@@ -725,7 +826,7 @@ test("切换时上一请求尚未结束，合并中间选择且最终地址不�
     messages: ({ aliasId }) => aliasId === "a1" ? new Promise(done => { finish = done; })
       : { total: 1, items: [{ ...message, subject: "目标 " + aliasId }] },
   } });
-  await view.api.open();
+  await view.openInbox();
   view.calls.length = 0;
   const first = view.click("alias:1");
   for (let i = 2; i < 8; i++) await view.click("alias:" + i);
@@ -744,7 +845,7 @@ test("详情返回保留滚动并复查，未变的同页邮件只绘制一次�
     detail: () => ({ body: "邮件" }),
     messages: () => ({ total: 1, items: [{ ...message, readAt: 1, subject }] }),
   } });
-  await view.api.open();
+  await view.openInbox();
   view.el("letters").scrollTop = 320;
   await view.click("read:0");
   await view.click("backInbox");
@@ -762,7 +863,7 @@ test("详情返回保留滚动并复查，未变的同页邮件只绘制一次�
 
 test("无关收件通知不重查当前页，任务摘要变化仍更新，合并通知覆盖所有相关主邮箱", async () => {
   const view = fixture();
-  await view.api.open();
+  await view.openInbox();
   await view.click("jobs");
   const writes = view.el("mailDialog").writes;
   const emit = accountId => view.listeners.forEach(fn => fn({ payload: {
@@ -785,7 +886,7 @@ test("无关收件通知不重查当前页，任务摘要变化仍更新，合�
 
 test("等待用户输完查询时，任务进度和其它主邮箱收件不能提前提交查询", async () => {
   const view = fixture();
-  await view.api.open();
+  await view.openInbox();
   view.calls.length = 0;
   view.input("mailQuery", "设计");
   view.notify("RUNNING", "RECEIVE");
@@ -804,7 +905,7 @@ test("同页其他主邮箱有新信只更新角标，不查询当前地址，�
     accounts: [account, { ...account, id: "other", email: "other@example.test" }],
     aliases: [aliases[0], { ...aliases[1], accountId: "other", unread: 0 }],
   } });
-  await view.api.open();
+  await view.openInbox();
   view.calls.length = 0;
   view.store.aliases[1].unread = 7;
   const emit = () => view.listeners.forEach(fn => fn({ payload: {
@@ -826,7 +927,7 @@ test("任务通知合并读取摘要，手动刷新保留完整范围，跨页�
     ...aliases[0], id: "a" + i, email: "alias" + i + "@example.test",
   }));
   const view = fixture({ data: { aliases: many } });
-  await view.api.open();
+  await view.openInbox();
   view.calls.length = 0;
   for (let i = 0; i < 12; i++) view.notify("RUNNING", "RECEIVE");
   await tick();
@@ -855,7 +956,7 @@ test("同一时间只发起一次快照，期间的变化合并到下一次刷�
       },
     },
   });
-  await view.api.open();
+  await view.openInbox();
   view.notify("RUNNING", "RECEIVE");
   await tick();
   const updates = Array.from({ length: 8 }, () => view.api.refresh());
@@ -1003,6 +1104,7 @@ test("导入期间切换打码，提交完成后仍更新本地地址，保持�
   assert.equal(view.el("mailDialog").open,false);
   assert.doesNotMatch(view.body(),/fresh@duck.com/);
   view.api.context({privacy:false});
+  await view.click("inbox");
   assert.match(view.body(),/fresh@duck.com/);
   assert.equal(view.calls.filter(r => r.action==="importApply").length,1);
   view.api.close();
@@ -1259,7 +1361,7 @@ test("编辑隐私地址原样提交所属主邮箱和版本号，冲突时保�
       },
     },
   });
-  await view.api.open();
+  await view.openInbox();
   await view.click("editAlias");
   view.el("mailLabel").value = "新标签";
   view.el("mailActive").checked = false;
@@ -1302,7 +1404,7 @@ for (const service of ["DUCK", "ICLOUD", "NETEASE163"]) {
         detail: () => ({ body: "本地正文" }),
       },
     });
-    await view.api.open();
+    await view.openInbox();
     assert.match(view.body(), /mailQuery[\s\S]*mailGptOnly[\s\S]*mailUnread/);
     view.input("mailQuery", "  项目  ");
     view.input("mailGptOnly", true);
@@ -1339,18 +1441,19 @@ for (const service of ["DUCK", "ICLOUD", "NETEASE163"]) {
   });
 }
 
-test("163 只展示自身地址，管理和收件共用主邮箱，打码隐藏关联", async () => {
+test("163 直收与 Duck 共用主邮箱，打码隐藏关联", async () => {
   const view = fixture({
     data: { accounts: [netease], aliases: [ownAddress] },
     handle: { saveAccount: () => ({ id: netease.id }), receive: () => ({ jobId: "task" }) },
   });
-  await view.api.open({ accounts: [{ email: "STUDIO@163.COM" }] });
+  await view.openInbox({ accounts: [{ email: "STUDIO@163.COM" }] });
   assert.match(view.body(), /网易 163 · 主邮箱直收/);
   assert.match(view.body(), /已匹配账号/);
-  assert.doesNotMatch(view.body(), /创建隐私邮箱|转发至|编辑隐私地址/);
+  assert.doesNotMatch(view.body(), /转发至|编辑隐私地址/);
   await view.click("manage:n163");
   assert.match(view.el("mailDialog").html, /主邮箱本身/);
-  assert.doesNotMatch(view.el("mailDialog").html, /mailLogin|mailFolder|别名|定时/);
+  assert.doesNotMatch(view.el("mailDialog").html, /mailLogin|mailFolder/);
+  assert.match(view.el("mailDialog").html, /Duck 别名服务/);
   view.el("mailActive").checked = true;
   view.el("mailLabel").value = "工作邮箱";
   await view.click("saveMain");
@@ -1361,7 +1464,7 @@ test("163 只展示自身地址，管理和收件共用主邮箱，打码隐藏�
   assert.match(view.body(), /收取新邮件/);
   await view.click("masters");
   assert.match(view.body(), /默认收件箱/);
-  assert.doesNotMatch(view.body(), /别名|添加地址|定时创建|同步预览/);
+  assert.match(view.body(), /新增隐私邮箱[\s\S]+Duck 别名服务[\s\S]+定时创建/);
   await view.click("directAuth:n163");
   assert.match(view.el("mailDialog").html, /客户端授权码/);
   await view.click("close");
@@ -1467,13 +1570,13 @@ test("验证 163 只响应本次任务进度，取消后忽略迟到的验证结
   finish({ id: "discarded" });
   await adding;
   assert.equal(view.el("mailDialog").open, false);
-  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "unreadCounts", "messages", "add163", "cancel"]);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "add163", "cancel"]);
   view.api.close();
 });
 
-test("混合邮箱的地址筛选支持 163，创建地址仅列出支持别名服务的主邮箱", async () => {
+test("混合邮箱的地址筛选支持 163，未授权的 163 可添加已有 Duck 地址", async () => {
   const view = fixture({ data: { accounts: [account, netease], aliases: [ownAddress, ...aliases] } });
-  await view.api.open();
+  await view.openInbox();
   await view.click("filters");
   assert.match(view.el("mailDialog").html, /NETEASE163/);
   view.el("mailService").value = "NETEASE163";
@@ -1482,12 +1585,12 @@ test("混合邮箱的地址筛选支持 163，创建地址仅列出支持别名�
   assert.match(view.body(), /共 1 个地址/);
   assert.doesNotMatch(view.body(), /example.test/);
   await view.click("newAlias");
-  assert.doesNotMatch(view.el("mailDialog").html, /studio@163.com/);
+  assert.match(view.el("mailDialog").html, /studio@163.com/);
   assert.match(view.el("mailDialog").html, /owner@example.test/);
   view.api.close();
 });
 
-test("从已移除的 163 地址恢复时仅提交主邮箱的同一份记录", async () => {
+test("已移除的 163 直收地址只能通过主邮箱管理恢复", async () => {
   const view = fixture({
     data: { accounts: [{ ...netease, deletedAt: 10 }], aliases: [{ ...ownAddress, deletedAt: 10 }] },
     handle: {
@@ -1498,14 +1601,18 @@ test("从已移除的 163 地址恢复时仅提交主邮箱的同一份记录", 
       },
     },
   });
-  await view.api.open();
+  await view.openInbox();
   await view.click("filters");
   view.el("mailStatus").value = "removed";
   await view.click("applyFilters");
-  assert.match(view.body(), /恢复主邮箱/);
-  await view.click("restore163");
-  assert.match(view.el("mailDialog").html, /同时恢复/);
-  await view.click("confirmRestore163");
+  assert.match(view.body(), /批量管理中恢复主邮箱/);
+  assert.doesNotMatch(view.body(), /id="mailSelection"|data-mail="deleteMail:|data-pick="/);
+  assert.doesNotMatch(view.body(), /data-mail="(restoreAlias|restore163)|data-alias-pick="n163"/);
+  await view.click("restoreAlias:0");
+  assert.equal(view.calls.some(r => r.action === "change"), false);
+  await view.click("bulk");
+  assert.match(view.el("mailDialog").html, /data-mail="restoreMain:0"/);
+  await view.click("restoreMain:0");
   assert.deepEqual(view.calls.filter(v => v.action === "change"), [
     { action: "change", operation: "restore", items: [{ id: netease.id, revision: netease.revision }] },
   ]);
@@ -1521,7 +1628,7 @@ test("本地多选不打开邮件，取消、切换筛选和单删不误删其�
     deleteMessages:req=>{assert.equal(req.aliasId,aliases[0].id);return {deleted:req.messageIds.length}},
     detail:()=>({body:"测试",headers:{}})
   }});
-  await view.api.open();
+  await view.openInbox();
   assert.match(view.el("mailSelection").html,/全选本页/);
   view.el("mailPickAll").checked=true;
   view.change("mailPickAll");
@@ -1554,7 +1661,7 @@ test("打码和只读窗口隐藏邮件删除，失败后保持列表且不重�
       messages:()=>({total:1,items:[message]}),
       deleteMessages:()=>{throw Error("写入失败")}
     }});
-    await view.api.open({privacy:mode==="mask"});
+    await view.openInbox({privacy:mode==="mask"});
     if(mode!=="failure")assert.doesNotMatch(view.body(),/data-mail="deleteOne:|mailPickAll/);
     else{
       await view.click("deleteOne:0");await view.click("confirmMailDelete");
@@ -1686,5 +1793,441 @@ test("iCloud 手动拉取失败保留会话，手动重试不带凭据，Apple �
   assert.ok(calls.every(c=>Object.keys(c).sort().join(",")==="accountId,action,requestId"));
   assert.notEqual(calls[0].requestId, calls[1].requestId);
   assert.ok(!view.calls.some(c => c.action === "syncApply" || c.action === "icloudLogin"));
+  view.api.close();
+});
+
+test("QQ 直收支持收取、等待、GPT 匹配，与 Duck 授权和子地址独立", async () => {
+  const qq = { ...account, email: "studio@qq.com", serviceStatus: "PENDING" };
+  const direct = { ...qq, accountId: qq.id };
+  const view = fixture({
+    data: { accounts: [qq], aliases: [direct, ...aliases] },
+    handle: { receive: () => ({}), waitForMail: () => ({}) },
+  });
+  await view.api.open({ accounts: [qq] });
+  assert.match(view.body(), /3 个[\s\S]*查看地址/);
+  await view.click("of:owner");
+  assert.match(view.body(), /QQ · 主邮箱直收[\s\S]*已匹配账号/);
+  assert.doesNotMatch(view.body(), /编辑隐私地址/);
+  for (const action of ["receive", "waitForMail"]) {
+    await view.click(action);
+    assert.equal(view.calls.find(r => r.action === action)?.aliasId, qq.id);
+  }
+  await view.click("alias:1");
+  assert.match(view.body(), /Duck · 转发至 studio@qq\.com/);
+  view.api.context({ privacy: true, accounts: [qq] });
+  assert.doesNotMatch(view.body(), /studio@|开发|first@example|已匹配账号/);
+  view.api.close();
+});
+
+test("网易 163 的 Duck 授权与 IMAP 分开，子地址等待不出现 QQ 补收说明", async () => {
+  const view = fixture({
+    data: { accounts: [netease], aliases: [ownAddress, { ...aliases[0], accountId: netease.id }] },
+    handle: { authorize: () => ({ message: "配置成功" }) },
+  });
+  await view.api.open();
+  assert.match(view.body(), /data-mail="service:n163"/);
+  await view.click("service:n163");
+  assert.match(view.el("mailDialog").html, /Duck 授权令牌/);
+  assert.doesNotMatch(view.el("mailDialog").html, /客户端授权码/);
+  view.el("mailSecret").value = "test-only";
+  await view.click("verify");
+  assert.deepEqual(view.calls.find(r => r.action === "authorize"),
+    { action: "authorize", accountId: "n163", channel: "SERVICE", secret: "test-only" });
+  await view.click("close");
+  await view.click("of:n163");
+  await view.click("alias:1");
+  view.store.jobs = [{ id: "wait", kind: "RECEIVE", accountId: netease.id, aliasId: aliases[0].id,
+    state: "RUNNING", wait: { deadline: Date.now() + 60000, mode: "PUSH" } }];
+  await view.api.refresh();
+  assert.match(view.body(), /Duck · 转发至 studio@163\.com[\s\S]+正在等待新邮件/);
+  assert.doesNotMatch(view.body(), /POP3/);
+  view.api.close();
+});
+
+const cloudOwner = { ...account, id: "apple", email: "test@icloud.com", service: "ICLOUD" };
+const allProviders = [account, netease, cloudOwner];
+for (const master of allProviders) {
+  test(master.service + " 未授权也可以添加已有隐私邮箱，主邮箱和模式正确预选", async () => {
+    const view = fixture({
+      data: { accounts: allProviders.map(m => ({ ...m, serviceStatus: "PENDING" })),
+        aliases: [], capabilities: { icloud: true, sync: true, duck: true } },
+      handle: { saveAlias: r => {
+        view.store.aliases = [{ ...aliases[0], accountId: r.accountId, email: r.email }];
+        return { id: aliases[0].id };
+      } },
+    });
+    await view.api.open();
+    assert.ok(view.body().includes('data-mail="newAlias:' + master.id + '"'));
+    await view.click("newAlias:" + master.id);
+    assert.match(view.el("mailDialog").html, /创建新地址[\s\S]*添加已有地址/);
+    assert.equal(view.el("mailOwner").value, master.id);
+    assert.equal(view.el("create").disabled, true);
+    const cloud = master.service === "ICLOUD";
+    assert.match(view.el("mailCreateNote").html, cloud ? /cloudLogin:apple/ : /Duck/);
+    await view.click("aliasMode:existing");
+    assert.equal(view.el("mailAmount").hidden, true);
+    assert.equal(view.el("create").disabled, false);
+    const email = cloud ? "test1@icloud.com" : "sample@duck.com";
+    view.el("mailEmail").value = email;
+    view.el("mailLabel").value = " 开发 ";
+    await view.click("create");
+    assert.deepEqual(view.calls.find(r => r.action === "saveAlias"),
+      { action: "saveAlias", accountId: master.id, email, label: "开发" });
+    assert.ok(!view.calls.some(r => ["receive", "syncPreview", "create"].includes(r.action)));
+    view.api.close();
+  });
+
+  test(master.service + " 授权后支持批量创建 1 至 100 个及保存定时计划，不自动拉取", async () => {
+    const view = fixture({
+      data: { accounts: [{ ...master, serviceStatus: "READY" }], aliases: [],
+        capabilities: { icloud: true, sync: true, duck: true } },
+      handle: { create: () => ({ jobId: "created" }), schedulePreview: () => ({ times: [10,20,30] }),
+        saveSchedule: () => ({}) },
+    });
+    await view.api.open();
+    const cloud = master.service === "ICLOUD";
+    if (cloud) assert.match(view.body(), /cloudLogin:apple[\s\S]+sync:apple/);
+    assert.ok(view.body().includes('data-mail="schedule:' + master.id + '"'));
+    await view.click("newAlias:" + master.id);
+    assert.match(view.el("mailCreateNote").html, cloud ? /iCloud/ : /Duck/);
+    assert.equal(view.el("mailCountInput").valueAsNumber, 1);
+    for (const n of [0, 101, 1.5, 1, 100]) {
+      view.el("mailCountInput").valueAsNumber = n;
+      view.input("mailCountInput", String(n));
+      assert.equal(view.el("create").disabled, ![1, 100].includes(n));
+    }
+    view.el("mailLabel").value = "旅行";
+    await view.click("create");
+    assert.deepEqual(view.calls.find(r => r.action === "create"),
+      { action: "create", accountId: master.id, label: "旅行", count: 100, requestId: "test-request-id" });
+    await view.click("close");
+    await view.click("schedule:" + master.id);
+    assert.match(view.el("mailDialog").html, cloud ? /iCloud/ : /Duck 别名服务/);
+    await view.flushSearch();
+    await view.click("saveSchedule");
+    assert.deepEqual(view.calls.find(r => r.action === "saveSchedule"),
+      { action: "saveSchedule", accountId: master.id, cron: "0 0 9 * * *", zone: "Asia/Shanghai",
+        count: 1, revision: 0, enabled: true });
+    assert.ok(!view.calls.some(r => ["syncPreview", "authorize", "icloudLogin", "receive"].includes(r.action)));
+    view.api.close();
+  });
+}
+
+test("服务筛选区分 QQ 直收和转发至 QQ、163 的 Duck 地址", async () => {
+  const qq = { ...account, accountId: account.id, direct: true };
+  const view = fixture({ data: { accounts: [account, netease],
+    aliases: [qq, ownAddress, aliases[0], { ...aliases[1], accountId: netease.id }] } });
+  await view.openInbox();
+  await view.click("filters");
+  assert.match(view.el("mailDialog").html, /QQ（主邮箱本身）/);
+  view.el("mailService").value = "DUCK";
+  await view.click("applyFilters");
+  assert.match(view.body(), /共 2 个地址/);
+  await view.click("filters");
+  view.el("mailService").value = "QQ";
+  await view.click("applyFilters");
+  assert.match(view.body(), /共 1 个地址[\s\S]*QQ · 主邮箱直收/);
+  view.api.close();
+});
+
+test("已有地址不能重复登记直收地址或重新导入已移除地址，切换方式保留输入", async () => {
+  const view = fixture({ data: { aliases: [{ ...account, accountId: account.id }, { ...aliases[0], deletedAt: 10 }] } });
+  await view.api.open();
+  await view.click("newAlias:owner");
+  await view.click("aliasMode:existing");
+  view.el("mailEmail").value = account.email.toUpperCase();
+  await view.click("aliasMode:create");
+  assert.equal(view.el("mailExisting").hidden, true);
+  await view.click("aliasMode:existing");
+  assert.equal(view.el("mailEmail").value, account.email.toUpperCase());
+  await view.click("create");
+  assert.match(view.el("mailError").html, /直收/);
+  view.el("mailEmail").value = aliases[0].email;
+  await view.click("create");
+  assert.match(view.el("mailError").html, /已移除.*恢复/);
+  assert.equal(view.calls.some(r => r.action === "saveAlias"), false);
+  view.api.close();
+});
+
+test("iCloud 会话过期后可暂停旧计划，不能在未登录时启用计划", async () => {
+  const schedule = { revision: 8, enabled: true, cron: "0 0 9 * * *", zone: "Asia/Shanghai", count: 2 };
+  const view = fixture({
+    data: { accounts: [{ ...cloudOwner, schedule, serviceStatus: "REAUTH" }], capabilities: { sync: true, icloud: true } },
+    handle: { schedulePreview: () => ({ times: [10, 20, 30] }), saveSchedule: () => ({}) },
+  });
+  await view.api.open();
+  await view.click("schedule:apple");
+  await view.flushSearch();
+  assert.match(view.el("mailPlanInfo").html, /登录/);
+  assert.equal(view.el("saveSchedule").disabled, true);
+  view.el("mailPlanSwitch").checked = false;
+  view.change("mailPlanSwitch");
+  assert.equal(view.el("saveSchedule").disabled, false);
+  await view.click("saveSchedule");
+  assert.deepEqual(view.calls.find(r => r.action === "saveSchedule"),
+    { action: "saveSchedule", accountId: cloudOwner.id, ...schedule, enabled: false });
+  view.api.close();
+});
+
+const removalPreview = ({ items }) => ({ items: items.map((r, i) => ({
+  ...r, messages: i + 3, withAttachments: i + 1, stamp: "content-" + r.id,
+})) });
+const ref = ({ id, revision }) => ({ id, revision });
+const directQQ = { ...account, accountId: account.id };
+
+test("本页勾选和移除只影响独立隐私地址，确认展示完整损失范围并原样提交内容标识", async () => {
+  const view = fixture({
+    data: { accounts: [account, netease], aliases: [directQQ, ownAddress, ...aliases] },
+    handle: {
+      aliasRemovalPreview: removalPreview,
+      removeAliases: ({ items }) => {
+        view.store.aliases = view.store.aliases.map(a =>
+          items.some(r => r.id === a.id) ? { ...a, deletedAt: 700, revision: a.revision + 1 } : a);
+        return { results: items.map(({ id }) => ({ id, state: "OK" })) };
+      },
+    },
+  });
+  await view.openInbox({ accounts: [aliases[1]] });
+  assert.match(view.body(), /data-mail="removed"/);
+  assert.doesNotMatch(view.body(), /data-mail="removeAlias:[01]"|data-alias-pick="(owner|n163)"/);
+  assert.match(view.body(), /直收主地址受保护/);
+  for (const action of ["editAlias", "removeAlias:0", "removeAlias:1", "enableAlias", "restoreAlias:0"])
+    await view.click(action);
+  assert.equal(view.el("mailDialog").open, false);
+  const counts = view.calls.length;
+  view.el("mailAliasPickAll").checked = true;
+  view.change("mailAliasPickAll");
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(2\)/);
+  assert.equal(view.calls.length, counts);
+  await view.click("changePickedAliases");
+  const preview = { action: "aliasRemovalPreview", items: aliases.map(ref) };
+  assert.deepEqual(view.calls.at(-1), preview);
+  const html = view.el("mailDialog").html;
+  assert.match(html, /永久删除 7 封本地邮件.*3 封含附件/);
+  assert.match(html, /first@example\.test.*3 封.*second@example\.test.*4 封/s);
+  assert.match(html, /内嵌图片.*附件/);
+  assert.match(html, /1 个.*GPT 账号/);
+  assert.match(html, /服务器.*另存.*转发/s);
+  assert.doesNotMatch(html, /content-alias|studio@163.com/);
+  assert.match(html, /class="dialog-foot".*取消.*confirmRemove/s);
+  await view.click("confirmRemove");
+  assert.deepEqual(view.calls.filter(r => r.action === "removeAliases"),
+    [{ action: "removeAliases", items: removalPreview(preview).items }]);
+  assert.doesNotMatch(view.body(), /first@example\.test|second@example\.test/);
+  assert.match(view.body(), /已移除 2/);
+  assert.match(view.el("mailTip").html, /已移除 2 个.*7 封/);
+  assert.equal(view.calls.some(r => r.action === "change"), false);
+  view.api.close();
+});
+
+test("切换地址页、应用筛选和清除条件重置地址选择，单条操作不捎带已勾选地址", async () => {
+  const rows = Array.from({ length: 54 }, (_, i) => ({ ...aliases[0], id: "a" + i, email: "alias" + i + "@duck.com" }));
+  const view = fixture({ data: { aliases: rows }, handle: { aliasRemovalPreview: removalPreview } });
+  await view.openInbox();
+  assert.match(view.body(), /data-mail="removeAlias:1"/);
+  view.el("mailAliasPickAll").checked = true;
+  view.change("mailAliasPickAll");
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(50\)/);
+  await view.click("aliasPage:1");
+  assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
+  view.pickAlias("a50", true);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, true);
+  await view.click("removeAlias:1");
+  assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: [ref(rows[51])] });
+  await view.click("close");
+  await view.click("changePickedAliases");
+  assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: [ref(rows[50])] });
+  await view.click("close");
+  view.input("aliasQuery", "alias5");
+  await view.flushSearch();
+  await view.click("changePickedAliases");
+  assert.equal(view.el("mailDialog").open, false);
+  view.pickAlias("a50", true);
+  await view.click("clearFilters");
+  assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
+  assert.equal(view.calls.some(r => r.action === "removeAliases"), false);
+  view.api.close();
+});
+
+test("已移除支持单条、批量恢复，跳过直收和已移除主邮箱，不读取旧邮件或自动收件", async () => {
+  const removed = aliases.map(a => ({ ...a, deletedAt: 12, revision: 9 }));
+  const view = fixture({
+    data: { accounts: [account, { ...netease, deletedAt: 15 }],
+      aliases: [directQQ, ...removed, { ...ownAddress, deletedAt: 15 },
+        { ...aliases[1], id: "orphan", email: "other@duck.com", accountId: netease.id, deletedAt: 12 }] },
+    handle: {
+      change: ({ items }) => {
+        view.store.aliases = view.store.aliases.map(a => items.some(r => r.id === a.id) ? { ...a, deletedAt: 0 } : a);
+        return { results: items.map(({ id }) => ({ id, state: "OK" })) };
+      },
+    },
+  });
+  await view.openInbox();
+  view.calls.length = 0;
+  await view.click("removed");
+  assert.match(view.body(), /恢复地址/);
+  assert.doesNotMatch(view.body(), /data-mail="restoreAlias:2"|data-alias-pick="(n163|orphan)"|历史邮件仍可查看/);
+  await view.click("restoreAlias:1");
+  assert.match(view.el("mailDialog").html, /second@example\.test/);
+  assert.doesNotMatch(view.el("mailDialog").html, /first@example\.test/);
+  await view.click("close");
+  view.el("mailAliasPickAll").checked = true;
+  view.change("mailAliasPickAll");
+  await view.click("changePickedAliases");
+  assert.match(view.el("mailDialog").html, /仅恢复 2 个隐私地址/);
+  assert.match(view.el("mailDialog").html, /已删除.*邮件.*图片.*附件.*无法找回/);
+  assert.equal(view.calls.some(r => r.action === "messages"), false);
+  await view.click("confirmRestore");
+  assert.deepEqual(view.calls.filter(r => r.action === "change"), [
+    { action: "change", operation: "restore", items: removed.map(ref) },
+  ]);
+  assert.match(view.el("mailTip").html, /已恢复 2 个.*邮件不会恢复/);
+  assert.equal(view.calls.some(r => ["receive", "waitForMail", "syncPreview", "removeAliases"].includes(r.action)), false);
+  view.api.close();
+});
+
+test("编辑页和行内移除共用预览，部分失败逐个显示，旧正文和勾选立即失效", async () => {
+  const view = fixture({
+    data: { aliases: structuredClone(aliases) },
+    handle: {
+      aliasRemovalPreview: removalPreview, detail: () => ({ body: "即将被移除的正文" }),
+      removeAliases: () => {
+        view.store.aliases[0].deletedAt = 7;
+        return { results: [{ id: "alias-a", state: "OK" },
+          { id: "alias-b", state: "FAILED", message: "邮件已变化，请重新核对 <b>" }] };
+      },
+    },
+  });
+  await view.openInbox();
+  await view.click("editAlias");
+  await view.click("removeAlias");
+  assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: [ref(aliases[0])] });
+  await view.click("close");
+  await view.click("read:0");
+  assert.match(view.body(), /即将被移除的正文/);
+  view.el("mailAliasPickAll").checked = true;
+  view.change("mailAliasPickAll");
+  await view.click("changePickedAliases");
+  await view.click("confirmRemove");
+  assert.match(view.el("mailDialog").html, /second@example\.test.*邮件已变化，请重新核对 &lt;b&gt;/s);
+  assert.doesNotMatch(view.body(), /即将被移除的正文|first@example\.test/);
+  assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
+  await view.click("close");
+  await view.click("changePickedAliases");
+  assert.equal(view.el("mailDialog").open, false);
+  assert.equal(view.calls.filter(r => r.action === "removeAliases").length, 1);
+  view.api.close();
+});
+
+test("预览迟到、打码、只读或预览与请求地址不符时不允许移除", async () => {
+  let done;
+  const view = fixture({ handle: { aliasRemovalPreview: () => new Promise(resolve => { done = resolve; }) } });
+  await view.openInbox();
+  assert.match(view.body(), /data-alias-pick=/);
+  const preview = view.click("removeAlias:1");
+  await view.click("close");
+  done(removalPreview({ items: [ref(aliases[1])] }));
+  await preview;
+  assert.equal(view.el("mailDialog").open, false);
+  const wrong = view.click("removeAlias:0");
+  done(removalPreview({ items: [ref(aliases[1])] }));
+  await wrong;
+  assert.doesNotMatch(view.el("mailDialog").html, /confirmRemove/);
+  await view.click("close");
+  const pending = view.click("removeAlias:1");
+  view.api.context({ privacy: true });
+  done(removalPreview({ items: [ref(aliases[1])] }));
+  await pending;
+  assert.doesNotMatch(view.body() + view.el("mailDialog").html, /example\.test|开发|data-alias-pick|removeAlias:|confirmRemove/);
+  assert.equal(view.calls.some(r => r.action === "removeAliases"), false);
+  view.api.close();
+  const readonly = fixture({ data: { readOnly: true } });
+  await readonly.openInbox();
+  assert.doesNotMatch(readonly.body(), /data-alias-pick|removeAlias:|mailAliasPickAll/);
+  await readonly.click("removeAlias:1");
+  assert.equal(readonly.calls.some(r => r.action === "aliasRemovalPreview"), false);
+  readonly.api.close();
+});
+
+test("iCloud 创建结果待核实时同时展示候选地址和失败详情，打码后清空", async () => {
+  const job = { id: "cloud-create", kind: "CREATE_ALIAS", state: "UNKNOWN", accountId: "apple",
+    items: [{ ordinal: 1, state: "UNKNOWN", email: "candidate@icloud.com", error: "确认失败 <核对>" }] };
+  const view = fixture({ data: { accounts: [cloudOwner], jobs: [job] } });
+  await view.api.open();
+  await view.click("jobs");
+  await view.click("job:cloud-create");
+  assert.match(view.el("mailDialog").html, /candidate@icloud.com.*确认失败 &lt;核对&gt;/s);
+  view.api.context({ privacy: true });
+  assert.doesNotMatch(view.el("mailDialog").html + view.body(), /candidate|确认失败/);
+  view.api.close();
+});
+
+test("QQ 和 163 添加时明确自动直收，iCloud 与收件授权分开提示", async () => {
+  const view = fixture();
+  await view.api.open();
+  await view.click("newMain");
+  assert.match(view.el("mailDialog").html, /自动.*直收.*Duck/);
+  view.provider("ICLOUD");
+  assert.match(view.el("mailSettings").html, /iCloud/);
+  assert.doesNotMatch(view.el("mailSettings").html, /Duck|直收/);
+  view.provider("NETEASE163");
+  assert.match(view.el("mailSettings").html, /自动.*直收/);
+  view.api.close();
+});
+
+test("快照加载中清除筛选时不恢复旧地址，窄窗口也只预读新首页", async () => {
+  let finish;
+  let count = 0;
+  const view = fixture({
+    handle: {
+      snapshot: () => {
+        const data = structuredClone(view.store);
+        if (++count === 2) return new Promise(done => { finish = () => done(data); });
+        return data;
+      },
+    },
+  });
+  view.root.clientWidth = 610;
+  await view.openInbox();
+  await view.click("alias:1");
+  await view.click("aliases");
+  view.calls.length = 0;
+  const old = view.api.refresh();
+  await tick();
+  const clearing = view.click("clearFilters");
+  view.store.aliases = [{ ...aliases[1], id: "new", email: "new@duck.com" }];
+  finish();
+  await Promise.all([old, clearing]);
+  assert.match(view.body(), /new@duck\.com/);
+  assert.doesNotMatch(view.body(), /example\.test/);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "snapshot", "unreadCounts", "messages"]);
+  assert.equal(view.calls.at(-1).aliasId, "new");
+  await view.click("alias:0");
+  assert.equal(view.calls.filter(r => r.action === "messages").length, 1);
+  view.api.close();
+});
+
+test("移除后切换打码会刷新本机数据，无旧正文、详情或错误信息泄漏", async () => {
+  let finish;
+  const view = fixture({ data: { aliases: structuredClone(aliases) }, handle: {
+    aliasRemovalPreview: removalPreview, removeAliases: () => new Promise(done => { finish = done; }),
+    detail: () => ({ body: "保密的正文" }),
+  } });
+  await view.openInbox();
+  await view.click("read:0");
+  await view.click("removeAlias:0");
+  const remove = view.click("confirmRemove");
+  await view.click("confirmRemove");
+  view.api.context({ privacy: true });
+  view.store.aliases[0].deletedAt = 1;
+  finish({ results: [{ id: "alias-a", state: "OK", message: "first@example.test" }] });
+  await remove;
+  await tick();
+  assert.equal(view.calls.filter(r => r.action === "removeAliases").length, 1);
+  assert.equal(view.el("mailDialog").open, false);
+  assert.doesNotMatch(view.body() + view.el("mailTip").html, /保密的正文|example\.test|开发/);
+  view.api.context({ privacy: false });
+  assert.doesNotMatch(view.body(), /first@example\.test|保密的正文/);
+  assert.match(view.body(), /second@example\.test/);
   view.api.close();
 });
