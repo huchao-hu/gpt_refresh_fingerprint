@@ -657,6 +657,7 @@ test("等待由事件更新，倒计时不查后台，切换地址不改目标�
   const calls = view.calls.length;
   assert.equal(view.el("mailCountdown").textContent, "01:00");
   view.advance(18000);
+  await tick();
   assert.equal(view.el("mailCountdown").textContent, "00:42");
   assert.equal(view.calls.length, calls);
   await view.click("alias:1");
@@ -1395,6 +1396,126 @@ const netease = {
   label: "工作室", initializedAt: 1700000000000, serviceStatus: "PENDING",
 };
 const ownAddress = { ...netease, accountId: netease.id, unread: 1 };
+
+function masterFixture(handle = {}) {
+  const qq = { ...account, email: "owner@qq.com", serviceStatus: "PENDING" };
+  const cloud = { ...account, service: "ICLOUD", id: "cloud", email: "registered@163.com", serviceStatus: "REAUTH" };
+  const direct = { ...cloud, email: "direct@icloud.com", accountId: cloud.id };
+  const child = { ...direct, id: "child", email: "hidden@icloud.com" };
+  return fixture({ data: {
+    accounts: [qq, netease, cloud],
+    aliases: [...aliases, { ...qq, accountId: qq.id }, ownAddress, direct, child],
+    capabilities: { duck: true, icloud: true, sync: true },
+  }, handle });
+}
+
+test("三类主卡按各自 ID 收取，进度局部更新，重复和迟到事件不改终态", async () => {
+  const view = masterFixture({ receive({ aliasId }) {
+    const job = { id: "task-" + aliasId, aliasId, accountId: aliasId, kind: "RECEIVE", state: "RUNNING" };
+    view.store.jobs.unshift(job);
+    return { jobId: job.id, joined: false };
+  } });
+  await view.api.open();
+  assert.equal(view.body().match(/收取全部新邮件/g)?.length, 3);
+  assert.match(view.body(), /1 个直收地址 · 1 个隐藏邮件地址/);
+  for (const id of ["cloud","owner","n163"]) await view.click("receiveAll:" + id);
+  await view.click("receiveAll:cloud");
+  assert.deepEqual(view.calls.filter(r => r.action === "receive").map(r => r.aliasId), ["cloud","owner","n163"]);
+  assert.equal(view.calls.some(r => /icloud/i.test(r.action)),false);
+  const size = view.calls.length;
+  const send = (n, jobId = "task-cloud") => view.listeners.forEach(fn => fn({payload: {
+    kind: "RECEIVE_PROGRESS", accountId: "cloud", jobId, sequence:n, progress: { checked:n, added:n - 1 },
+  }}));
+  send(115);
+  send(89);
+  send(200,"task-owner");
+  assert.match(view.el("mailProgress-cloud").textContent,/已检查 115 封.*新增 114 封/);
+  assert.equal(view.calls.length, size);
+  const job = view.store.jobs.find(j => j.accountId === "cloud");
+  job.state = "SUCCEEDED";
+  job.progress = { checked:125, added:123, direct:21, fallbackToDirect:3, skippedDisabled:1, skippedRemoved:1 };
+  view.listeners.forEach(fn => fn({ payload: { accountId:"cloud", jobId:job.id, kind:"RECEIVE", state:job.state }}));
+  await tick();
+  send(300);
+  assert.match(view.body(), /已检查 125 封.*新增 123 封.*直收 21 封.*3 封未匹配转发.*隐私地址 102 封/s);
+  assert.match(view.body(), /停用 1 封.*移除 1 封.*查看归档结果/s);
+  await view.click("of:cloud");
+  assert.match(view.body(), /direct@icloud.com/);
+  assert.match(view.body(), /主邮箱直收/);
+  await view.click("alias:1");
+  assert.match(view.body(), /转发至 direct@icloud.com/);
+  view.api.close();
+});
+
+test("另一窗口抢先开启等待时，主卡转到已存在的任务且不误报积压已收完", async () => {
+  const view = masterFixture({receive({aliasId}) {
+    const job = {id:"wait-earlier",accountId:aliasId,aliasId:"child",state:"RUNNING",kind:"RECEIVE",
+      wait:{mode:"PUSH",matched:0,deadline:Date.now()+60000}};
+    view.store.jobs=[job];
+    return {jobId:job.id,joined:true};
+  }});
+  await view.api.open();
+  await view.click("receiveAll:cloud");
+  assert.match(view.body(),/停止等待/);
+  assert.match(view.el("mailTip").html,/已有等待任务/);
+  Object.assign(view.store.jobs[0],{state:"SUCCEEDED",progress:{checked:2,added:1,direct:1}});
+  await view.click("reload");
+  assert.doesNotMatch(view.body(),/停止等待|已更新收件进度/);
+  assert.match(view.body(),/收取全部新邮件/);
+  view.api.close();
+});
+
+test("主卡丢失完成事件时校准任务，任务记录沿用 IMAP 收件邮箱", async () => {
+  const view = masterFixture();
+  const job = {id: "job", accountId: "cloud", aliasId: "cloud", state: "RUNNING", kind: "RECEIVE", createdAt: Date.now()};
+  view.store.jobs = [job];
+  await view.api.open();
+  const before = view.calls.length;
+  view.advance(11000);
+  await tick();
+  assert.deepEqual(view.calls.slice(before).map(r=>r.action), ["snapshot"]);
+  Object.assign(job,{state: "SUCCEEDED", progress:{checked:7,added:2,direct:1}});
+  view.advance(11000);
+  await tick();
+  assert.match(view.body(),/已检查 7 封.*新增 2 封/);
+  await view.click("jobs");
+  assert.match(view.el("mailDialog").html,/direct@icloud.com/);
+  assert.doesNotMatch(view.el("mailDialog").html,/registered@163.com/);
+  view.api.close();
+});
+
+test("主卡只停止对应等待任务，普通收件中断可从保留位置继续", async () => {
+  const view = masterFixture({ cancel({jobId}) { assert.equal(jobId,"w"); return {}; } });
+  const job = { id:"w", accountId:"cloud", aliasId:"child", state:"RUNNING", kind:"RECEIVE", wait:{mode:"PUSH"} };
+  view.store.jobs = [job];
+  await view.api.open();
+  assert.match(view.body(), /停止等待/);
+  await view.click("receiveAll:cloud");
+  assert.ok(!view.calls.some(v=>v.action==="receive"));
+  await view.click("stopReceive:cloud");
+  await view.click("stopReceive:cloud");
+  assert.equal(view.calls.filter(v=>v.action==="cancel").length,1);
+  assert.match(view.body(),/正在停止/);
+  Object.assign(job,{state:"CANCELLED"});
+  view.store.jobs.unshift({...job,id:"other",state:"PARTIAL",wait:null,progress:{checked:5,added:4,direct:2},summary:"连接中断"});
+  await view.click("reload");
+  assert.match(view.body(), /继续收件.*连接中断.*已保留/s);
+  view.api.close();
+});
+
+test("直收资料不完整需确认，不复制或匹配登录资料，主卡阻止误收",async()=>{
+  const view = masterFixture();
+  Object.assign(view.store.aliases.find(a=>a.id==="cloud"),{email:"",directIssue:"请核对 IMAP 登录邮箱"});
+  await view.api.open();
+  assert.match(view.body(),/请核对 IMAP 登录邮箱/);
+  await view.click("receiveAll:cloud");
+  await view.click("of:cloud");
+  assert.match(view.body(),/待确认收件地址/);
+  assert.doesNotMatch(view.body(),/data-mail="copy"|已匹配账号/);
+  await view.click("receive");
+  assert.ok(!view.calls.some(v=>v.action==="receive"));
+  view.api.close();
+});
 
 for (const service of ["DUCK", "ICLOUD", "NETEASE163"]) {
   test(service + " 的 GPT 快捷筛选与关键词、未读和翻页组合，切换地址清除条件", async () => {
@@ -2250,7 +2371,8 @@ test("QQ 和 163 添加时明确自动直收，iCloud 与收件授权分开提�
   assert.match(view.el("mailDialog").html, /自动.*直收.*Duck/);
   view.provider("ICLOUD");
   assert.match(view.el("mailSettings").html, /iCloud/);
-  assert.doesNotMatch(view.el("mailSettings").html, /Duck|直收/);
+  assert.match(view.el("mailSettings").html, /IMAP 登录邮箱直收.*分别授权/);
+  assert.doesNotMatch(view.el("mailSettings").html, /Duck/);
   view.provider("NETEASE163");
   assert.match(view.el("mailSettings").html, /自动.*直收/);
   view.api.close();

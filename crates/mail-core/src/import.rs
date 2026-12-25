@@ -109,6 +109,13 @@ impl Address {
         }
     }
 
+    fn login_key(&self) -> Option<String> {
+        match &self.details {
+            Details::Account { imap_login, .. } => email_key(imap_login).ok(),
+            Details::Alias { .. } => None,
+        }
+    }
+
     fn display_email(&self) -> &str {
         // Never expand an oversized invalid parent field across all of its children.
         if valid_text(&self.email, 255) {
@@ -170,14 +177,33 @@ fn collisions(file: &Package, keys: &[Result<String, &'static str>]) -> HashSet<
     let mut emails = HashMap::new();
     let mut identifiers = HashMap::new();
     let mut conflicts = HashSet::new();
+    // 同一主卡的登录邮箱与展示邮箱可相同。不同记录占用同一收件地址时双方都不写入。
+    let mut direct = HashMap::new();
+    for (i, account) in file.accounts.iter().enumerate() {
+        if account.service == "ICLOUD" {
+            if let Some(other) = account.login_key().and_then(|key| direct.insert(key, i)) {
+                conflicts.extend([i, other]);
+            }
+        }
+    }
     for (i, (r, key)) in file.rows().zip(keys).enumerate() {
         let source = sources.insert((r.kind(), &r.source_row_id), i);
         let email = key
             .as_deref()
             .map(Cow::Borrowed)
             .or_else(|_| email_key(&r.email).map(Cow::Owned))
-            .ok()
-            .and_then(|key| emails.insert(key, i));
+            .ok();
+        if let Some(&other) = email.as_deref().and_then(|key| direct.get(key)) {
+            if other != i {
+                conflicts.extend([i, other]);
+            }
+        }
+        if r.service != "ICLOUD" && !direct.is_empty() {
+            if let Some(&other) = r.login_key().and_then(|key| direct.get(&key)) {
+                conflicts.extend([i, other]);
+            }
+        }
+        let email = email.and_then(|key| emails.insert(key, i));
         let external = if r.external_id().is_empty() {
             None
         } else {
@@ -453,6 +479,11 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
         )
         .map_err(db_error)?;
     let mut lookup_stmt = db.prepare_cached(LOOKUP_SQL).map_err(db_error)?;
+    let logins = if has_local {
+        storage::ImapLogins::load(db).map_err(db_error)?
+    } else {
+        storage::ImapLogins::default()
+    };
     // 预览只需保留主邮箱编号来校验子地址。提交时才需要所有写入目标。
     let mut targets: Vec<Option<Target>> = Vec::with_capacity(if with_rows {
         file.accounts.len()
@@ -479,11 +510,28 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             }
             _ => Local::default(),
         };
+        // 直收入口没有独立的来源映射。复用主邮箱仍须按主卡地址、来源编号和配置精确匹配。
+        let existing = local.id.as_deref().unwrap_or_default();
+        let overlap = match &keys[i] {
+            Ok(key) if has_local => match logins.icloud_owner(key, existing) {
+                Some(owner) => Some(owner.to_owned()),
+                None => match r.login_key() {
+                    Some(login) => logins
+                        .conflict(db, &r.service, existing, &login)
+                        .map_err(db_error)?,
+                    None => None,
+                },
+            },
+            _ => None,
+        };
         for value in [&local.id, &local.mapped, &local.external] {
             snapshot.update(value.as_deref().unwrap_or_default());
             snapshot.update([0]);
         }
         snapshot.update(local.revision.to_le_bytes());
+        if let Some(owner) = &overlap {
+            snapshot.update(owner);
+        }
         let (state, message) = match (&keys[i], account) {
             (Err(message), _) => ("INVALID", *message),
             (_, None) => ("INVALID", "找不到原主邮箱"),
@@ -498,6 +546,7 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             _ if local.external.is_some() && local.external != local.id => {
                 ("CONFLICT", "服务标识已被其他地址占用")
             }
+            _ if overlap.is_some() => ("CONFLICT", "地址或 IMAP 登录邮箱与已有收件地址冲突"),
             _ if local.same => ("DUPLICATE", "复用已有地址，保留本地配置和授权"),
             _ if local.id.is_some() => ("CONFLICT", "地址类型、归属、状态或配置不同"),
             _ if matches!(&r.details, Details::Account { tls_enabled, imap_port, .. }
@@ -547,7 +596,7 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
                 state,
                 message,
                 parent,
-                local_account: local.owner.into_boxed_str(),
+                local_account: overlap.unwrap_or(local.owner).into_boxed_str(),
                 address_state: r.state.as_str().into(),
                 deleted_at: r.deleted_at,
             });
@@ -799,9 +848,8 @@ mod tests {
     use super::*;
 
     fn database() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-        db.execute_batch(include_str!("schema.sql")).unwrap();
+        let mut db = Connection::open_in_memory().unwrap();
+        storage::init(&mut db, false).unwrap();
         db
     }
 
@@ -831,6 +879,90 @@ mod tests {
         let data = serde_json::to_vec(file).unwrap();
         let expected = preview(db, &data).unwrap();
         apply(db, &data, &id(), &expected).unwrap()
+    }
+
+    fn cloud_file() -> Value {
+        let mut file = example();
+        file["accounts"][0]["service"] = json!("ICLOUD");
+        file["accounts"][0]["imapHost"] = json!("imap.mail.me.com");
+        file["accounts"][0]["imapLogin"] = json!("Inbox@iCloud.com");
+        file["aliases"][0]["service"] = json!("ICLOUD");
+        file["aliases"][0]["email"] = json!("child@icloud.com");
+        file
+    }
+
+    #[test]
+    fn icloud_direct_import_conflicts_on_both_sides_even_in_empty_library() {
+        let mut db = database();
+        let mut file = cloud_file();
+        file["aliases"][0]["email"] = json!(" INBOX@icloud.com ");
+        let data = serde_json::to_vec(&file).unwrap();
+        let plan = preview(&db, &data).unwrap();
+        assert_eq!(plan["conflicts"], 2);
+        assert_eq!(apply(&mut db, &data, &id(), &plan).unwrap()["added"], 0);
+        assert_eq!(count(&db, "mail_import_map"), 0);
+        for field in ["email", "imapLogin"] {
+            let mut file = cloud_file();
+            let mut other = example()["accounts"][0].clone();
+            other["serviceLogin"] = json!("");
+            other["email"] = json!("other@qq.com");
+            other[field] = json!("INBOX@icloud.com");
+            file["accounts"].as_array_mut().unwrap().push(other);
+            assert_eq!(commit(&mut db, &file)["conflicts"], 3);
+        }
+        assert_eq!(count(&db, "mail_address"), 0);
+        let mut same = cloud_file();
+        same["accounts"][0]["email"] = json!("inbox@icloud.com");
+        assert_eq!(commit(&mut db, &same)["added"], 2);
+        assert_eq!(
+            count(&db, "mail_alias WHERE id=account_id AND remote_id=''"),
+            1
+        );
+    }
+
+    #[test]
+    fn icloud_direct_import_revalidates_logins_and_never_redirects_source_ids() {
+        let mut db = database();
+        let mut incoming = cloud_file();
+        incoming["accounts"][0]["email"] = json!("other@icloud.com");
+        incoming["accounts"][0]["imapLogin"] = json!("another@icloud.com");
+        incoming["accounts"][0]["serviceLogin"] = json!("");
+        incoming["aliases"][0]["remoteId"] = json!("");
+        incoming["aliases"][0]["email"] = json!("inbox@icloud.com");
+        let data = serde_json::to_vec(&incoming).unwrap();
+        let before = preview(&db, &data).unwrap();
+        assert_eq!(before["added"], 2);
+        let mut file = cloud_file();
+        let first = commit(&mut db, &file);
+        assert_eq!(
+            (first["accounts"].as_u64(), first["aliases"].as_u64()),
+            (Some(1), Some(1))
+        );
+        assert_eq!(count(&db, "mail_alias"), 2);
+        assert_eq!(count(&db, "mail_import_map"), 2);
+        assert!(apply(&mut db, &data, &id(), &before)
+            .unwrap_err()
+            .contains("重新预览"));
+        let after = preview(&db, &data).unwrap();
+        assert_eq!(after["conflicts"], 1);
+        assert_eq!(after["rows"][1]["localAccount"], "Primary+X@example.test");
+        file["packageId"] = json!(id());
+        assert_eq!(commit(&mut db, &file)["duplicates"], 2);
+        file["packageId"] = json!(id());
+        file["accounts"][0]["email"] = json!("inbox@icloud.com");
+        assert_eq!(commit(&mut db, &file)["conflicts"], 2);
+        assert_eq!(count(&db, "mail_import_map"), 2);
+        for login in [
+            "inbox@icloud.com",
+            "CHILD@icloud.com",
+            "primary+x@example.test",
+        ] {
+            incoming["packageId"] = json!(id());
+            incoming["accounts"][0]["imapLogin"] = json!(login);
+            incoming["aliases"] = json!([]);
+            assert_eq!(commit(&mut db, &incoming)["conflicts"], 1, "{login}");
+        }
+        assert_eq!(count(&db, "mail_account"), 1);
     }
 
     #[test]
@@ -1114,7 +1246,7 @@ mod tests {
         for (table, expected) in [
             ("mail_address", 2),
             ("mail_account", 1),
-            ("mail_alias", 1),
+            ("mail_alias", 2),
             ("mail_auth", 2),
             ("mail_import", 1),
             ("mail_import_map", 2),
@@ -1243,12 +1375,12 @@ mod tests {
         let summary = commit(&mut db, &file);
         assert_eq!(summary["conflicts"], 1);
         assert_eq!(summary["added"], 1);
-        assert_eq!(count(&db,"mail_alias b JOIN mail_account a ON b.account_id=a.id WHERE a.service_login='CaseSensitive'"),1);
+        assert_eq!(count(&db,"mail_alias b JOIN mail_account a ON b.account_id=a.id WHERE a.service_login='CaseSensitive' AND b.id<>b.account_id"),1);
         file["packageId"] = json!(id());
         file["aliases"][0]["email"] = json!("renamed@duck.com");
         file["aliases"][0]["remoteId"] = json!("new-remote");
         assert_eq!(commit(&mut db, &file)["conflicts"], 1);
-        assert_eq!(count(&db, "mail_alias"), 1);
+        assert_eq!(count(&db, "mail_alias WHERE id<>account_id"), 1);
     }
 
     #[test]
@@ -1336,7 +1468,7 @@ mod tests {
         let summary = commit(&mut db, &file);
         assert_eq!(summary["added"], 1);
         assert_eq!(summary["pendingAuth"], 0);
-        assert_eq!(count(&db, "mail_alias"), 2);
+        assert_eq!(count(&db, "mail_alias WHERE id<>account_id"), 2);
         assert_eq!(count(&db, "mail_auth"), 2);
         file["packageId"] = json!(id());
         file["accounts"][0]["label"] = json!("改名");

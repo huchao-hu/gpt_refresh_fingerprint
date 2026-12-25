@@ -212,7 +212,10 @@
 #panel-mail .warn { background: var(--amber-soft); color: #fcd38d; }
 #panel-mail .bad { background: var(--danger-soft); color: #ffacb2; }
 #panel-mail .master { padding: 0; overflow: hidden; flex: none; }
-#panel-mail .master-line { padding: 16px 18px; gap: 12px; }
+#panel-mail .master-line { padding: 16px 18px; gap: 12px; flex-wrap: wrap; }
+#panel-mail .master-line .grow { flex-basis: 154px; }
+#panel-mail .master-actions, #panel-mail .master-hint { flex-wrap: wrap; }
+#panel-mail .master-line .btn { flex-shrink: 0; }
 #panel-mail .master-line .mailid { font-size: 13px; color: #9eb1c9; user-select: text; }
 #panel-mail .master-line .name { font-size: 16px; font-weight: 600; }
 #panel-mail .master-line .btn { font-size: 12px; height: 32px; border-radius: 9px; }
@@ -223,6 +226,12 @@
 #panel-mail .data-cell .line { gap: 10px; }
 #panel-mail .master-foot { background: rgba(5,14,32,.18); display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--ct-line); padding: 10px 18px; font-size: 12px; color: #b5c4d7; gap: 15px; }
 #panel-mail .master-foot .line { gap: 14px; }
+#panel-mail .master-receipt { gap: 10px; line-height: 1.65; font-variant-numeric: tabular-nums; }
+#panel-mail .master-receipt .grow { flex-basis: 190px; }
+#panel-mail .master-receipt .muted-t { color: inherit; opacity: .9; }
+#panel-mail .master-receipt.listening { color: #aed8ff; background: #1a304e; }
+#panel-mail .master-receipt.good { color: #a5efd0; background: #163a35; }
+#panel-mail .master-receipt.warn { color: #ffdc97; background: #3c3026; }
 #panel-mail .note { display: flex; align-items: flex-start; gap: 9px; border: 1px solid #2b5183; background: #1a304e; font-size: 12px; color: #b8d8ff; line-height: 1.7; border-radius: 10px; padding: 10px 12px; }
 #panel-mail .note svg { flex: none; margin-top: 2px; }
 #panel-mail .note.good { background: #163a35; border-color: #286057; color: #a5efd0; }
@@ -459,6 +468,11 @@
   #panel-mail .mail-envelope .mail-row .line { gap: 5px; }
 }
 @media(max-width:620px) {
+  #panel-mail .master-actions { width: 100%; gap: 7px; }
+  #panel-mail .master-actions .btn { padding-inline: 8px; }
+  #panel-mail .master-receipt { display: grid; grid-template-columns: auto 1fr auto; gap: 6px; }
+  #panel-mail .master-receipt .txtlink { grid-column: 2; justify-self: start; }
+  #panel-mail .master-receipt .icon-btn { grid-column: 3; grid-row: 1; }
   #panel-mail .wide-alias { grid-template-columns: minmax(0,1fr); }
   #panel-mail .master-data { grid-template-columns: repeat(3,minmax(0,1fr)); }
   #panel-mail .data-cell .line, #panel-mail .master-line, #panel-mail .master-foot { flex-wrap: wrap; }

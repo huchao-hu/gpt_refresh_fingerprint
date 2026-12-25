@@ -190,7 +190,7 @@
 
   // 只核对双方唯一、未打码的收件地址。直收地址也参与匹配。
   function matched(a) {
-    if (ui.mask || !enabled(a)) return false;
+    if (ui.mask || !enabled(a) || a.directIssue) return false;
     const key = addressKey(a.email);
     return ui.accountKeys.has(key) && ui.aliasKeys.has(key);
   }
@@ -308,6 +308,12 @@
       const hasAddresses = Array.isArray(data.aliases);
       if (hasAddresses) Object.assign(ui, indexAddresses(data.aliases));
       else data.aliases = ui.data.aliases;
+      const finished = reconcileRunning(current, data.jobs);
+      if (finished.length) {
+        if (!load) accounts = new Set(finished);
+        else if (accounts) for (const id of finished) accounts.add(id);
+        load = true;
+      }
       ui.data = data;
       ui.accounts = new Map(data.accounts.map(a => [a.id, a]));
       if (ui.filters.owner && !owner(ui.filters.owner)) ui.filters = filterDefaults();
@@ -433,6 +439,7 @@
       picked: new Set(),
       aliasPicked: new Set(),
       waitStarts: new Map(),
+      stopping: new Set(),
       dismissed: new Set(),
       aliases: new Map(),
       accounts: new Map(),
@@ -475,6 +482,7 @@
       events
         .listen("mail-job-changed", ({ payload }) => {
           if (current !== ui) return;
+          if (payload?.kind === "RECEIVE_PROGRESS") return receiveProgress(payload);
           if (payload?.kind === "ICLOUD_SESSION") {
             // 本机截止时间已知。Apple 提前拒绝会话时再读主邮箱状态，避免旧通知覆盖重新登录。
             const m = owner(payload.accountId);
@@ -519,6 +527,7 @@
     clearTimeout(ui.waitTimer);
     clearTimeout(ui.cloudTimer);
     clearTimeout(ui.tipTimer);
+    clearTimeout(ui.receiveTimer);
     ui.resize.disconnect();
     ui.stop?.();
     panel().removeEventListener("click", clicked);
@@ -730,7 +739,7 @@
         <span class="line"><span class="alias-name clip">${redact(
           a.label || service(a) + (locked ? " 直收" : " 隐私邮箱")
         )}</span><span class="mail-counter" id="mailBadge${i}">${addressCounter(a)}</span></span>
-        <span class="alias-address clip">${addr(a.email)}</span></span></button>${action}</div>`;
+        <span class="alias-address clip">${a.directIssue ? "待确认收件地址" : addr(a.email)}</span></span></button>${action}</div>`;
   }
   function addresses() {
     const { status, service: provider, owner: id, term, match } = ui.filters;
@@ -866,6 +875,7 @@
       return note("此地址已停用，已保存的历史邮件仍可查看。", "", link("重新启用", "enableAlias", "", !writable()));
     if (!writable())
       return $("conflictBanner")?.offsetHeight ? "" : note("当前窗口只读。收件、创建和修改请在主窗口操作。");
+    if (a.directIssue) return note(a.directIssue, "warn", link("管理主邮箱", "manage:" + m.id));
     const pending = activeReceive(m);
     if (pending?.wait) return waitingNotice(pending, a);
     if (pending)
@@ -916,13 +926,7 @@
       active = m && activeReceive(m),
       waiting = active?.wait,
       busy = active || ui.pending.has("receive:" + a.accountId);
-    const blocked =
-      !enabled(a) ||
-      !enabled(m) ||
-      !writable() ||
-      m.imapStatus !== "READY" ||
-      m.cursorState === "RANGE_CHANGED" ||
-      m.tlsEnabled === false;
+    const blocked = !!receiveBlock(m, a);
     const edit = a.deletedAt ? "" : isDirect(a)
       ? mini("edit", "manage:" + a.accountId, "管理" + service(a) + " 邮箱", !writable() || !!a.deletedAt)
       : mini("edit", "editAlias", "编辑隐私地址", !writable() || !!a.deletedAt);
@@ -944,10 +948,10 @@
       <div class="content-head"><div class="line spread">
         <div class="grow"><div class="line"><div class="address${
           !ui.mask && a.email.length > 50 ? " long" : ""
-        }">${addr(a.email)}</div>
-          ${ui.mask ? "" : mini("copy", "copy", "复制地址")}${!ui.single ? edit : ""}</div>
+        }">${a.directIssue ? "待确认收件地址" : addr(a.email)}</div>
+          ${ui.mask || a.directIssue ? "" : mini("copy", "copy", "复制地址")}${!ui.single ? edit : ""}</div>
           <div class="line muted-t"><span class="clip">${service(a)} · ${
-            isDirect(a) ? "主邮箱直收" : "转发至 " + addr(m?.email || "未知主邮箱")
+            isDirect(a) ? "主邮箱直收" : "转发至 " + addr(receiptAddress(m))
           }</span>
           ${matched(a) ? '<span class="tiny-pill">已匹配账号</span>' : ""}</div></div>${receive}
       </div></div>`;
@@ -1293,10 +1297,117 @@
     if (status === "REAUTH") return pill("需重新授权", "warn");
     return pill(imap ? "待验证" : "待授权", "warn");
   }
+  function receiptAddress(m) {
+    const direct = ui.aliases.get(m?.id);
+    if (direct?.directIssue) return "待确认收件地址";
+    return direct?.email || m?.email || "未知主邮箱";
+  }
+  function receiveBlock(m, a) {
+    if (!writable()) return "当前窗口只读，请在主窗口收件。";
+    if (!enabled(m)) return "主邮箱已停用，请在管理中启用。";
+    if (!enabled(a)) return "收件地址不可用，请在管理中核对。";
+    if (a.directIssue) return a.directIssue;
+    if (m.tlsEnabled === false) return "请在管理中启用 IMAP 安全连接。";
+    if (m.cursorState === "RANGE_CHANGED") return "收件范围已变动，请重新验证并确认收件起点。";
+    if (m.imapStatus !== "READY" || (m.cursorState && m.cursorState !== "READY"))
+      return "请先验证 IMAP 收件授权并确认收件起点。";
+    return "";
+  }
+  function progressText(p) {
+    return p?.checked ? `已检查 ${p.checked} 封 · 新增 ${p.added} 封` : "正在连接并检查新邮件…";
+  }
+  function receiptBreakdown(p) {
+    const fallback = p.fallbackToDirect ? `（含 ${p.fallbackToDirect} 封未匹配转发）` : "";
+    const parts = [`直收 ${p.direct} 封${fallback}`, `隐私地址 ${p.added - p.direct} 封`];
+    if (p.skippedDisabled) parts.push(`停用 ${p.skippedDisabled} 封`);
+    if (p.skippedRemoved) parts.push(`移除 ${p.skippedRemoved} 封`);
+    if (p.duplicates) parts.push(`重复 ${p.duplicates} 封`);
+    if (p.unmatched) parts.push(`${p.unmatched} 封缺少收件信息，请到原邮箱核对`);
+    return parts.join(" · ");
+  }
+  // 后端最多每 250 毫秒推送一次。只改对应卡片的文本，不重绘列表、不重新查询。
+  function receiveProgress({ accountId, jobId, progress }) {
+    const job = ui.data?.jobs.find(j => j.id === jobId && j.accountId === accountId &&
+      j.kind === "RECEIVE" && j.state === "RUNNING");
+    if (!job || !progress || !(progress.checked > (job.progress?.checked || 0))) return;
+    job.progress = progress;
+    job.lastNotice = Date.now();
+    const text = $("mailProgress-" + accountId);
+    if (text && !job.wait) text.textContent = progressText(progress);
+  }
+  function reconcileRunning(current, jobs) {
+    clearTimeout(current.receiveTimer);
+    const running = jobs.filter(j => j.kind === "RECEIVE" && j.state === "RUNNING");
+    const ids = new Set(running.map(j => j.id));
+    for (const id of current.stopping) if (!ids.has(id)) current.stopping.delete(id);
+    const finished = (current.data?.jobs || []).filter(j =>
+      j.kind === "RECEIVE" && j.state === "RUNNING" && !ids.has(j.id)).map(j => j.accountId);
+    if (!running.length) return finished;
+    const previous = new Map(current.data?.jobs.map(j => [j.id, j.progress]));
+    const now = Date.now();
+    for (const j of running) {
+      const p = previous.get(j.id);
+      if (p?.checked > (j.progress?.checked || 0)) j.progress = p;
+      j.lastNotice = now;
+    }
+    // 普通收件长时间无通知时仅核对本机摘要，确认已结束才刷新相关邮件。
+    // 等待仍按原倒计时执行，未显示倒计时的卡片也只在到期后核对。
+    const due = () => Math.min(...running.map(j => j.wait
+      ? (j.wait.deadline || now + 60000) + 500 : j.lastNotice + 10000));
+    const check = () => {
+      if (current !== ui) return;
+      const left = due() - Date.now();
+      if (left <= 0) refresh(false, true);
+      else current.receiveTimer = setTimeout(check, left);
+    };
+    current.receiveTimer = setTimeout(check, Math.max(1000, due() - now));
+    return finished;
+  }
+  function masterReceive(m) {
+    const active = activeReceive(m);
+    const id = m.id;
+    if (active) {
+      const stopping = ui.stopping.has(active.id);
+      const label = stopping ? "正在停止…" : active.wait ? "停止等待" : "停止收件";
+      const status = active.wait ? "正在等待新邮件，结束后可收取全部新邮件。" : progressText(active.progress);
+      return {
+        button: btn(label, "stopReceive:" + id, "stop", "secondary compact stop-wait", !writable() || stopping),
+        result: `<div class="master-foot master-receipt listening" role="status">${ico("sync", 15)}
+          <span class="grow" id="mailProgress-${esc(id)}">${esc(status)}</span></div>`,
+      };
+    }
+    const submitting = ui.pending.has("receive:" + id);
+    const blocked = receiveBlock(m, ui.aliases.get(id));
+    const last = ui.data.jobs.find(j => j.kind === "RECEIVE" && j.accountId === id);
+    const job = last && !last.wait && !ui.dismissed.has(last.id) ? last : null;
+    const retry = job && ["CANCELLED","PARTIAL","INTERRUPTED","FAILED"].includes(job.state);
+    const label = submitting ? "正在提交…" : retry ? "继续收件" : "收取全部新邮件";
+    const button = btn(label, "receiveAll:" + id, "receive", "primary compact", submitting || !!blocked);
+    let result = "";
+    if (blocked) {
+      const manage = writable() && enabled(m) && !ui.aliases.get(id)?.directIssue &&
+        m.tlsEnabled !== false && isDirect(ui.aliases.get(id)) && netease(m)
+        ? link("验证收件", "directAuth:" + id) : "";
+      result = `<div class="master-foot master-receipt warn">${ico("info", 15)}<span class="grow">${esc(blocked)}</span>${manage}</div>`;
+    } else if (job && !submitting && (retry || job.state === "SUCCEEDED")) {
+      const p = job.progress;
+      const saved = p?.checked ? progressText(p) : "";
+      const title = retry ? (job.state === "CANCELLED" ? "已停止收件" :
+        job.state === "INTERRUPTED" ? "上次收件中断" : (ui.mask ? "收件中断" : job.summary || "收件中断")) :
+        saved || "没有新邮件";
+      const subtitle = retry ? [saved, "已保留收件进度，可继续收取"].filter(Boolean).join(" · ") : "已更新收件进度";
+      result = `<div class="master-foot master-receipt ${retry ? "warn" : "good"}" role="status">
+        ${ico(retry ? "info" : "ok", 16)}<div class="grow"><strong>${esc(title)}</strong> · ${esc(subtitle)}
+        ${p?.checked ? `<div class="muted-t">${esc(receiptBreakdown(p))}</div>` : ""}</div>
+        ${p?.added ? link("查看归档结果", "of:" + id, "next") : ""}
+        ${mini("x", "dismiss:" + id, "关闭收件结果")}</div>`;
+    }
+    return { button, result };
+  }
   function masterList(active) {
     ui.masterPage = Math.min(ui.masterPage, Math.max(0, Math.ceil(active.length / pageSize) - 1));
-    const hint = "收件与别名服务分别授权，QQ 和网易 163 可直接收件";
-    return `<div class="line spread"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
+    const hint = "从上次收件位置继续，转发邮件自动归入对应地址";
+    return `<div class="line spread master-hint"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
       ${pager("masterPage", ui.masterPage, active.length)}
       <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>
       <div class="list-scroll stack" id="mailMasterList" tabindex="0">${
@@ -1318,26 +1429,29 @@
                   : "尚未设置定时创建";
                 const auth = !cloud && supports(m) && m.serviceStatus !== "READY" && enabled(m);
                 const hasDirect = isDirect(ui.aliases.get(m.id));
+                const receipt = masterReceive(m);
                 return `<article class="paper master">
           <div class="line master-line">${badge(logo(m, true), true)}
             <div class="grow"><div class="line"><span class="name clip">${redact(m.label || "未命名主邮箱")}</span>
               <span class="tiny-pill">${masterName(m)} 主邮箱</span>${enabled(m) ? "" : pill("已停用")}</div>
               <div class="mailid clip">${addr(m.email)}</div></div>
+              <div class="line master-actions">${receipt.button}
               ${btn("新增隐私邮箱", "newAlias:" + m.id, "plus", "secondary compact", !enabled(m) || !writable())}
-              ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div>
+              ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div></div>
           <div class="master-data">
             <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>
               <div class="line">${authPill(m, true)}${netease(m) ? link("更新授权", "directAuth:" + m.id, "", !enabled(m) || !writable()) : ""}</div></div>
             <div class="data-cell"><span class="meta">${ico(cloud ? "cloud" : "duck", 15)}${cloud ? "iCloud 登录" : "Duck 别名服务"}</span>
               <div class="line"${cloud ? ` id="cloudStatus-${esc(m.id)}"` : ""}>${authPill(m)}${auth ? link("去授权", "service:" + m.id, "", !writable()) : ""}</div></div>
-            <div class="data-cell"><span class="meta">${ico("at", 14)}${cloud ? "本机隐私邮箱" : "隐私邮箱"}</span>
+            <div class="data-cell"><span class="meta">${ico("at", 14)}${hasDirect ? "收件地址" : "本机隐私邮箱"}</span>
               <div class="line"><strong>${num} 个</strong>${link("查看地址", "of:" + m.id, "next")}</div></div>
           </div>
           ${canLogin(m) ? `<div class="master-foot cloud-foot"><div class="line">${ico("history", 15)}上次拉取　${
             m.lastPullAt ? fullDate(m.lastPullAt, "Asia/Shanghai") : "暂无记录"}</div>${cloudActions(m)}</div>` : ""}
           ${hasDirect ? `<div class="master-foot"><div class="line">${ico("tray", 15)}
-            ${netease(m) ? "默认收件箱 · " : ""}1 个直收地址 · ${Math.max(0, num - 1)} 个 Duck 地址</div>
+            ${netease(m) ? "默认收件箱 · " : ""}1 个直收地址 · ${Math.max(0, num - 1)} 个${cloud ? "隐藏邮件地址" : " Duck 地址"}</div>
             <span>${m.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取"}</span></div>` : ""}
+          ${receipt.result}
           <div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
             <div class="line">${plan?.lastResult && !ui.mask ? resultPill(plan.lastResult) : ""}
             ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!readyToCreate(m) && !plan))}</div></div>
@@ -1486,7 +1600,7 @@
     if (provider === "NETEASE163")
       return secret163() + note("验证后自动添加主邮箱直收地址。仅手动收取验证后的新邮件，不导入历史邮件。");
     const hint = provider === "ICLOUD"
-      ? "保存后分别配置收件和 iCloud 登录。测试连接只记录收件起点，不下载邮件。"
+      ? "保存后使用完整的 IMAP 登录邮箱直收。收件与 iCloud 登录分别授权，测试连接只记录收件起点，不下载邮件。"
       : "保存后自动添加 QQ 直收地址，验证收件后即可使用。创建 Duck 地址需另行授权。";
     return connectionOptions() +
       `<div class="details">${pair("收件文件夹", "INBOX")}${pair("连接方式", "IMAP · TLS")}</div>` +
@@ -1539,7 +1653,7 @@
         'maxlength="320" placeholder="默认使用主邮箱地址"'
       )}
         ${field("收件文件夹", "mailFolder", m.folder || "INBOX", 'maxlength="255"')}</div>
-      ${m.id ? note("更改收件设置后需重新授权并确认收件起点。") : ""}</details>`;
+      ${m.id ? note("更改收件设置后需重新授权并确认收件起点。更换实际邮箱请单独添加主邮箱。") : ""}</details>`;
   }
   function manage163(m) {
     present(
@@ -1722,7 +1836,7 @@
       )}
         ${pager("bulkPage", page, rows.length)}<span class="muted-t" id="mailSelectionCount"></span></div>` +
         table(
-          ["主邮箱", "隐私地址", "本机状态", "操作"],
+          ["主邮箱", "收件地址", "本机状态", "操作"],
           pageItems(rows, page).map((m, i) => {
             const count = ui.aliasCounts.get(m.id) || 0;
             return [
@@ -1744,7 +1858,7 @@
             ];
           })
         ) +
-        note("有独立隐私地址的主邮箱无法移除。QQ 和网易 163 的直收地址随主邮箱移除或恢复，直收邮件仍可查看。"),
+        note("有独立隐私地址的主邮箱无法移除。直收地址随主邮箱移除或恢复，直收邮件仍可查看。"),
       btn("启用", "bulk:enable") +
         btn("停用", "bulk:disable") +
         btn("从本机移除", "bulk:remove", "", "secondary remove"),
@@ -1958,7 +2072,7 @@
     action.disabled = !enabled(m) || (!existing && (!readyToCreate(m) || !valid));
     $("mailAmount").hidden = existing;
     $("mailExisting").hidden = !existing;
-    $("mailTarget").textContent = m?.email || "主邮箱不可用";
+    $("mailTarget").textContent = m ? receiptAddress(m) : "主邮箱不可用";
     if (!m) return;
     const cloud = m.service === "ICLOUD";
     $("mailEmail").placeholder = `输入已有的 ${aliasService(m)} 隐私地址`;
@@ -2015,7 +2129,7 @@
       "编辑隐私邮箱",
       "edit",
       field("隐私邮箱地址", "mailEmail", a.email, "readonly") +
-        field("所属主邮箱", "mailParent", owner(a.accountId)?.email, "readonly") +
+        field("所属主邮箱", "mailParent", receiptAddress(owner(a.accountId)), "readonly") +
         field("用途标签", "mailLabel", a.label, 'maxlength="100"') +
         `<div class="line spread check-line"><div class="grow"><h3>允许手动收件</h3><p class="muted-t">停用后保留本机历史邮件</p></div>
         ${toggle(enabled(a) ? "已启用" : "已停用", "mailActive", enabled(a))}</div>`,
@@ -2603,6 +2717,14 @@
     tip(remove ? "定时计划已删除。" : "定时计划已保存。");
     await refresh(false);
   }
+  function jobAddress(job) {
+    if (job.wait) {
+      const target = ui.aliases.get(job.aliasId);
+      return target?.directIssue ? "待确认收件地址" : target?.email;
+    }
+    const m = owner(job.accountId);
+    return job.kind === "RECEIVE" ? receiptAddress(m) : m?.email;
+  }
   function jobName(j) {
     if (j.kind === "RECEIVE") return j.wait ? "等待新邮件" : "手动收件";
     if (j.kind === "SYNC_ALIAS") return "同步隐私地址";
@@ -2624,7 +2746,7 @@
       <span class="muted-t">最近 100 条 · 按时间倒序</span></div>`;
     const rows = jobs.map(j => [
       fullDate(j.createdAt),
-      jobName(j) + `<small>${addr(j.wait ? ui.aliases.get(j.aliasId)?.email : owner(j.accountId)?.email)}</small>`,
+      jobName(j) + `<small>${addr(jobAddress(j))}</small>`,
       esc(j.summary) + `<div>${link("查看详情", "job:" + j.id)}</div>`,
       resultPill(j.state),
     ]);
@@ -2682,7 +2804,6 @@
   }
   function showJobPage(modal) {
     const { job } = modal;
-    const m = owner(job.accountId);
     const items = job.items || [];
     const running = ["RUNNING", "QUEUED"].includes(job.state);
     modal.finished = !running;
@@ -2695,11 +2816,11 @@
       resultPill(v.state),
     ]);
     const counts = Object.keys(job.counts || {}).map(key => [
-      addr(ui.aliases.get(key)?.email || "已移除地址"),
+      addr(ui.aliases.get(key)?.directIssue ? "待确认收件地址" : ui.aliases.get(key)?.email || "已移除地址"),
       esc(job.counts[key]) + " 封",
       job.gptCounts?.[key] == null ? "—" : esc(job.gptCounts[key]) + " 封",
     ]);
-    const target = job.wait ? ui.aliases.get(job.aliasId)?.email : m?.email;
+    const target = jobAddress(job);
     const intro = `<div class="line spread"><span>${addr(target)}　·　${fullDate(job.createdAt)}</span>${resultPill(
       job.state
     )}</div>`;
@@ -2711,9 +2832,12 @@
           ["待核对", pending],
           ["未发送", unsent],
         ]) + table(["序号", "结果明细", "状态"], rows);
-    if (counts.length) content += table(["隐私地址", "归档数量", "其中 GPT 相关"], counts);
+    if (job.progress?.checked) content += `<p class="muted-t">${esc(receiptBreakdown(job.progress))}</p>`;
+    if (counts.length) content += table(["收件地址", "归档数量", "其中 GPT 相关"], counts);
     if (job.unmatched) content += note(`${job.unmatched} 封邮件缺少明确收件人，未归档。请到原邮箱核对。`, "warn");
-    if (pending || ["INTERRUPTED", "UNKNOWN"].includes(job.state))
+    if (job.kind === "RECEIVE" && job.state === "INTERRUPTED")
+      content += note("已保留完成部分的收件进度，可以从主邮箱继续收件。", "warn");
+    else if (pending || ["INTERRUPTED", "UNKNOWN"].includes(job.state))
       content += note("请到服务商处核对待确认的结果。已发出的请求不会自动重发。", "warn");
     const stop = running
       ? btn("刷新", "reload", "sync", "ghost") + btn("停止", "stopJob", "", "secondary", !writable())
@@ -2723,21 +2847,11 @@
     const pages = pager("jobPage", modal.page, job.totalAddresses || 0);
     present(modal, title, "layers", content, pages + stop + done, "large", link("任务记录", "jobs", "history"));
   }
-  async function receive(wait = false) {
-    const a = selected(),
-      m = owner(a.accountId);
+  async function receive(wait = false, a = selected()) {
+    if (!a) return;
+    const m = owner(a.accountId);
     const key = "receive:" + a.accountId;
-    if (
-      !writable() ||
-      ui.pending.has(key) ||
-      !enabled(a) ||
-      !enabled(m) ||
-      activeReceive(m) ||
-      m.imapStatus !== "READY" ||
-      m.cursorState === "RANGE_CHANGED" ||
-      m.tlsEnabled === false
-    )
-      return;
+    if (ui.pending.has(key) || receiveBlock(m, a) || activeReceive(m)) return;
     const current = ui, requestId = crypto.randomUUID(), startedAt = Date.now();
     const start = wait && {
       id: "wait-" + requestId, aliasId: a.id, accountId: a.accountId,
@@ -2746,19 +2860,25 @@
     if (start) ui.waitStarts.set(a.accountId, start);
     ui.pending.add(key);
     render();
+    let reservation;
     try {
       if (wait) {
         start.submitted = call("waitForMail", { aliasId: a.id, requestId, startedAt });
-        await start.submitted;
-      } else await call("receive", { aliasId: a.id, requestId });
+        reservation = await start.submitted;
+      } else reservation = await call("receive", { aliasId: a.id, requestId });
     } finally {
       // 提交返回和读到任务状态之间也要防重，避免按钮暂时恢复可点击。
       try {
-        if (current === ui) await refresh(true, true);
+        if (current === ui) await refresh(true, true, new Set([a.accountId]));
       } finally {
         current.pending.delete(key);
         current.waitStarts.delete(a.accountId);
-        if (current === ui) render();
+        if (current === ui) {
+          render();
+          const job = reservation?.joined && ui.data.jobs.find(j =>
+            j.id === reservation.jobId && j.accountId === a.accountId && j.state === "RUNNING");
+          if (job) tip(job.wait ? "该主邮箱已有等待任务，结束后可收取全部新邮件。" : "该主邮箱正在收件，已合并到当前任务。");
+        }
       }
     }
   }
@@ -3035,6 +3155,7 @@
       case "savePart":
         return savePart(Number(param));
       case "copy": {
+        if (!a?.email || a.directIssue) return;
         const current = ui;
         try {
           await navigator.clipboard.writeText(a.email);
@@ -3044,15 +3165,24 @@
         }
         return;
       }
+      case "receiveAll": {
+        const direct = ui.aliases.get(param);
+        if (isDirect(direct)) return receive(false, direct);
+        return;
+      }
       case "receive":
         return receive();
       case "waitForMail":
         return receive(true);
       case "stopReceive":
       case "stopJob": {
-        const jobId = action === "stopJob" ? modal.id : activeReceive(owner(a.accountId))?.id;
-        if (jobId) {
-          const start = ui.waitStarts.get(a?.accountId);
+        const accountId = action === "stopJob" ? modal.job?.accountId : param || a?.accountId;
+        const jobId = action === "stopJob" ? modal.id : activeReceive(owner(accountId))?.id;
+        if (!jobId || !writable() || ui.stopping.has(jobId)) return;
+        const current = ui, start = ui.waitStarts.get(accountId);
+        current.stopping.add(jobId);
+        render();
+        try {
           try {
             await call("cancel", { jobId });
           } catch (e) {
@@ -3061,11 +3191,16 @@
             const job = await start.submitted;
             if (job.jobId === jobId && !job.joined) await call("cancel", { jobId });
           }
+        } catch (e) {
+          current.stopping.delete(jobId);
+          if (current === ui) render();
+          throw e;
         }
-        return refresh(true, action === "stopReceive");
+        if (current === ui) return refresh(true, action === "stopReceive", accountId ? new Set([accountId]) : null);
+        return;
       }
       case "dismiss": {
-        const job = ui.data.jobs.find(j => j.accountId === a.accountId && j.kind === "RECEIVE");
+        const job = ui.data.jobs.find(j => j.accountId === (param || a?.accountId) && j.kind === "RECEIVE");
         if (job) ui.dismissed.add(job.id);
         return render();
       }

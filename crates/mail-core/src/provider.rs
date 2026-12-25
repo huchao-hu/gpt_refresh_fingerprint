@@ -1,6 +1,6 @@
 //! 创建任务按主邮箱路由到对应服务。记录每次提交结果，失败或结果未知时停止整批。
 use crate::jobs::{Job, Report};
-use crate::{email_key, id, now, vault, Mailbox, Result};
+use crate::{email_key, id, now, storage, vault, Mailbox, Result};
 use rusqlite::{params, Connection};
 use serde_json::Value;
 use std::{io::Read, sync::atomic::Ordering, time::Duration};
@@ -25,6 +25,7 @@ pub(crate) enum Failure {
     Offline,
     Apple(String),
     Unconfirmed { candidate: String, expired: bool },
+    Conflict { candidate: String, submitted: bool },
     AppleReauth,
     AppleExpiredBeforeSubmit,
 }
@@ -48,12 +49,27 @@ impl Failure {
             Self::Apple(reason) => reason,
             Self::AppleReauth => "iCloud 登录已失效，请重新登录",
             Self::AppleExpiredBeforeSubmit => crate::icloud::LOGIN_EXPIRED,
+            Self::Conflict {
+                submitted: false, ..
+            } => "候选地址与已有收件地址冲突，未提交创建",
+            Self::Conflict {
+                submitted: true, ..
+            } => "服务商返回的地址或标识与本机资料冲突，请手动核对，未重复提交",
             Self::Unconfirmed { expired: true, .. } => {
                 "登录已过期，无法确认创建结果，请重新登录后手动核对"
             }
             Self::Unconfirmed { .. } => "未能核实 iCloud 候选地址，请手动拉取核对，未重复提交",
         }
     }
+}
+
+pub(crate) fn address_taken(db: &Connection, key: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM mail_address WHERE email_key=?")?
+        .exists([key])?
+        || storage::ImapLogins::load(db)?
+            .icloud_owner(key, "")
+            .is_some())
 }
 
 pub(crate) struct Created {
@@ -160,6 +176,18 @@ impl Mailbox {
             let mut db = self.db()?;
             let tx = db.transaction()?;
             let t = now();
+            // 请求在途时，其他主邮箱仍可能修改登录地址。确认返回后必须在落库事务里再次核对。
+            let outcome = match outcome {
+                Ok(row) if address_taken(&tx, &row.email)? || (!row.remote.is_empty()
+                    && tx.prepare_cached(
+                        "SELECT 1 FROM mail_alias WHERE service=(SELECT service FROM mail_account WHERE id=?1)
+                         AND remote_id<>'' AND remote_id=?2",
+                    )?.exists(params![job.account, row.remote])?) =>
+                {
+                    Err(Failure::Conflict { candidate: row.email, submitted: true })
+                }
+                other => other,
+            };
             match outcome {
                 Ok(Created {
                     email,
@@ -176,8 +204,16 @@ impl Mailbox {
                 }
                 Err(reason) => {
                     let state = match reason {
-                        Failure::Unknown | Failure::Unconfirmed { .. } => "UNKNOWN",
-                        Failure::Offline | Failure::AppleExpiredBeforeSubmit => "NOT_SENT",
+                        Failure::Unknown
+                        | Failure::Unconfirmed { .. }
+                        | Failure::Conflict {
+                            submitted: true, ..
+                        } => "UNKNOWN",
+                        Failure::Offline
+                        | Failure::AppleExpiredBeforeSubmit
+                        | Failure::Conflict {
+                            submitted: false, ..
+                        } => "NOT_SENT",
                         _ => "FAILED",
                     };
                     if reason.needs_apple_login() {
@@ -186,7 +222,8 @@ impl Mailbox {
                         tx.execute("UPDATE mail_auth SET status='REAUTH',updated_at=?2 WHERE account_id=?1 AND channel='SERVICE'",params![job.account,t])?;
                     }
                     let candidate = match &reason {
-                        Failure::Unconfirmed { candidate, .. } => candidate.as_str(),
+                        Failure::Unconfirmed { candidate, .. }
+                        | Failure::Conflict { candidate, .. } => candidate.as_str(),
                         _ => "",
                     };
                     tx.execute("UPDATE mail_job_item SET state=?3,error_code=?4,finished_at=?5,updated_at=?5,result_key=?6 WHERE job_id=?1 AND ordinal=?2",params![job.id,n,state,reason.reason(),t,candidate])?;
@@ -208,6 +245,50 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icloud_direct_collision_after_submit_keeps_candidate_and_never_resends() {
+        use crate::{
+            jobs::{reserve, Reservation, Work},
+            tests::{call, ready, setup},
+        };
+        use serde_json::json;
+        let (_dir, m, owner, _) = setup();
+        ready(&m, &owner, "SERVICE");
+        let work = Work::Create {
+            account_id: owner,
+            label: "测试".into(),
+            count: 2,
+        };
+        let Reservation::Started(job) = reserve(&m.db().unwrap(), work, "collision", 0).unwrap()
+        else {
+            panic!()
+        };
+        let mut report = Report::default();
+        let mut calls = 0;
+        let result = m.run_batch(&job, &mut report, |_| {
+            calls += 1;
+            assert_eq!(calls, 1);
+            call(
+                &m,
+                json!({"action":"saveAccount","service":"ICLOUD","email":"card@example.test",
+                "imapLogin":"USED@duck.com"}),
+            );
+            Ok(Created::duck("used@duck.com".into()))
+        });
+        assert!(result.is_err());
+        m.finish(&job, report, result).unwrap();
+        let detail = call(&m, json!({"action":"jobDetail","jobId":job.id}));
+        assert_eq!(detail["items"][0]["state"], "UNKNOWN");
+        assert_eq!(detail["items"][0]["email"], "used@duck.com");
+        assert_eq!(detail["items"][1]["state"], "NOT_SENT");
+        assert_eq!(
+            call(&m, json!({"action":"snapshot"}))["aliases"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
     #[test]
     fn response_must_be_a_duck_address() {
         assert_eq!(

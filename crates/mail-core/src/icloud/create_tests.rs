@@ -166,7 +166,7 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
         );
         assert_eq!(
             db.query_row(
-                "SELECT count(*) FROM mail_alias WHERE account_id=?",
+                "SELECT count(*) FROM mail_alias WHERE account_id=? AND id<>account_id",
                 [&a],
                 |r| r.get::<_, i64>(0)
             )
@@ -189,4 +189,45 @@ fn jobs_reauth(db: &Connection, a: &str) -> bool {
     .unwrap()
     .exists([a])
     .unwrap()
+}
+
+#[test]
+fn icloud_direct_collision_rejects_candidate_before_confirmation() {
+    let (_dir, m, _, _) = setup();
+    let account_id = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD",
+        "email":"card@example.test","imapLogin":"New@iCloud.com"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target = owner(&m.db().unwrap(), &account_id).unwrap();
+    let mut session = Session::default();
+    session.login_at = now();
+    m.save_cloud_session(&target, Some(&session), &|| false)
+        .unwrap();
+    let work = Work::Create {
+        account_id,
+        count: 2,
+        label: "测试".into(),
+    };
+    let Reservation::Started(job) = reserve(&m.db().unwrap(), work, "direct", 0).unwrap() else {
+        panic!()
+    };
+    let mock = Mock {
+        confirmation: Http(200),
+        found: false,
+        paths: RefCell::new(Vec::new()),
+    };
+    let mut report = Report::default();
+    let result = m.cloud_batch_with(&job, &mut report, &mock);
+    assert!(result.is_err());
+    m.finish(&job, report, result).unwrap();
+    let paths = mock.paths.borrow();
+    assert_eq!(paths.iter().filter(|p| p.starts_with("POST ")).count(), 1);
+    assert!(!paths.iter().any(|p| p.starts_with("PUT ")));
+    let detail = call(&m, json!({"action":"jobDetail","jobId":job.id}));
+    assert_eq!(detail["items"][0]["state"], "NOT_SENT");
+    assert_eq!(detail["items"][1]["state"], "NOT_SENT");
 }

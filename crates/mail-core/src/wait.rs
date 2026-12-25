@@ -36,14 +36,16 @@ pub struct Status {
 #[derive(Clone, Copy)]
 struct Deadline {
     wall: i64,
-    end: Instant,
+    end: Option<Instant>,
 }
 
 impl Deadline {
     fn left(self) -> Duration {
         // Count time spent suspended too, without allowing a backward clock step to extend a wait.
-        self.end
-            .saturating_duration_since(Instant::now())
+        let Some(end) = self.end else {
+            return Duration::MAX;
+        };
+        end.saturating_duration_since(Instant::now())
             .min(Duration::from_millis(
                 self.wall.saturating_sub(now()).max(0) as u64,
             ))
@@ -96,7 +98,20 @@ impl Window {
             alias: alias.to_owned(),
             deadline: Deadline {
                 wall,
-                end: Instant::now() + Duration::from_millis((wall - t).max(0) as u64),
+                end: Some(Instant::now() + Duration::from_millis((wall - t).max(0) as u64)),
+            },
+            signal: Arc::default(),
+            slot: 0,
+        }
+    }
+
+    // 普通收件复用可中断的 DNS、连接和读写。只保留单次操作超时，不受等待的 60 秒总时限影响。
+    pub fn manual() -> Self {
+        Self {
+            alias: String::new(),
+            deadline: Deadline {
+                wall: i64::MAX,
+                end: None,
             },
             signal: Arc::default(),
             slot: 0,

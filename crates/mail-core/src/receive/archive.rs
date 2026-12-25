@@ -72,21 +72,22 @@ impl Archive<'_> {
                 (None, Some(uidl))
             }
         };
-        // 先消耗已删除邮件的未配对标识，配对后立即清除原件摘要。后续独立投递仍可入库。
+        // 同一主邮箱的转发地址可能在两次投递之间才完成登记。按完整原件配对，
+        // 保留先到一侧的地址和已读状态。先消耗已删除邮件的标识，防止重新出现。
         if tx.prepare_cached(
-            "UPDATE mail_qq_seen SET uid=coalesce(?6,uid),uidl=coalesce(?7,uidl),fingerprint=NULL
+            "UPDATE mail_qq_seen SET uid=coalesce(?5,uid),uidl=coalesce(?6,uidl),fingerprint=NULL
              WHERE rowid=(SELECT rowid FROM mail_qq_seen WHERE account_id=?1 AND folder=?2
-               AND uid_validity=?3 AND fingerprint=?4 AND alias_id=?5
-               AND ((?6 IS NOT NULL AND uid IS NULL) OR (?7 IS NOT NULL AND uidl IS NULL))
+               AND uid_validity=?3 AND fingerprint=?4
+               AND ((?5 IS NOT NULL AND uid IS NULL) OR (?6 IS NOT NULL AND uidl IS NULL))
                ORDER BY rowid LIMIT 1)"
-        )?.execute(params![self.account,self.folder,self.validity,key,self.alias,uid,uidl])? == 1 {
+        )?.execute(params![self.account,self.folder,self.validity,key,uid,uidl])? == 1 {
             return Ok(true);
         }
         let mut link = tx.prepare_cached(
-            "UPDATE mail_message SET uid=coalesce(?6,uid),qq_uidl=coalesce(?7,qq_uidl),
-                received_at=coalesce(?8,received_at)
+            "UPDATE mail_message SET uid=coalesce(?5,uid),qq_uidl=coalesce(?6,qq_uidl),
+                received_at=coalesce(?7,received_at)
             WHERE id=(SELECT id FROM mail_message WHERE account_id=?1 AND folder=?2 AND uid_validity=?3
-                AND qq_key=?4 AND alias_id=?5 AND ((?6 IS NOT NULL AND uid<0) OR (?7 IS NOT NULL AND uid>0 AND qq_uidl IS NULL))
+                AND qq_key=?4 AND ((?5 IS NOT NULL AND uid<0) OR (?6 IS NOT NULL AND uid>0 AND qq_uidl IS NULL))
                 ORDER BY rowid LIMIT 1)",
         )?;
         let changed = link.execute(params![
@@ -94,7 +95,6 @@ impl Archive<'_> {
             self.folder,
             self.validity,
             key,
-            self.alias,
             uid,
             uidl,
             receipt

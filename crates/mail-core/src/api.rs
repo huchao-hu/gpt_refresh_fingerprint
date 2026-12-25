@@ -230,7 +230,13 @@ impl Mailbox {
             Snapshot {
                 summary_only,
                 known_aliases,
-            } => self.read(|db| storage::snapshot(db, self.read_only, summary_only, known_aliases)),
+            } => {
+                let mut snapshot = self.read(|db| {
+                    storage::snapshot(db, self.read_only, summary_only, known_aliases)
+                })?;
+                self.attach_progress(&mut snapshot);
+                Ok(snapshot)
+            }
             UnreadCounts { alias_ids } => self.read(|db| storage::unread_counts(db, &alias_ids)),
             JobDetail {
                 job_id,

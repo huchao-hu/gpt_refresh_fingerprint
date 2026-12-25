@@ -4,6 +4,7 @@ use rusqlite::params;
 use serde_json::json;
 
 pub struct NoFiles;
+mod icloud_direct;
 mod privacy;
 
 #[test]
@@ -408,7 +409,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
     let info = snapshot(&m);
     assert_eq!(info["accounts"].as_array().unwrap().len(), 2);
-    assert_eq!(info["aliases"].as_array().unwrap().len(), 3);
+    assert_eq!(info["aliases"].as_array().unwrap().len(), 4);
     assert_eq!(
         info["aliases"]
             .as_array()
@@ -416,7 +417,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
             .iter()
             .filter(|row| row["direct"] == true)
             .count(),
-        1
+        2
     );
     assert_eq!(info["jobs"], json!([]));
     let secondary = Mailbox::open(dir.path(), false, |_| {}).unwrap();
@@ -444,7 +445,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        8
+        9
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -474,7 +475,7 @@ fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        8
+        9
     );
     assert_eq!(
         db.query_row(
@@ -506,7 +507,7 @@ fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        8
+        9
     );
     assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
@@ -809,7 +810,7 @@ fn icloud_existing_list_ignores_subscription_and_keeps_apple_relays_out_of_impor
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!((total, relays), (750, 0));
+    assert_eq!((total, relays), (751, 0));
 }
 
 #[test]
@@ -1180,7 +1181,7 @@ fn manual_receive_ends_without_waiting_and_picks_up_later_arrivals_on_the_next_c
 
 #[cfg(windows)]
 #[test]
-fn manual_receive_persists_only_unambiguous_mail_and_resumes_after_disconnect() {
+fn manual_receive_falls_back_to_direct_and_resumes_after_disconnect() {
     let (_d, m, a, b) = setup();
     let c = call(
         &m,
@@ -1235,20 +1236,22 @@ fn manual_receive_persists_only_unambiguous_mail_and_resumes_after_disconnect() 
     assert_eq!(progress(), (55, 0));
     let rest = format!(
         "* SEARCH 54 60 80 81\r\na3 OK search\r\n{}{}",
-        response(4, 60, "note@duck.com, second@duck.com", false),
-        response(5, 80, "second@duck.com", true)
+        response(4, 60, "note@duck.com, second@duck.com", true),
+        response(6, 80, "second@duck.com", true)
     );
     let (session, sent) = imap::tests::open(&rest);
     m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
         .unwrap();
     let commands = String::from_utf8(sent.borrow().clone()).unwrap();
     assert!(commands.contains("UID SEARCH UID 55:80"));
-    assert_eq!(commands.matches("BODY.PEEK[]").count(), 1);
+    assert_eq!(commands.matches("BODY.PEEK[]").count(), 2);
     assert_eq!(progress().0, 81);
     assert!(progress().1 > 0);
     assert_eq!(report.counts[&c], 1);
     assert_eq!(report.counts[&b], 1);
-    assert_eq!(report.unmatched, 1);
+    assert_eq!(report.unmatched, 0);
+    assert_eq!(report.counts[&a], 1);
+    assert_eq!(report.progress.unwrap().fallback_to_direct, 1);
     m.finish(&job, report, Ok(())).unwrap();
     let results = call(
         &m,
@@ -1377,7 +1380,8 @@ fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
     let mut db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
     db.execute_batch(
         "DROP TRIGGER qq_delivery_address;
-        DELETE FROM mail_alias WHERE id=account_id AND service='DUCK';
+        DROP TRIGGER icloud_delivery_address;
+        DELETE FROM mail_alias WHERE id=account_id;
         ALTER TABLE mail_auth DROP COLUMN last_pull_at;
         ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
         ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
@@ -1451,7 +1455,9 @@ fn icloud_v7_upgrade_only_retires_legacy_login_and_preserves_750_aliases() {
     drop(m);
     let db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
     db.execute_batch(
-        "ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
+        "DROP TRIGGER icloud_delivery_address;
+         DELETE FROM mail_alias WHERE id=account_id AND service='ICLOUD';
+         ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
          ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
          PRAGMA user_version=7;",
     )

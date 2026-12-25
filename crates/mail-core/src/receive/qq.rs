@@ -1,9 +1,11 @@
 //! 只在 QQ 默认收件箱等待期间运行。IMAP 仍拥有唯一的增量游标。
-use super::{imap, pop, Archive, Inbox, Job, Mailbox, Original, Settings, Source};
+use super::{
+    imap, pop, AddressBook, Archive, Delivery, Inbox, Job, Mailbox, Original, Settings, Source,
+};
 use crate::{wait::Window, Result};
 use rusqlite::params;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::{self, Read, Write},
     sync::Arc,
     time::Duration,
@@ -19,7 +21,7 @@ pub(super) struct Watch<'a> {
     job: &'a Job,
     window: Window,
     cfg: Settings,
-    aliases: Arc<HashMap<String, String>>,
+    aliases: Arc<AddressBook>,
     validity: u32,
     initialized: i64,
 }
@@ -75,12 +77,22 @@ impl<'a> Watch<'a> {
         self.job.cancelled() || self.window.closed()
     }
 
-    fn target(&self, mail: &imap::Fetched) -> Option<(&str, i64)> {
-        let alias = self
-            .cfg
-            .destination(&self.job.account, &self.aliases, mail)?;
+    fn target(&self, mail: &imap::Fetched) -> Option<(String, i64)> {
+        // POP3 只补收能确定目标的邮件。未登记转发及冲突由 IMAP 按最新索引分拣。
+        if mail
+            .recipients
+            .iter()
+            .any(|address| self.aliases.missing(&self.cfg, address))
+        {
+            return None;
+        }
+        let alias = match self.aliases.destination(&self.cfg, &self.job.account, mail) {
+            Delivery::Child(alias) => alias,
+            Delivery::Direct => self.job.account.clone(),
+            _ => return None,
+        };
         let arrival = mail.qq_received?;
-        (arrival >= self.initialized && self.window.matches_qq(alias, arrival))
+        (arrival >= self.initialized && self.window.matches_qq(&alias, arrival))
             .then_some((alias, arrival))
     }
 
@@ -107,7 +119,7 @@ impl<'a> Watch<'a> {
             };
             let archive = Archive {
                 account: &self.job.account,
-                alias,
+                alias: &alias,
                 folder: &self.cfg.folder,
                 validity: self.validity,
                 qq: true,
@@ -130,7 +142,7 @@ impl<'a> Watch<'a> {
             // 一次连接最多下载一个目标原件。入库后将唤醒并关闭两条连接，先发退出命令。
             client.quit();
             let mut mail = imap::mime::metadata(&raw, None, raw.len() as u32);
-            if self.target(&mail) != Some((alias, arrival)) || self.stopped() {
+            if self.target(&mail) != Some((alias.clone(), arrival)) || self.stopped() {
                 return Ok(None);
             }
             let Ok(parsed) = imap::mime::parse(&raw) else {
@@ -147,7 +159,7 @@ impl<'a> Watch<'a> {
                 .commit(&archive, uidl, &mail, original)
                 .map_err(io::Error::other)?;
             seen.insert(uidl);
-            return Ok(stored.map(|gpt| (alias.to_owned(), gpt)));
+            return Ok(stored.map(|gpt| (alias, gpt)));
         }
         client.quit();
         Ok(None)

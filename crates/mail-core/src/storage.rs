@@ -2,6 +2,7 @@ use crate::{email_key, id, now, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 pub const NETEASE: &str = "NETEASE163";
 pub const NETEASE_HOST: &str = "imap.163.com";
@@ -11,9 +12,9 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        8 => return Ok(()),
-        1..=7 if read_only => return Err("请先在主窗口升级邮箱库".into()),
-        2..=7 => return migrate_message_metadata(db, version),
+        9 => return Ok(()),
+        1..=8 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        2..=8 => return migrate_message_metadata(db, version),
         1 => (),
         0 if !read_only => {
             let tx = db.transaction()?;
@@ -56,7 +57,10 @@ fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
     if version < 7 {
         tx.execute_batch(include_str!("migrate_v7.sql"))?;
     }
-    tx.execute_batch(include_str!("migrate_v8.sql"))?;
+    if version < 8 {
+        tx.execute_batch(include_str!("migrate_v8.sql"))?;
+    }
+    tx.execute_batch(include_str!("migrate_v9.sql"))?;
     tx.commit()?;
     Ok(())
 }
@@ -85,6 +89,114 @@ pub(crate) fn label_ok(label: &str) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) const INCOMPLETE_LOGIN: &str = "请在主邮箱设置中填写完整的 iCloud IMAP 登录邮箱";
+pub(crate) const CONFLICTING_LOGIN: &str = "iCloud IMAP 登录邮箱与已有地址冲突，请核对主邮箱设置";
+
+struct LoginOwner {
+    id: String,
+    email: String,
+    icloud: bool,
+}
+
+/// IMAP 登录名可能与主卡地址不同。按 email_key 统一处理大小写及空白，
+/// 每份快照或导入计划只扫描一次主邮箱，已移除和停用的地址仍保留归属。
+#[derive(Default)]
+pub(crate) struct ImapLogins {
+    owners: HashMap<String, Vec<LoginOwner>>,
+    direct: HashMap<String, String>,
+}
+
+impl ImapLogins {
+    pub(crate) fn load(db: &Connection) -> rusqlite::Result<Self> {
+        let mut stmt = db.prepare_cached(
+            "SELECT a.id,d.email,a.service='ICLOUD',a.imap_login
+             FROM mail_account a JOIN mail_address d ON d.id=a.id ORDER BY a.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut index = Self::default();
+        while let Some(row) = rows.next()? {
+            let Ok(key) = email_key(row.get_ref(3)?.as_str()?) else {
+                continue;
+            };
+            let owner = LoginOwner {
+                id: row.get(0)?,
+                email: row.get(1)?,
+                icloud: row.get(2)?,
+            };
+            if owner.icloud {
+                index.direct.insert(owner.id.clone(), key.clone());
+            }
+            index.owners.entry(key).or_default().push(owner);
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn icloud_owner(&self, key: &str, except: &str) -> Option<&str> {
+        self.owners
+            .get(key)?
+            .iter()
+            .find(|owner| owner.icloud && owner.id != except)
+            .map(|owner| owner.email.as_str())
+    }
+
+    /// 直收登录不能占用其他 IMAP 登录、主卡或任何历史子地址。只有本人的主卡可同名。
+    pub(crate) fn conflict(
+        &self,
+        db: &Connection,
+        service: &str,
+        account: &str,
+        key: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        if service != "ICLOUD" {
+            return Ok(self.icloud_owner(key, account).map(str::to_owned));
+        }
+        if let Some(owner) = self
+            .owners
+            .get(key)
+            .and_then(|rows| rows.iter().find(|o| o.id != account))
+        {
+            return Ok(Some(owner.email.clone()));
+        }
+        db.prepare_cached(
+            "SELECT coalesce(parent.email,d.email) FROM mail_address d
+             LEFT JOIN mail_alias a ON a.id=d.id LEFT JOIN mail_address parent ON parent.id=a.account_id
+             WHERE d.email_key=?1 AND d.id<>?2",
+        )?.query_row(params![key, account], |row| row.get(0)).optional()
+    }
+}
+
+pub(crate) fn icloud_direct_key(db: &Connection, account: &str, login: &str) -> Result<String> {
+    let key = email_key(login).map_err(|_| INCOMPLETE_LOGIN)?;
+    if ImapLogins::load(db)?
+        .conflict(db, "ICLOUD", account, &key)?
+        .is_some()
+    {
+        return Err(CONFLICTING_LOGIN.into());
+    }
+    Ok(key)
+}
+
+pub(crate) fn ensure_not_icloud_login(db: &Connection, key: &str) -> Result<()> {
+    if ImapLogins::load(db)?.icloud_owner(key, "").is_some() {
+        return Err(CONFLICTING_LOGIN.into());
+    }
+    Ok(())
+}
+
+fn validate_login_change(db: &Connection, service: &str, account: &str, login: &str) -> Result<()> {
+    // 旧资料允许使用短用户名登录。保留资料，但不从卡片邮箱或 Apple ID 猜测直收地址。
+    if let Ok(key) = email_key(login) {
+        if ImapLogins::load(db)?
+            .conflict(db, service, account, &key)?
+            .is_some()
+        {
+            return Err(CONFLICTING_LOGIN.into());
+        }
+    }
+    Ok(())
+}
+
 fn address(r: &Row<'_>) -> rusqlite::Result<Value> {
     // Serialize borrowed SQLite text directly into the result, without intermediate Strings.
     Ok(json!({
@@ -204,12 +316,27 @@ fn address_index(db: &Connection, limit: Option<i64>) -> Result<Vec<Value>> {
         Some(_) => db.prepare_cached(&format!("{SQL} LIMIT ?"))?,
         None => db.prepare_cached(SQL)?,
     };
+    let logins = ImapLogins::load(db)?;
     let rows = aliases
         .query_map(rusqlite::params_from_iter(limit), |r| {
             let mut v = address(r)?;
             v["accountId"] = Value::String(r.get(7)?);
             let direct = v["id"] == v["accountId"];
             v["direct"] = direct.into();
+            if direct && v["service"] == "ICLOUD" {
+                let id = r.get_ref(0)?.as_str()?;
+                let email = match logins.direct.get(id) {
+                    None => Err(INCOMPLETE_LOGIN),
+                    Some(key) if logins.conflict(db, "ICLOUD", id, key)?.is_some() => {
+                        Err(CONFLICTING_LOGIN)
+                    }
+                    Some(key) => Ok(key.as_str()),
+                };
+                v["email"] = email.unwrap_or_default().into();
+                if let Err(reason) = email {
+                    v["directIssue"] = reason.into();
+                }
+            }
             // 库内 service 随主邮箱参与组合外键，子地址对外展示实际的别名服务。
             if !direct && v["service"] == NETEASE {
                 v["service"] = "DUCK".into();
@@ -275,6 +402,7 @@ fn save_address(tx: &Transaction<'_>, addr: &Address, kind: &str) -> Result<Stri
     let key = email_key(&addr.email)?;
     label_ok(&addr.label)?;
     if addr.id.is_empty() {
+        ensure_not_icloud_login(tx, &key)?;
         let new = id();
         tx.execute("INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
             params![new,kind,addr.email.trim(),key,addr.label.trim(),now()])?;
@@ -349,6 +477,7 @@ pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
     let key = save_address(&tx, &a.address, "ACCOUNT")?;
     let t = now();
     if a.address.id.is_empty() {
+        validate_login_change(&tx, &a.service, &key, login)?;
         tx.execute("INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
             VALUES(?1,?2,?3,993,?4,?5,1,?6,?6)",params![key,a.service,server,login,folder,t])?;
         for channel in ["IMAP", "SERVICE"] {
@@ -360,12 +489,23 @@ pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
         if service != a.service {
             return Err("不能更换已有邮箱的服务商".into());
         }
-        if old != login || old_folder != folder || !secure {
+        // 旧资料即使已有冲突，也允许修改标签或清理同一登录邮箱的大小写和首尾空白。
+        if old != login && email_key(&old).ok() != email_key(login).ok() {
+            validate_login_change(&tx, &a.service, &key, login)?;
+        }
+        // 旧资料包的登录名可能有首尾空白，表单保存时会去空格。仅修改标签不重置已验证的收件起点。
+        let same_login = old == login || (service == "ICLOUD" && old.trim() == login);
+        if !same_login || old_folder != folder || !secure {
             tx.execute("UPDATE mail_account SET imap_login=?1,imap_host=?2,imap_port=993,folder=?3,tls_enabled=1,updated_at=?4 WHERE id=?5",params![login,server,folder,t,key])?;
             tx.execute("UPDATE mail_auth SET status='PENDING',protected_value=X'',verified_at=0,updated_at=?2 WHERE account_id=?1 AND channel='IMAP'",params![key,t])?;
             tx.execute(
                 "UPDATE mail_cursor SET state='RANGE_CHANGED',updated_at=?2 WHERE account_id=?1",
                 params![key, t],
+            )?;
+        } else if old != login {
+            tx.execute(
+                "UPDATE mail_account SET imap_login=?1,updated_at=?2 WHERE id=?3",
+                params![login, t, key],
             )?;
         }
     }

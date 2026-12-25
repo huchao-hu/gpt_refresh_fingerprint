@@ -10,8 +10,9 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
+    time::{Duration, Instant},
 };
 
 pub enum Work {
@@ -29,10 +30,25 @@ pub enum Work {
     },
 }
 
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Progress {
+    pub checked: u32,
+    pub added: u32,
+    pub direct: u32,
+    pub fallback_to_direct: u32,
+    pub skipped_disabled: u32,
+    pub skipped_removed: u32,
+    pub duplicates: u32,
+    pub unmatched: u32,
+}
+
 #[derive(Default)]
 pub(crate) struct Control {
+    progress: Mutex<Option<(Instant, Progress)>>,
     stopped: AtomicBool,
     window: Option<Window>,
+    manual: Option<Window>,
 }
 
 impl Control {
@@ -46,6 +62,7 @@ impl Control {
         };
         Arc::new(Self {
             window,
+            manual: matches!(work, Work::Receive { .. }).then(Window::manual),
             ..Self::default()
         })
     }
@@ -61,7 +78,7 @@ impl Control {
             return;
         }
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(wait) = &self.window {
+        if let Some(wait) = self.window.as_ref().or(self.manual.as_ref()) {
             wait.close();
         }
     }
@@ -77,6 +94,12 @@ pub(crate) struct Job {
     stop: Arc<Control>,
 }
 impl Job {
+    pub fn manual_connection(&self) -> std::result::Result<&Window, String> {
+        self.stop
+            .manual
+            .as_ref()
+            .ok_or_else(|| "普通收件任务尚未初始化".to_owned())
+    }
     pub fn wait(&self) -> Option<&Window> {
         self.stop.window.as_ref()
     }
@@ -92,6 +115,8 @@ pub(crate) struct Report {
     pub added: u32,
     pub unmatched: u32,
     pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wait: Option<Status>,
 }
@@ -307,6 +332,43 @@ impl Mailbox {
         flag.cancel();
         Ok(json!({"stopping":true}))
     }
+    // 只缓存已提交的累计值。事件和快照不携带原件、授权或逐地址计数表。
+    pub(crate) fn publish_progress(&self, job: &Job, progress: Progress) {
+        let Ok(mut cached) = job.stop.progress.lock() else {
+            return;
+        };
+        if let Some((sent, latest)) = cached.as_mut() {
+            *latest = progress;
+            if sent.elapsed() < Duration::from_millis(250) {
+                return;
+            }
+        }
+        *cached = Some((Instant::now(), progress));
+        drop(cached);
+        (self.notify)(json!({"kind":"RECEIVE_PROGRESS", "accountId":job.account,
+            "jobId":job.id, "sequence":progress.checked, "progress":progress}));
+    }
+
+    pub(crate) fn attach_progress(&self, snapshot: &mut Value) {
+        let Some(rows) = snapshot["jobs"].as_array_mut() else {
+            return;
+        };
+        let Ok(jobs) = self.jobs.lock() else { return };
+        for row in rows
+            .iter_mut()
+            .filter(|r| r["state"] == "RUNNING" && r["kind"] == "RECEIVE")
+        {
+            let Some(control) = row["id"].as_str().and_then(|id| jobs.get(id)) else {
+                continue;
+            };
+            if let Ok(cached) = control.progress.lock() {
+                if let Some((_, progress)) = *cached {
+                    row["progress"] = json!(progress);
+                }
+            }
+        }
+    }
+
     pub(crate) fn wait_mode(&self, job: &Job, mode: Mode) -> Result<()> {
         if !job.cancelled() {
             let mut status = job.wait().ok_or("等待任务未初始化")?.status();
@@ -321,12 +383,16 @@ impl Mailbox {
             json!({"jobId":job.id,"accountId":job.account,"state":state,"kind":job.kind,"scheduledAt":job.due,"waiting":job.wait().is_some()}),
         )
     }
-    pub(crate) fn launch(self: &Arc<Self>, job: Job) -> Result<()> {
-        let job = Arc::new(job);
+    pub(crate) fn register(&self, job: &Job) -> Result<()> {
         self.jobs
             .lock()
             .map_err(|_| "无法启动任务")?
             .insert(job.id.clone(), Arc::clone(&job.stop));
+        Ok(())
+    }
+    pub(crate) fn launch(self: &Arc<Self>, job: Job) -> Result<()> {
+        self.register(&job)?;
+        let job = Arc::new(job);
         let spawn = || -> Result<()> {
             let permit = self.enter()?;
             let task = Arc::clone(&job);
@@ -415,6 +481,11 @@ impl Mailbox {
         {
             // 领取后在首次申请前过期，与领取时已过期一致。已发送的请求保留实际结果。
             ("SKIPPED", crate::icloud::SKIP_EXPIRED.to_owned())
+        } else if job.kind == "RECEIVE" && job.stop.stopped() {
+            (
+                "CANCELLED",
+                format!("已停止收件，保留已归档的 {} 封邮件", report.added),
+            )
         } else if let Err(e) = outcome {
             (
                 if report.added > 0 {
@@ -432,14 +503,38 @@ impl Mailbox {
         } else if job.kind == "RECEIVE" {
             (
                 "SUCCEEDED",
-                format!("新增 {} 封，未匹配 {} 封", report.added, report.unmatched),
+                match report.progress {
+                    Some(p) => format!(
+                        "已检查 {} 封，新增 {} 封，跳过 {} 封",
+                        p.checked,
+                        p.added,
+                        p.checked.saturating_sub(p.added)
+                    ),
+                    None => format!("新增 {} 封，未匹配 {} 封", report.added, report.unmatched),
+                },
             )
         } else {
             ("SUCCEEDED", format!("已创建 {} 个隐私邮箱", report.added))
         };
         report.summary = summary;
-        close_job(&tx, &job.id, state, &report, t)?;
-        tx.commit()?;
+        let saved = close_job(&tx, &job.id, state, &report, t)
+            .and_then(|()| tx.commit().map_err(Into::into));
+        if let Err(err) = saved {
+            if job.kind != "RECEIVE" {
+                return Err(err);
+            }
+            // 完整统计写入失败时单独结束该任务，已逐封提交的收件进度不受影响。
+            // 不重放收件，不把缺失的统计记为成功或空收件。
+            let fallback = Report {
+                summary: "收件统计保存失败，已保留完成部分。请继续收件。".to_owned(),
+                wait: report.wait,
+                ..Report::default()
+            };
+            close_job(&db, &job.id, "INTERRUPTED", &fallback, now())?;
+            drop(db);
+            self.emit(job, "INTERRUPTED");
+            return Ok(());
+        }
         drop(db);
         self.emit(job, state);
         Ok(())
@@ -454,6 +549,7 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
         summary: String,
         unmatched: u32,
         added: u32,
+        progress: Option<Progress>,
         wait: Option<Status>,
     }
     let mut list = db.prepare_cached(
@@ -478,6 +574,9 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
                 "summary":summary, "state":state, "createdAt":r.get::<_,i64>(6)?,
                 "unmatched":report.unmatched, "added":report.added
             });
+            if let Some(progress) = report.progress {
+                row["progress"] = json!(progress);
+            }
             if let Some(wait) = report.wait {
                 row["wait"] = json!(wait);
             }

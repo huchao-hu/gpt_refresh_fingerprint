@@ -53,7 +53,7 @@ impl Mailbox {
             }
             let mut reauth = false;
             let result = self.run_batch(job, report, |label| {
-                let outcome = create_one(&mut flow, &key, label);
+                let outcome = create_one(self, &mut flow, &key, label);
                 reauth = outcome.as_ref().is_err_and(Failure::needs_apple_login);
                 outcome
             });
@@ -74,7 +74,7 @@ fn rejected(status: u16) -> Failure {
     }
 }
 
-fn create_one(flow: &mut Flow<'_>, key: &str, label: &str) -> Outcome {
+fn create_one(mailbox: &Mailbox, flow: &mut Flow<'_>, key: &str, label: &str) -> Outcome {
     if flow.session.expired() {
         return Err(Failure::AppleExpiredBeforeSubmit);
     }
@@ -98,6 +98,17 @@ fn create_one(flow: &mut Flow<'_>, key: &str, label: &str) -> Outcome {
         .ok_or_else(|| Failure::Apple("Apple 未返回可用的 iCloud 候选地址，未提交创建".into()))?;
     if failed(&data) {
         return Err(Failure::Rejected);
+    }
+    // 申请候选地址还未提交创建。确认前核对本机主卡、直收和历史隐私地址，网络期间不持有锁。
+    if mailbox
+        .db()
+        .and_then(|db| crate::provider::address_taken(&db, &candidate))
+        .map_err(|e| Failure::Apple(e.to_string()))?
+    {
+        return Err(Failure::Conflict {
+            candidate,
+            submitted: false,
+        });
     }
     if (flow.stopped)() {
         return Err(Failure::Apple("已停止，未提交创建".into()));
@@ -247,7 +258,7 @@ fn icloud_expiry_at_first_candidate_preserves_unsent_job() {
     };
     let mut report = Report::default();
     let result = m.run_batch(&job, &mut report, |label| {
-        create_one(&mut flow, "key", label)
+        create_one(&m, &mut flow, "key", label)
     });
     m.finish(&job, report, result).unwrap();
     let summary = call(&m, json!({"action":"snapshot"}));

@@ -6,6 +6,7 @@ fn existing_qq_upgrades_once_without_changing_disabled_alias_cursor_or_read_stat
     ready(&m, &owner, "IMAP");
     let db = m.db().unwrap();
     db.execute_batch("DROP TRIGGER qq_delivery_address;
+        DROP TRIGGER icloud_delivery_address;
         ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
         ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
         DELETE FROM mail_alias WHERE id=account_id;
@@ -101,7 +102,7 @@ fn icloud_page_removal_is_scoped_and_later_pull_cannot_revive_addresses() {
         WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<50)
         INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
         SELECT a.id||n,a.account_id,a.id,'INBOX',1,row_number() OVER (), 's','OpenAI',n,2,n%2,'COMPLETE',1,1
-        FROM mail_alias a CROSS JOIN numbers WHERE a.service='ICLOUD';
+        FROM mail_alias a CROSS JOIN numbers WHERE a.service='ICLOUD' AND a.id<>a.account_id;
         INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at) SELECT id,X'1234',1,1 FROM mail_message;
         COMMIT;").unwrap();
     let state = snapshot(&m);
@@ -109,7 +110,7 @@ fn icloud_page_removal_is_scoped_and_later_pull_cannot_revive_addresses() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|a| a["accountId"] == owner)
+        .filter(|a| a["accountId"] == owner && a["direct"] == false)
         .take(50)
         .collect();
     let preview = call(&m, json!({"action":"aliasRemovalPreview","items":selected}));

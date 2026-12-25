@@ -172,9 +172,10 @@ impl Status {
 }
 
 fn classify(db: &Connection, target: &Owner, aliases: &[Alias]) -> Result<Vec<Status>> {
+    let logins = storage::ImapLogins::load(db)?;
     let mut by_email = db.prepare_cached(
         "SELECT ifnull(a.account_id,''),ifnull(a.remote_id,''),ifnull(parent.email,d.email)
-         FROM mail_address d LEFT JOIN mail_alias a ON a.id=d.id
+         FROM mail_address d LEFT JOIN mail_alias a ON a.id=d.id AND a.id<>a.account_id
          LEFT JOIN mail_address parent ON parent.id=a.account_id WHERE d.email_key=?",
     )?;
     let mut by_remote = db.prepare_cached(
@@ -210,6 +211,10 @@ fn classify(db: &Connection, target: &Owner, aliases: &[Alias]) -> Result<Vec<St
                 return Err("清单中的同一地址对应多个服务标识，已停止导入".into());
             }
             result.push(Status::Duplicate);
+            continue;
+        }
+        if let Some(owner) = logins.icloud_owner(&a.email, "") {
+            result.push(Status::Conflict(owner.to_owned()));
             continue;
         }
         let local = by_email

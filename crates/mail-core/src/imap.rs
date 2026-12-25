@@ -113,6 +113,17 @@ pub fn connect_reporting(
     login_socket(socket, host, login, password, folder, progress, None)
 }
 
+pub(crate) fn connect_manual(
+    host: &str,
+    login: &str,
+    password: &str,
+    folder: &str,
+    control: &crate::wait::Window,
+) -> Result<Session<TlsStream<crate::wait::Socket>>, String> {
+    let socket = control.connect(host.to_owned(), 993, CONNECT_TIMEOUT, IO_TIMEOUT)?;
+    login_socket(socket, host, login, password, folder, &|_| Ok(()), None)
+}
+
 pub(crate) fn connect_wait(
     host: &str,
     login: &str,

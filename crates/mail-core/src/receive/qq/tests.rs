@@ -256,7 +256,7 @@ fn direct_and_forwarded_recipients_do_not_end_each_others_wait() {
 
 #[test]
 fn pop_direct_watch_skips_forwarded_unknown_and_conflicting_recipients() {
-    let (_dir, m, account, child) = setup();
+    let (_dir, m, account, _child) = setup();
     ready(&m, &account, "IMAP");
     let t = now();
     let Reservation::Started(job) = jobs::reserve(
@@ -277,10 +277,14 @@ fn pop_direct_watch_skips_forwarded_unknown_and_conflicting_recipients() {
         current: super::super::cursor(&db, &account, "INBOX")
             .unwrap()
             .unwrap(),
-        aliases: Arc::new(HashMap::from([
-            ("owner@qq.com".into(), account.clone()),
-            ("note@duck.com".into(), child),
-        ])),
+        aliases: Arc::new(
+            AddressBook::load(
+                &db,
+                &account,
+                &super::super::settings(&db, &account).unwrap(),
+            )
+            .unwrap(),
+        ),
     };
     drop(db);
     let watch = Watch::new(&m, &job, job.wait().unwrap(), &inbox);
@@ -539,10 +543,16 @@ fn qq_bounded_tail_handles_reordered_uidls_and_skips_other_or_historical_bodies(
     let inbox = Inbox {
         cfg: super::super::settings(&db, &account).unwrap(),
         current: cursor,
-        aliases: Arc::new(HashMap::from([
-            ("note@duck.com".into(), alias),
-            ("other@duck.com".into(), "other".into()),
-        ])),
+        aliases: Arc::new({
+            let mut book = AddressBook::default();
+            book.entries
+                .insert("note@duck.com".into(), super::super::Address::Active(alias));
+            book.entries.insert(
+                "other@duck.com".into(),
+                super::super::Address::Active("other".into()),
+            );
+            book
+        }),
     };
     drop(db);
     let watch = Watch::new(&m, &job, job.wait().unwrap(), &inbox);
