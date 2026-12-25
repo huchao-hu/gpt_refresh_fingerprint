@@ -8,6 +8,33 @@ const context = vm.createContext({ window: {}, URL });
 vm.runInContext(readFileSync(join(__dirname, "../ui/mail-view.js"), "utf8"), context);
 const { imageResolver, hasExternal } = context.window.MailView;
 
+test("长原文不枚举无属性节点或回写不变样式，仍处理危险属性和内嵌图片", () => {
+  let scans = 0, writes = 0;
+  const element = (localName, attrs = {}) => ({
+    localName, namespaceURI: "http://www.w3.org/1999/xhtml", attrs,
+    hasAttributes: () => !!Object.keys(attrs).length,
+    getAttributeNames() { scans++; return Object.keys(attrs); },
+    getAttribute: name => attrs[name],
+    hasAttribute: name => name in attrs,
+    setAttribute(name, value) { writes++; attrs[name] = value; },
+    removeAttribute(name) { delete attrs[name]; },
+  });
+  const cell = element("td", { style: "padding:4px", onclick: "bad()" });
+  const image = element("img", { src: "cid:photo", onerror: "bad()" });
+  const background = element("span", { style: "background:url(https://example.test/pixel)" });
+  const rows = [...Array.from({ length: 2000 }, () => element("tr")), cell, image, background];
+  const doc = { createElement: () => ({ content: { querySelectorAll: () => rows } }) };
+  const src = "data:image/png;base64,YWJj";
+  const view = { window: {}, document: doc, URL };
+  vm.runInNewContext(readFileSync(join(__dirname, "../ui/mail-view.js"), "utf8"), view);
+  view.window.MailView.render("", [{ cid: "photo", src }], false);
+  assert.deepEqual(cell.attrs, { style: "padding:4px" });
+  assert.deepEqual(image.attrs, { src, referrerpolicy: "no-referrer" });
+  assert.deepEqual(background.attrs, { style: "background:none" });
+  assert.equal(scans, 3);
+  assert.equal(writes, 3);
+});
+
 test("正文按 CID 和 Content-Location 匹配原图，外链和脚本默认不加载", () => {
   const src = "data:image/png;base64,YWJj";
   const images = [{ cid: "Logo@example.test", location: "https://img.test/logo.png", src },

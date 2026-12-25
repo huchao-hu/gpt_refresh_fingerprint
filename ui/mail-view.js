@@ -50,10 +50,10 @@
 
   function render(html, images, remote) {
     const resolve = imageResolver(images, remote);
-    const css = value => value.replace(/url\(\s*(['"]?)([^'"()\r\n]*)\1\s*\)/gi, (_, quote, path) => {
+    const css = value => /url\(/i.test(value) ? value.replace(/url\(\s*(['"]?)([^'"()\r\n]*)\1\s*\)/gi, (_, quote, path) => {
       const src = resolve(path);
       return src ? `url("${src.replace(/["<>\\]/g, encodeURIComponent)}")` : "none";
-    });
+    }) : value;
     const template = document.createElement("template");
     template.innerHTML = html.replace(/<body(?=\s|>)/i, "<div").replace(/<\/body\s*>/i, "</div>");
     for (const node of template.content.querySelectorAll("*")) {
@@ -62,16 +62,23 @@
         node.remove();
         continue;
       }
-      for (const name of node.getAttributeNames()) {
-        const value = node.getAttribute(name);
-        if (name === "style") node.setAttribute(name, css(value));
-        else if ((tag === "img" && name === "src") || name === "background") {
-          const src = resolve(value);
-          if (src) node.setAttribute(name, src);
-          else node.removeAttribute(name);
-        } else if (!attributes.has(name)) node.removeAttribute(name);
+      // 长表格中多数单元格没有属性或只有排版样式。逐个校验标签，仅回写有变化的值。
+      if (node.hasAttributes()) {
+        for (const name of node.getAttributeNames()) {
+          if (name === "style") {
+            const style = node.getAttribute(name), safe = css(style);
+            if (style !== safe) node.setAttribute(name, safe);
+          } else if ((tag === "img" && name === "src") || name === "background") {
+            const value = node.getAttribute(name), src = resolve(value);
+            if (!src) node.removeAttribute(name);
+            else if (src !== value) node.setAttribute(name, src);
+          } else if (!attributes.has(name)) node.removeAttribute(name);
+        }
       }
-      if (tag === "style") node.textContent = css(node.textContent);
+      if (tag === "style") {
+        const style = node.textContent, safe = css(style);
+        if (style !== safe) node.textContent = safe;
+      }
       if (tag === "img") {
         if (!node.hasAttribute("src")) node.replaceWith(document.createTextNode(node.getAttribute("alt") || ""));
         else node.setAttribute("referrerpolicy", "no-referrer");

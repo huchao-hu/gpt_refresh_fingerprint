@@ -53,6 +53,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       }
     }
     set innerHTML(markup) {
+      this.writes = (this.writes || 0) + 1;
       this.html = markup;
       for (const [, id] of markup.matchAll(/\bid="([\w-]+)"/g)) dom.set(id, new Element(id));
     }
@@ -329,6 +330,8 @@ test("HTML 原文使用独立沙箱，可切换纯文本和按封加载外部图
   }) } });
   await view.api.open();
   await view.click("read:0");
+  // 先在惰性模板中设置安全原文，避免空白 iframe 挂载后再导航一次。
+  assert.match(view.body(), /<template id="mailOriginalMount"><iframe id="mailOriginal"[^>]*><\/iframe><\/template>/);
   assert.match(view.body(), /iframe[^>]*sandbox=""[^>]*referrerpolicy="no-referrer"/);
   assert.match(view.body(), /&lt;to@example.test&gt;/);
   assert.match(view.body(), /&lt;b&gt;副本&lt;\/b&gt;/);
@@ -656,6 +659,168 @@ test("窄窗口先选地址，折叠侧栏回到双栏，长列表只挂载当�
   view.api.close();
 });
 
+test("窄窗口从邮件返回同页地址恢复滚动，翻页后从顶部开始", async () => {
+  const many = Array.from({ length: 150 }, (_, i) => ({
+    ...aliases[0], id: "a" + i, email: "alias" + i + "@example.test",
+  }));
+  const view = fixture({ data: { aliases: many } });
+  view.root.clientWidth = 664;
+  await view.api.open();
+  await view.click("aliasPage:1");
+  view.el("aliasList").scrollTop = 1030;
+  await view.click("alias:32");
+  assert.equal(view.calls.at(-1).aliasId, "a82");
+  await view.click("aliases");
+  assert.equal(view.el("aliasList").scrollTop, 1030);
+  await view.click("aliasPage:2");
+  assert.equal(view.el("aliasList").scrollTop, 0);
+  view.api.close();
+});
+
+test("双栏重复点击当前地址保留勾选、查询和滚动，独立刷新仍会查库", async () => {
+  const view = fixture();
+  await view.api.open();
+  view.input("mailQuery", "报价");
+  view.input("mailGptOnly", true);
+  await view.flushSearch();
+  view.el("mailPickAll").checked = true;
+  view.change("mailPickAll");
+  view.el("letters").scrollTop = 638;
+  view.calls.length = 0;
+  await view.click("alias:0");
+  assert.equal(view.calls.length, 0);
+  assert.equal(view.el("letters").scrollTop, 638);
+  assert.match(view.el("mailSelection").html, /已选 1 封/);
+  await view.api.refresh();
+  assert.equal(view.calls.at(-1).query, "报价");
+  assert.equal(view.calls.at(-1).gptOnly, true);
+  view.api.close();
+});
+
+test("地址联想只提交最后一个词，关闭和打码丢弃未执行的搜索", async () => {
+  const view = fixture();
+  await view.api.open();
+  view.calls.length = 0;
+  for (const term of ["se", "sec", "second@"]) view.input("aliasQuery", term);
+  assert.equal(view.calls.length, 0);
+  await view.flushSearch();
+  assert.deepEqual(view.calls.map(r => r.action), ["unreadCounts", "messages"]);
+  assert.equal(view.calls.at(-1).aliasId, "alias-b");
+  view.input("aliasQuery", "first@");
+  view.api.context({ privacy: true });
+  await view.flushSearch();
+  assert.doesNotMatch(view.body(), /first@|second@/);
+  view.api.context({ privacy: false });
+  view.input("aliasQuery", "first@");
+  view.api.close();
+  assert.equal(view.timers.size, 0);
+});
+
+test("切换时上一请求尚未结束，合并中间选择且最终地址不被旧请求阻塞或覆盖", async () => {
+  let finish;
+  const rows = Array.from({ length: 8 }, (_, i) => ({
+    ...aliases[0], id: "a" + i, email: "alias" + i + "@example.test",
+  }));
+  const view = fixture({ data: { aliases: rows }, handle: {
+    messages: ({ aliasId }) => aliasId === "a1" ? new Promise(done => { finish = done; })
+      : { total: 1, items: [{ ...message, subject: "目标 " + aliasId }] },
+  } });
+  await view.api.open();
+  view.calls.length = 0;
+  const first = view.click("alias:1");
+  for (let i = 2; i < 8; i++) await view.click("alias:" + i);
+  await view.flushSearch();
+  assert.match(view.letters(), /目标 a7/);
+  finish({ total: 0, items: [] });
+  await first;
+  assert.deepEqual(view.calls.map(r => r.aliasId), ["a1", "a7"]);
+  assert.match(view.letters(), /目标 a7/);
+  view.api.close();
+});
+
+test("详情返回保留滚动并复查，未变的同页邮件只绘制一次，变更仍可见", async () => {
+  let subject = "原主题";
+  const view = fixture({ handle: {
+    detail: () => ({ body: "邮件" }),
+    messages: () => ({ total: 1, items: [{ ...message, readAt: 1, subject }] }),
+  } });
+  await view.api.open();
+  view.el("letters").scrollTop = 320;
+  await view.click("read:0");
+  await view.click("backInbox");
+  await tick();
+  assert.equal(view.el("letters").writes, 1);
+  assert.equal(view.el("letters").scrollTop, 320);
+  assert.equal(view.calls.at(-1).action, "messages");
+  await view.click("read:0");
+  subject = "更新主题";
+  await view.click("backInbox");
+  await tick();
+  assert.match(view.letters(), /更新主题/);
+  view.api.close();
+});
+
+test("无关收件通知不重查当前页，任务摘要变化仍更新，合并通知覆盖所有相关主邮箱", async () => {
+  const view = fixture();
+  await view.api.open();
+  await view.click("jobs");
+  const writes = view.el("mailDialog").writes;
+  const emit = accountId => view.listeners.forEach(fn => fn({ payload: {
+    accountId, state: "SUCCEEDED", kind: "RECEIVE", jobId: "other-job",
+  } }));
+  view.calls.length = 0;
+  emit("other");
+  await tick();
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot"]);
+  assert.equal(view.el("mailDialog").writes, writes);
+  view.store.jobs = [{ id: "other-job", accountId: "other", kind: "RECEIVE", state: "SUCCEEDED", summary: "收件完成" }];
+  view.calls.length = 0;
+  emit("other");
+  emit(account.id);
+  await tick();
+  assert.match(view.el("mailDialog").html, /收件完成/);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "unreadCounts", "messages"]);
+  view.api.close();
+});
+
+test("等待用户输完查询时，任务进度和其它主邮箱收件不能提前提交查询", async () => {
+  const view = fixture();
+  await view.api.open();
+  view.calls.length = 0;
+  view.input("mailQuery", "设计");
+  view.notify("RUNNING", "RECEIVE");
+  await tick();
+  view.listeners.forEach(fn => fn({ payload: { accountId: "other", kind: "RECEIVE", state: "SUCCEEDED" } }));
+  await tick();
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "snapshot"]);
+  view.input("mailQuery", "设计评审");
+  await view.flushSearch();
+  assert.deepEqual(view.calls.filter(r => r.action === "messages").map(r => r.query), ["设计评审"]);
+  view.api.close();
+});
+
+test("同页其他主邮箱有新信只更新角标，不查询当前地址，手动刷新不受范围限制", async () => {
+  const view = fixture({ data: {
+    accounts: [account, { ...account, id: "other", email: "other@example.test" }],
+    aliases: [aliases[0], { ...aliases[1], accountId: "other", unread: 0 }],
+  } });
+  await view.api.open();
+  view.calls.length = 0;
+  view.store.aliases[1].unread = 7;
+  const emit = () => view.listeners.forEach(fn => fn({ payload: {
+    accountId: "other", kind: "RECEIVE", state: "SUCCEEDED",
+  } }));
+  emit();
+  await tick();
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "unreadCounts"]);
+  assert.match(view.el("mailBadge1").html, />7</);
+  view.calls.length = 0;
+  emit();
+  await view.api.refresh();
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "unreadCounts", "messages"]);
+  view.api.close();
+});
+
 test("任务通知合并读取摘要，手动刷新保留完整范围，跨页搜索读取对应未读数", async () => {
   const many = Array.from({ length: 10000 }, (_, i) => ({
     ...aliases[0], id: "a" + i, email: "alias" + i + "@example.test",
@@ -667,7 +832,7 @@ test("任务通知合并读取摘要，手动刷新保留完整范围，跨页�
   await tick();
   assert.deepEqual(view.calls, [{ action: "snapshot", summaryOnly: true, knownAliases: { count: 10000, first: "a0" } }]);
   view.input("aliasQuery", "Alias9999@");
-  await tick();
+  await view.flushSearch();
   assert.match(view.body(), /alias9999@example\.test/);
   assert.deepEqual(view.calls.find(r => r.action === "unreadCounts").aliasIds, ["a9999"]);
   view.calls.length = 0;

@@ -158,7 +158,6 @@
 #panel-mail .details .stamp { vertical-align: middle; }
 #panel-mail .main-ops { gap: 20px; }
 #panel-mail .mail-row:last-child { border-bottom: 0; }
-#panel-mail .inbox>.note~.list-scroll .mail-row { padding-block: 11.5px; }
 #panel-mail .wide-alias .blank { grid-column: 1/-1; }
 #panel-mail .content-head .line .address { overflow-wrap: anywhere; }
 #panel-mail .dialog-main * { overflow-wrap: anywhere; }

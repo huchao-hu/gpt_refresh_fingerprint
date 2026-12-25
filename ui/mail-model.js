@@ -56,11 +56,13 @@
         running = null;
       }
     }
-    return (load, summaryOnly) => {
-      if (queued) {
-        queued.load ||= load;
-        queued.summaryOnly &&= summaryOnly;
-      } else queued = { load, summaryOnly };
+    return (load, summaryOnly, accounts) => {
+      queued ??= { load: false, summaryOnly: true, accounts: new Set() };
+      queued.load ||= load;
+      queued.summaryOnly &&= summaryOnly;
+      // 一轮内多主邮箱可能同时完成收件。手动刷新没有范围限制，始终优先。
+      if (load && !accounts) queued.accounts = null;
+      else if (load && queued.accounts) for (const id of accounts) queued.accounts.add(id);
       running ??= Promise.resolve().then(drain);
       return running;
     };
