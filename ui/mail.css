@@ -86,6 +86,7 @@
 #panel-mail input::placeholder { color: #9bacc2; }
 #panel-mail .filter { width: 34px; height: 34px; border-radius: 9px; flex: none; background: var(--ct-control); border-color: var(--ct-border); color: var(--text-primary); }
 #panel-mail .filter.focus { background: #203c61; border-color: #569de7; }
+/* 保留滚轮和触控板的小幅位移，按行吸附会让不足半行的滚动回弹。 */
 #panel-mail .list-scroll { overflow: auto; min-height: 0; flex: 1; overscroll-behavior: contain; }
 #panel-mail .alias-list { padding: 2px 8px 8px; }
 #panel-mail .alias-row { display: flex; width: 100%; gap: 10px; align-items: center; padding: 11px 10px; border: 1px solid transparent; border-radius: 10px; background: none; text-align: left; margin-top: 3px; min-width: 0; line-height: 1.5; }
@@ -158,8 +159,6 @@
 #panel-mail .main-ops { gap: 20px; }
 #panel-mail .mail-row:last-child { border-bottom: 0; }
 #panel-mail .inbox>.note~.list-scroll .mail-row { padding-block: 11.5px; }
-#panel-mail .list-scroll .mail-row { scroll-snap-align: start; }
-#panel-mail .list-scroll { scroll-snap-type: y proximity; }
 #panel-mail .wide-alias .blank { grid-column: 1/-1; }
 #panel-mail .content-head .line .address { overflow-wrap: anywhere; }
 #panel-mail .dialog-main * { overflow-wrap: anywhere; }
