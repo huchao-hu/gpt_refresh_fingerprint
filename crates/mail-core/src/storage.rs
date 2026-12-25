@@ -11,9 +11,9 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        7 => return Ok(()),
-        1..=6 if read_only => return Err("请先在主窗口升级邮箱库".into()),
-        2..=6 => return migrate_message_metadata(db, version),
+        8 => return Ok(()),
+        1..=7 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        2..=7 => return migrate_message_metadata(db, version),
         1 => (),
         0 if !read_only => {
             let tx = db.transaction()?;
@@ -53,7 +53,10 @@ fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
     if version < 6 {
         tx.execute_batch(include_str!("migrate_v6.sql"))?;
     }
-    tx.execute_batch(include_str!("migrate_v7.sql"))?;
+    if version < 7 {
+        tx.execute_batch(include_str!("migrate_v7.sql"))?;
+    }
+    tx.execute_batch(include_str!("migrate_v8.sql"))?;
     tx.commit()?;
     Ok(())
 }
@@ -106,6 +109,13 @@ fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         v["region"] = Value::String(r.get(23)?);
         v["appleLogin"] = Value::String(r.get(24)?);
         v["lastPullAt"] = Value::from(r.get::<_, i64>(25)?);
+        if v["serviceStatus"] == "READY" {
+            if let Some(expires) = crate::icloud::deadline(r.get(26)?, now()) {
+                v["cloudExpiresAt"] = Value::from(expires);
+            } else {
+                v["serviceStatus"] = Value::from("REAUTH");
+            }
+        }
     }
     v["schedule"] = if let Some(enabled) = r.get::<_, Option<bool>>(13)? {
         json!({
@@ -151,7 +161,7 @@ fn read_snapshot(
         ifnull(c.initialized_at,0),ifnull(c.last_checked_at,0),s.enabled,s.cron_expr,s.zone_id,s.create_count,
         s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993),
         coalesce(nullif(sv.login_region,''),a.region),
-        coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0)
+        coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0),coalesce(sv.icloud_login_at,0)
         FROM mail_address d JOIN mail_account a ON d.id=a.id
         LEFT JOIN mail_auth im ON im.account_id=a.id AND im.channel='IMAP'
         LEFT JOIN mail_auth sv ON sv.account_id=a.id AND sv.channel='SERVICE'

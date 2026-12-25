@@ -2248,6 +2248,7 @@ dependencies = [
  "getrandom 0.4.4",
  "hex",
  "imap",
+ "imap-proto",
  "mail-parser",
  "mio 1.2.6",
  "native-tls",

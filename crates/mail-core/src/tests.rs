@@ -117,8 +117,12 @@ pub fn ready(m: &Mailbox, a: &str, channel: &str) {
     };
     let db = m.db().unwrap();
     db.execute(
-        "UPDATE mail_auth SET protected_value=?3,status='READY' WHERE account_id=?1 AND channel=?2",
-        params![a, channel, data],
+        "UPDATE mail_auth SET protected_value=?3,status='READY',
+         icloud_login_at=CASE WHEN channel='SERVICE' AND EXISTS(
+             SELECT 1 FROM mail_account WHERE id=?1 AND service='ICLOUD'
+         ) THEN ?4 ELSE 0 END
+         WHERE account_id=?1 AND channel=?2",
+        params![a, channel, data, now()],
     )
     .unwrap();
     if channel == "IMAP" {
@@ -440,7 +444,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        7
+        8
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -470,7 +474,7 @@ fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        7
+        8
     );
     assert_eq!(
         db.query_row(
@@ -502,7 +506,7 @@ fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        7
+        8
     );
     assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
@@ -1358,7 +1362,7 @@ fn v4_upgrade_keeps_auth_and_direct_mail_then_deletes_only_the_selected_copy() {
 }
 
 #[test]
-fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_time() {
+fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
     let (dir, m, _, _) = setup();
     let a = call(
         &m,
@@ -1375,6 +1379,8 @@ fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_
         "DROP TRIGGER qq_delivery_address;
         DELETE FROM mail_alias WHERE id=account_id AND service='DUCK';
         ALTER TABLE mail_auth DROP COLUMN last_pull_at;
+        ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
+        ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
         PRAGMA user_version=5;
         UPDATE mail_auth SET login_region='CN',verified_at=100 WHERE channel='SERVICE';",
     )
@@ -1384,11 +1390,11 @@ fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_
         "SELECT protected_value FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND verified_at=100",
         [&a], |r| r.get::<_,Vec<u8>>(0)).unwrap()
     };
-    let blob = saved(&db);
+    assert!(!saved(&db).is_empty());
     assert!(storage::init(&mut db, true).is_err());
     drop(db);
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
-    assert_eq!(blob, saved(&m.db().unwrap()));
+    assert!(saved(&m.db().unwrap()).is_empty());
     let data = snapshot(&m);
     let account = data["accounts"]
         .as_array()
@@ -1396,10 +1402,69 @@ fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_
         .iter()
         .find(|item| item["id"] == a)
         .unwrap();
-    assert_eq!(account["serviceStatus"], "READY");
+    assert_eq!(account["serviceStatus"], "REAUTH");
     assert_eq!(account["imapStatus"], "READY");
     assert_eq!(account["region"], "CN");
     assert_eq!(account["lastPullAt"], 0);
+}
+
+#[test]
+fn icloud_v7_upgrade_only_retires_legacy_login_and_preserves_750_aliases() {
+    let (dir, m, duck, _) = setup();
+    let cloud = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"v7@icloud.com"}),
+    )["id"]
+        .clone();
+    let account = cloud.as_str().unwrap();
+    ready(&m, &duck, "SERVICE");
+    ready(&m, account, "SERVICE");
+    ready(&m, account, "IMAP");
+    let rows: Vec<_> = (0..750)
+        .map(|n| json!({"emailAddress":format!("v7-{n}@icloud.com"),"id":format!("id-{n}")}))
+        .collect();
+    let preview = preview_fixture(
+        &m,
+        &cloud,
+        &json!({"privateEmailList":rows,"inactivePrivateEmailList":[]}),
+    )
+    .unwrap();
+    let saved = call(
+        &m,
+        json!({"action":"syncApply","previewId":preview["previewId"]}),
+    );
+    assert_eq!(saved["added"], 750);
+    call(
+        &m,
+        json!({"action":"saveSchedule","accountId":account,"cron":"0 0 9 * * *","zone":"Asia/Shanghai","enabled":true,"count":1,"revision":0}),
+    );
+    let mut expected = snapshot(&m);
+    let card = expected["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["id"] == cloud)
+        .unwrap();
+    assert!(card["lastPullAt"].as_i64().unwrap() > 0);
+    card["serviceStatus"] = json!("REAUTH");
+    card.as_object_mut().unwrap().remove("cloudExpiresAt");
+    drop(m);
+    let db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
+         ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
+         PRAGMA user_version=7;",
+    )
+    .unwrap();
+    drop(db);
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    assert_eq!(snapshot(&m), expected);
+    // 升级登录后再次启动，不得再清理一次。
+    ready(&m, account, "SERVICE");
+    let logged_in = snapshot(&m);
+    drop(m);
+    let reopened = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    assert_eq!(snapshot(&reopened), logged_in);
 }
 
 #[test]

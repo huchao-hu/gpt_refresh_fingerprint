@@ -9,6 +9,7 @@ use ::imap::{
     types::UnsolicitedResponse,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use imap_proto::{AttributeValue, MailboxDatum, Response, ResponseCode, Status};
 use native_tls::{Protocol, TlsConnector, TlsStream};
 
 pub(crate) mod mime;
@@ -21,7 +22,10 @@ pub const AUTH_ERROR: &str =
 const READ_ERROR: &str = "读取 IMAP 邮件失败，请检查网络后重试。";
 const CLIENT_REJECTED: &str =
     "网易 163 限制了本次客户端连接，请登录网页邮箱检查安全提醒和 IMAP 服务设置后再试。";
-const UID_ERROR: &str = "邮箱未返回有效的 UIDVALIDITY 和 UIDNEXT，无法安全地增量同步。";
+const VALIDITY_ERROR: &str = "邮箱未返回有效的 UIDVALIDITY，无法安全地增量同步。";
+const UID_ERROR: &str = "邮箱未返回有效的 UIDNEXT，无法安全地增量同步。";
+const TAIL_ERROR: &str = "无法确认网易 163 收件起点，请稍后重试。";
+const SEARCH_ERROR: &str = "查询 IMAP 邮件 UID 失败，请稍后重试。";
 pub(crate) const MAX_BYTES: usize = 25 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -49,9 +53,42 @@ pub enum IdleOutcome {
 
 pub struct Session<S: Read + Write = TlsStream<TcpStream>> {
     client: ::imap::Session<Bounded<S>>,
+    bounds: Bounds,
+    netease: bool,
+    pending_exists: bool,
+    logout: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Bounds {
     validity: u32,
     next_uid: u32,
-    logout: bool,
+    // 网易按封数分页，即使服务端重新提供 UIDNEXT 也可能有很大的 UID 空洞。
+    exists: Option<u32>,
+    inferred: bool,
+}
+
+impl From<(u32, u32)> for Bounds {
+    fn from((validity, next_uid): (u32, u32)) -> Self {
+        Self {
+            validity,
+            next_uid,
+            exists: None,
+            inferred: false,
+        }
+    }
+}
+
+impl Bounds {
+    pub(crate) fn resume(self, saved: Option<(u32, u32)>) -> (u32, u32) {
+        // 末封被删除后，最大可见 UID 会减小，但同一 UIDVALIDITY 内不会重用 UID。
+        if let Some((validity, next)) = saved {
+            if self.inferred && self.validity == validity {
+                return (validity, self.next_uid.max(next));
+            }
+        }
+        (self.validity, self.next_uid)
+    }
 }
 
 pub fn connect(host: &str, login: &str, password: &str, folder: &str) -> Result<Session, String> {
@@ -153,6 +190,120 @@ fn login_socket<S: Read + Write>(
     )
 }
 
+// imap::Mailbox 把未返回 EXISTS 和明确的 0 EXISTS 都表示为 0。
+// 用相同的协议解析器保留缺失值，只接收结构化响应，不从提示文字中猜测 UID。
+#[derive(Default)]
+struct NeteaseReply {
+    validity: Option<u32>,
+    next: Option<u32>,
+    exists: Option<u32>,
+    uid: Option<u32>,
+    search: Option<Vec<u32>>,
+}
+
+impl NeteaseReply {
+    fn parse(
+        mut data: &[u8],
+        sequence: Option<u32>,
+        error: &'static str,
+    ) -> Result<Self, &'static str> {
+        let mut reply = Self::default();
+        while !data.is_empty() {
+            let (rest, response) = Response::from_bytes(data).map_err(|_| error)?;
+            data = rest;
+            match response {
+                Response::MailboxData(MailboxDatum::Exists(count)) => {
+                    if reply.exists.replace(count).is_some_and(|n| n != count) {
+                        return Err(error);
+                    }
+                }
+                Response::Data {
+                    status: Status::Ok,
+                    code,
+                    information,
+                }
+                | Response::Done {
+                    status: Status::Ok,
+                    code,
+                    information,
+                    ..
+                } => match code {
+                    Some(ResponseCode::UidValidity(value)) => {
+                        if value == 0 || reply.validity.replace(value).is_some_and(|n| n != value) {
+                            return Err(VALIDITY_ERROR);
+                        }
+                    }
+                    Some(ResponseCode::UidNext(value)) => {
+                        if value == 0 || reply.next.replace(value).is_some_and(|n| n != value) {
+                            return Err(UID_ERROR);
+                        }
+                    }
+                    Some(ResponseCode::UidNotSticky) => return Err(VALIDITY_ERROR),
+                    // 协议库会将无法解析的响应码保留为普通提示，不能当作未提供。
+                    None => {
+                        let info = information.as_deref().unwrap_or_default().trim_start();
+                        if info
+                            .get(..8)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("[UIDNEXT"))
+                        {
+                            return Err(UID_ERROR);
+                        }
+                        if info
+                            .get(..12)
+                            .is_some_and(|s| s.eq_ignore_ascii_case("[UIDVALIDITY"))
+                        {
+                            return Err(VALIDITY_ERROR);
+                        }
+                    }
+                    _ => {}
+                },
+                Response::Fetch(seq, attrs) if sequence == Some(seq) => {
+                    for attr in attrs {
+                        if let AttributeValue::Uid(uid) = attr {
+                            if uid < seq || reply.uid.replace(uid).is_some_and(|other| other != uid)
+                            {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                Response::MailboxData(MailboxDatum::Search(ids)) => {
+                    if let Some(results) = &mut reply.search {
+                        results.extend(ids);
+                    } else {
+                        reply.search = Some(ids);
+                    }
+                }
+                Response::Fetch(..)
+                | Response::MailboxData(
+                    MailboxDatum::Flags(_) | MailboxDatum::Recent(_) | MailboxDatum::Status { .. },
+                ) => {}
+                _ => return Err(error),
+            }
+        }
+        Ok(reply)
+    }
+}
+
+fn sequence_uid<S: Read + Write>(
+    client: &mut ::imap::Session<Bounded<S>>,
+    seq: u32,
+    validity: u32,
+    error: &'static str,
+) -> Result<(u32, Option<u32>), &'static str> {
+    // 锁定 EXAMINE 时的序号，避免用 * 把期间到达的新信算入首次收件起点。
+    let (data, _) = client
+        .run(format!("FETCH {seq} (UID)"))
+        .map_err(|_| error)?;
+    let reply = NeteaseReply::parse(&data, Some(seq), error)?;
+    if reply.validity.is_some_and(|value| value != validity)
+        || reply.exists.is_some_and(|n| n < seq)
+    {
+        return Err(error);
+    }
+    Ok((reply.uid.ok_or(error)?, reply.exists))
+}
+
 impl<S: Read + Write> Session<S> {
     fn open(
         stream: S,
@@ -207,29 +358,91 @@ impl<S: Read + Write> Session<S> {
                 })?;
         }
         progress("INBOX")?;
-        let mailbox = client.examine(mailbox_name(folder)).map_err(|e| match e {
-            ::imap::Error::No(_) if netease => CLIENT_REJECTED,
-            _ => "无法以只读方式打开邮箱文件夹，请检查文件夹名称和访问权限。",
-        })?;
+        let mut pending_exists = false;
+        let bounds = Self::examine(
+            &mut client,
+            folder,
+            netease,
+            Some(progress),
+            &mut pending_exists,
+        )?;
         Ok(Self {
             client,
             logout: true,
-            validity: mailbox.uid_validity.filter(|v| *v > 0).ok_or(UID_ERROR)?,
-            next_uid: mailbox.uid_next.filter(|v| *v > 0).ok_or(UID_ERROR)?,
+            bounds,
+            netease,
+            pending_exists,
+        })
+    }
+
+    fn examine(
+        client: &mut ::imap::Session<Bounded<S>>,
+        folder: &str,
+        netease: bool,
+        progress: Option<&Progress<'_>>,
+        pending_exists: &mut bool,
+    ) -> Result<Bounds, String> {
+        let failed = |e| match e {
+            _ if progress.is_none() => READ_ERROR,
+            ::imap::Error::No(_) if netease => CLIENT_REJECTED,
+            _ => "无法以只读方式打开邮箱文件夹，请检查文件夹名称和访问权限。",
+        };
+        if !netease || folder != "INBOX" {
+            let mailbox = client.examine(mailbox_name(folder)).map_err(failed)?;
+            let validity = mailbox
+                .uid_validity
+                .filter(|v| *v > 0)
+                .ok_or(VALIDITY_ERROR)?;
+            let next = mailbox.uid_next.filter(|v| *v > 0).ok_or(UID_ERROR)?;
+            return Ok((validity, next).into());
+        }
+        let (data, _) = client.run("EXAMINE \"INBOX\"").map_err(failed)?;
+        let reply = NeteaseReply::parse(&data, None, TAIL_ERROR)?;
+        let validity = reply.validity.ok_or(VALIDITY_ERROR)?;
+        if let Some(next) = reply.next {
+            return Ok(Bounds {
+                validity,
+                next_uid: next,
+                exists: reply.exists,
+                inferred: false,
+            });
+        }
+        let seq = reply.exists.ok_or(TAIL_ERROR)?;
+        let next_uid = if seq == 0 {
+            1
+        } else {
+            if let Some(check) = progress {
+                check("INBOX")?;
+            }
+            let (uid, exists) = sequence_uid(client, seq, validity, TAIL_ERROR)?;
+            // 有些服务器在每次 FETCH 后重复报告同一数量，不能让等待任务反复刷新。
+            *pending_exists = exists.is_some_and(|n| n > seq);
+            uid.checked_add(1).ok_or(TAIL_ERROR)?
+        };
+        Ok(Bounds {
+            validity,
+            next_uid,
+            exists: Some(seq),
+            inferred: true,
         })
     }
 
     pub fn range(&self) -> (u32, u32) {
-        (self.validity, self.next_uid)
+        self.bounds.resume(None)
+    }
+
+    pub(crate) fn bounds(&self) -> Bounds {
+        self.bounds
     }
 
     pub fn refresh(&mut self, folder: &str) -> Result<(), String> {
-        let mailbox = self
-            .client
-            .examine(mailbox_name(folder))
-            .map_err(|_| READ_ERROR)?;
-        self.validity = mailbox.uid_validity.filter(|v| *v > 0).ok_or(UID_ERROR)?;
-        self.next_uid = mailbox.uid_next.filter(|v| *v > 0).ok_or(UID_ERROR)?;
+        self.bounds = Self::examine(
+            &mut self.client,
+            folder,
+            self.netease,
+            None,
+            &mut self.pending_exists,
+        )?;
         Ok(())
     }
 
@@ -249,7 +462,7 @@ impl<S: Read + Write> Session<S> {
     {
         const DISCONNECTED: &str = "等待时连接中断，请检查网络后重试。";
         // A delivery may already have arrived during SEARCH/FETCH/CAPABILITY.
-        let mut changed = false;
+        let mut changed = std::mem::take(&mut self.pending_exists);
         for update in self.client.take_all_unsolicited() {
             match update {
                 UnsolicitedResponse::Exists(_) => changed = true,
@@ -285,20 +498,73 @@ impl<S: Read + Write> Session<S> {
         }
     }
 
+    pub(crate) fn page_end(
+        &mut self,
+        start: u32,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Option<u32>, String> {
+        const PAGE: u32 = 10_000;
+        let mut end = self.bounds.next_uid;
+        let Some(count) = self.bounds.exists else {
+            return Ok(Some(start.saturating_add(PAGE).min(end)));
+        };
+        // 网易 UID 可能从十几亿开始。按封数而非 UID 跨度分页，单页无需探测。
+        // 多页时二分定位覆盖 start 的第一条分页边界；搜索和落库仍只用 UID。
+        let (mut low, mut high) = (0, count.div_ceil(PAGE));
+        while high > low + 1 && end.saturating_sub(start) > PAGE {
+            if stopped() {
+                return Ok(None);
+            }
+            let mid = u32::midpoint(low, high);
+            let (uid, exists) = sequence_uid(
+                &mut self.client,
+                mid * PAGE,
+                self.bounds.validity,
+                SEARCH_ERROR,
+            )?;
+            self.pending_exists |= exists.is_some_and(|n| n > count);
+            if uid >= end {
+                return Err(SEARCH_ERROR.into());
+            }
+            if uid < start {
+                low = mid;
+            } else {
+                high = mid;
+                end = uid + 1;
+            }
+        }
+        Ok(Some(end))
+    }
+
     pub fn uids(&mut self, from: u32, through: u32) -> Result<Vec<u32>, String> {
         // Never send a reversed interval or '*': IMAP would include older mail.
-        let range = from.max(1)..=through.min(self.next_uid - 1);
+        let range = from.max(1)..=through.min(self.bounds.next_uid - 1);
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let mut result: Vec<_> = self
-            .client
-            .uid_search(format!("UID {}:{}", range.start(), range.end()))
-            .map_err(|_| "查询 IMAP 邮件 UID 失败，请稍后重试。")?
-            .into_iter()
-            .filter(|uid| range.contains(uid))
-            .collect();
+        let query = format!("UID {}:{}", range.start(), range.end());
+        let mut result: Vec<_> = if let Some(count) = self.bounds.exists {
+            // 仅 tagged OK 而无 SEARCH 数据不能作为空页推进收件进度。
+            let (data, _) = self
+                .client
+                .run(format!("UID SEARCH {query}"))
+                .map_err(|_| SEARCH_ERROR)?;
+            let reply = NeteaseReply::parse(&data, None, SEARCH_ERROR)?;
+            if reply.validity.is_some_and(|v| v != self.bounds.validity) {
+                return Err(SEARCH_ERROR.into());
+            }
+            self.pending_exists |= reply.exists.is_some_and(|n| n > count);
+            reply.search.ok_or(SEARCH_ERROR)?
+        } else {
+            self.client
+                .uid_search(query)
+                .map_err(|_| SEARCH_ERROR)?
+                .into_iter()
+                .collect()
+        };
+        result.retain(|uid| range.contains(uid));
         result.sort_unstable();
+        result.dedup();
         Ok(result)
     }
 
@@ -310,7 +576,7 @@ impl<S: Read + Write> Session<S> {
         wants_body: impl FnOnce(&Fetched) -> bool,
         consume: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<Option<Fetched>, String> {
-        if uid == 0 || uid >= self.next_uid {
+        if uid == 0 || uid >= self.bounds.next_uid {
             return Err("邮件 UID 超出本次同步范围。".into());
         }
         let query = format!(

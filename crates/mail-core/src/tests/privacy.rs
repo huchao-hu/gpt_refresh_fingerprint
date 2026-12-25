@@ -6,6 +6,8 @@ fn existing_qq_upgrades_once_without_changing_disabled_alias_cursor_or_read_stat
     ready(&m, &owner, "IMAP");
     let db = m.db().unwrap();
     db.execute_batch("DROP TRIGGER qq_delivery_address;
+        ALTER TABLE mail_auth DROP COLUMN icloud_login_at;
+        ALTER TABLE mail_auth DROP COLUMN icloud_renew_at;
         DELETE FROM mail_alias WHERE id=account_id;
         UPDATE mail_address SET state='DISABLED',revision=9,deleted_at=14 WHERE kind='ALIAS';
         INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at)

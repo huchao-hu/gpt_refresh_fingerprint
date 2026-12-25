@@ -166,7 +166,9 @@
   const aliasPageRows = () => pageItems(ui.visible, ui.aliasPage);
   const removedView = () => ui.filters.status === "removed";
   const supports = m => !!m && !!ui.data.capabilities?.[m.service === "ICLOUD" ? "icloud" : "duck"];
-  const readyToCreate = m => enabled(m) && supports(m) && m.serviceStatus === "READY";
+  const cloudExpired = m => m.service === "ICLOUD" && m.cloudExpiresAt > 0 && Date.now() >= m.cloudExpiresAt;
+  const serviceReady = m => m.serviceStatus === "READY" && !cloudExpired(m);
+  const readyToCreate = m => enabled(m) && supports(m) && serviceReady(m);
   const canPull = m => m?.service === "ICLOUD" && !!ui.data.capabilities?.sync;
   const canLogin = m => m?.service === "ICLOUD" && (supports(m) || canPull(m));
   const redact = t => (ui.mask ? "••••••" : esc(t));
@@ -276,7 +278,7 @@
   }
   async function refreshData(current, { load, summaryOnly, accounts }) {
     if (ui !== current) return;
-    const { snapshotVersion } = current;
+    const { snapshotVersion, cloudVersion } = current;
     try {
       const lightweight = !ui.freshInbox && summaryOnly && !!ui.data && writable();
       const known = ui.data?.aliases;
@@ -285,6 +287,11 @@
         knownAliases: { count: known.length, first: known[0]?.id || "" },
       } : {});
       if (current !== ui || snapshotVersion !== ui.snapshotVersion) return;
+      // 手动登录或拉取已经更新了主邮箱。重读同一范围，避免旧状态覆盖新会话或漏掉任务结果。
+      if (cloudVersion !== ui.cloudVersion) {
+        refresh(load, summaryOnly, accounts);
+        return;
+      }
       const fresh = ui.freshInbox;
       if (!ui.data || fresh) {
         // 旧任务留在任务记录里，避免每次打开都把过去的归档数当作新收取结果。
@@ -408,6 +415,7 @@
     const current = (ui = {
       tab: "masters",
       snapshotVersion: 0,
+      cloudVersion: 0,
       single: panel().clientWidth < 800,
       mask: !!privacy,
       keys: [],
@@ -438,6 +446,8 @@
     panel().addEventListener("input", input);
     panel().addEventListener("change", change);
     panel().addEventListener("keydown", keydown);
+    window.addEventListener?.("focus", resumeCloudClock);
+    document.addEventListener?.("visibilitychange", resumeCloudClock);
     dialog().addEventListener("cancel", e => {
       e.preventDefault();
       if (!ui.modal?.busy || ui.modal.pendingPull) requestClose().catch(fail);
@@ -465,6 +475,13 @@
       events
         .listen("mail-job-changed", ({ payload }) => {
           if (current !== ui) return;
+          if (payload?.kind === "ICLOUD_SESSION") {
+            // 本机截止时间已知。Apple 提前拒绝会话时再读主邮箱状态，避免旧通知覆盖重新登录。
+            const m = owner(payload.accountId);
+            if (m && cloudExpired(m)) resumeCloudClock();
+            else if (!ui.data || m?.serviceStatus === "READY") refresh(false, true);
+            return;
+          }
           if (payload?.kind === "ICLOUD_PULL") {
             const modal = ui.modal;
             if (modal?.kind === "cloudPull" && modal.pendingPull === payload.requestId &&
@@ -500,6 +517,7 @@
     cancelAliasSearch();
     clearTimeout(ui.searchTimer);
     clearTimeout(ui.waitTimer);
+    clearTimeout(ui.cloudTimer);
     clearTimeout(ui.tipTimer);
     ui.resize.disconnect();
     ui.stop?.();
@@ -507,6 +525,8 @@
     panel().removeEventListener("input", input);
     panel().removeEventListener("change", change);
     panel().removeEventListener("keydown", keydown);
+    window.removeEventListener?.("focus", resumeCloudClock);
+    document.removeEventListener?.("visibilitychange", resumeCloudClock);
     panel().replaceChildren();
     // An outstanding native file dialog or request may keep the session alive.
     ui.data = ui.read = ui.list = ui.visible = ui.panes = null;
@@ -594,6 +614,7 @@
   function render() {
     if (ui.freshInbox) return;
     clearTimeout(ui.waitTimer);
+    clearTimeout(ui.cloudTimer);
     const { accounts, aliases, readOnly } = ui.data;
     const active = accounts.filter(m => !m.deletedAt),
       masters = ui.tab === "masters";
@@ -636,6 +657,7 @@
       ui.panes = null;
       work().innerHTML = toolbar + masterList(active);
     } else renderSplit(toolbar);
+    scheduleCloudClock(active);
     for (const [el, scroll] of positions) {
       if (scroll && !el.isConnected && $(el.id)) $(el.id).scrollTop = scroll;
     }
@@ -1210,10 +1232,59 @@
     if (reply.saved) tip(partId ? "附件已保存。" : "原邮件已保存。");
   }
 
+  // 同一页面共用一个定时器。只改到点的标签，不请求快照或重绘列表。
+  // 睡眠或后台挂起期间定时器可能停走，回到窗口时按绝对截止时间校正。
+  function resumeCloudClock() {
+    if (!ui?.data || ui.freshInbox || document.hidden) return;
+    clearTimeout(ui.cloudTimer);
+    scheduleCloudClock(ui.data.accounts.filter(m => !m.deletedAt), true);
+  }
+  function scheduleCloudClock(active, resumed = false) {
+    const current = ui;
+    const cards = new Set(ui.tab === "masters" ? pageItems(active, ui.masterPage) : []);
+    const deadlines = active.filter(m => canLogin(m) && m.serviceStatus === "READY" && m.cloudExpiresAt > 0);
+    if (!deadlines.length) return;
+    function update(first) {
+      if (current !== ui) return;
+      let delay = Infinity;
+      const at = Date.now();
+      for (const m of deadlines) {
+        if (m.serviceStatus !== "READY") continue;
+        const left = m.cloudExpiresAt - at;
+        const visible = cards.has(m);
+        if (left <= 0) {
+          m.serviceStatus = "REAUTH";
+          for (const el of panel().querySelectorAll('[data-mail^="sync:"], [data-mail^="schedule:"]')) {
+            if (el.dataset.mail === "sync:" + m.id || (!m.schedule && el.dataset.mail === "schedule:" + m.id))
+              el.disabled = true;
+          }
+          if (ui.modal?.kind === "newAlias" && $("mailOwner")?.value === m.id) updateAliasForm();
+        } else if (!visible || left > 3600000) {
+          delay = Math.min(delay, visible ? left - 3600000 : left);
+          continue;
+        } else {
+          // 刚好剩 1 分钟时，下一秒切换为「不足 1 分钟」。
+          delay = Math.min(delay, left === 60000 ? 1000 : left % 60000 || 60000);
+        }
+        if (!first && visible) {
+          const cell = $("cloudStatus-" + m.id);
+          const status = authPill(m);
+          if (cell && cell.innerHTML !== status) cell.innerHTML = status;
+        }
+      }
+      if (Number.isFinite(delay)) ui.cloudTimer = setTimeout(() => update(false), delay);
+    }
+    update(!resumed);
+  }
   function authPill(m, imap = false) {
-    if (!imap && canLogin(m))
-      return m.serviceStatus === "READY" ? pill("已登录", "good") :
-        m.serviceStatus === "REAUTH" ? pill("登录已过期", "warn") : pill("未登录", "info-b");
+    if (!imap && canLogin(m)) {
+      if (m.serviceStatus === "REAUTH" || cloudExpired(m)) return pill("登录已过期", "warn");
+      if (!serviceReady(m)) return pill("未登录", "info-b");
+      const left = m.cloudExpiresAt - Date.now();
+      if (left > 0 && left <= 3600000)
+        return pill(left < 60000 ? "不足 1 分钟" : "剩余 " + Math.ceil(left / 60000) + " 分钟", "warn");
+      return pill("已登录", "good");
+    }
     if (!imap && !supports(m)) return pill("手动添加");
     const status = imap ? m.imapStatus : m.serviceStatus;
     if (imap && m.cursorState === "RANGE_CHANGED") return pill("待确认起点", "warn");
@@ -1258,7 +1329,7 @@
             <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>
               <div class="line">${authPill(m, true)}${netease(m) ? link("更新授权", "directAuth:" + m.id, "", !enabled(m) || !writable()) : ""}</div></div>
             <div class="data-cell"><span class="meta">${ico(cloud ? "cloud" : "duck", 15)}${cloud ? "iCloud 登录" : "Duck 别名服务"}</span>
-              <div class="line">${authPill(m)}${auth ? link("去授权", "service:" + m.id, "", !writable()) : ""}</div></div>
+              <div class="line"${cloud ? ` id="cloudStatus-${esc(m.id)}"` : ""}>${authPill(m)}${auth ? link("去授权", "service:" + m.id, "", !writable()) : ""}</div></div>
             <div class="data-cell"><span class="meta">${ico("at", 14)}${cloud ? "本机隐私邮箱" : "隐私邮箱"}</span>
               <div class="line"><strong>${num} 个</strong>${link("查看地址", "of:" + m.id, "next")}</div></div>
           </div>
@@ -2087,7 +2158,7 @@
   }
   const cloudLoginLabel = m => ["READY", "REAUTH"].includes(m.serviceStatus) ? "重新登录" : "登录 iCloud";
   function cloudActions(m) {
-    const ready = m.serviceStatus === "READY";
+    const ready = serviceReady(m);
     const blocked = !enabled(m) || !writable();
     return `<div class="line cloud-actions">${
       btn(cloudLoginLabel(m), "cloudLogin:" + m.id, "shield", ready ? "secondary compact" : "primary compact", blocked)
@@ -2159,9 +2230,11 @@
     if (result.status === "OTP_REQUIRED") return cloudVerify(modal, result);
     modal.pendingPull = null;
     if (result.status !== "LOGGED_IN") throw Error("未能保存 iCloud 登录状态，请重新登录。");
+    ui.cloudVersion++;
     const current = owner(m.id);
     if (current) {
       current.serviceStatus = "READY";
+      current.cloudExpiresAt = result.cloudExpiresAt;
       current.region = result.region;
     }
     closeDialog();
@@ -2178,7 +2251,7 @@
         : btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary")), "medium pull-cloud");
   }
   async function pullDialog(m) {
-    if (!canPull(m) || !enabled(m) || !writable() || m.serviceStatus !== "READY" || ui.modal?.pendingPull) return;
+    if (!canPull(m) || !enabled(m) || !writable() || !serviceReady(m) || ui.modal?.pendingPull) return;
     const requestId = crypto.randomUUID();
     const modal = { kind: "cloudPull", accountId: m.id, pendingPull: requestId, busy: true };
     present(modal, "拉取隐私邮箱", "pull", cloudSteps(1) + cloudTarget(m) +
@@ -2206,11 +2279,13 @@
       return closeDialog();
     }
     if (result.status === "REAUTH") {
+      ui.cloudVersion++;
       current.serviceStatus = "REAUTH";
       render();
       return cloudPullError(current);
     }
     if (result.status === "LIST_ERROR") return cloudPullError(current, result.message);
+    ui.cloudVersion++;
     current.lastPullAt = result.lastPullAt;
     render();
     previewDialog({ kind: "preview", sync: true, result, accountId: m.id, pageVersion: 0 });
@@ -2704,6 +2779,7 @@
     closeDialog();
     cancelAliasSearch();
     clearTimeout(ui.waitTimer);
+    clearTimeout(ui.cloudTimer);
     clearTimeout(ui.tipTimer);
     $("mailTip").replaceChildren();
     // 重置只作废旧的本机读取。收件和等待任务继续运行，完成时仍可提示。

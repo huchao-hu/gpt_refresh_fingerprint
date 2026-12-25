@@ -252,6 +252,9 @@ fn claim(db: &mut Connection, t: i64, skip_through: i64) -> Result<Vec<(String, 
                     point.commit()?;
                     running = Some(job);
                 }
+                Err(e) if e.0 == crate::icloud::LOGIN_EXPIRED => {
+                    note = crate::icloud::SKIP_EXPIRED;
+                }
                 _ => {
                     note = "授权不可用或有其他创建任务，本次跳过";
                 }
@@ -331,6 +334,7 @@ impl Mailbox {
                 (self.notify)(json!({"accountId":account,"state":"SKIPPED"}))
             }
         }
+        self.schedule_cloud_check()?;
         Ok(())
     }
 }
@@ -377,6 +381,54 @@ mod tests {
         assert!(clock.sample(16500, 7750));
         assert_eq!(clock.skip_through, 15000);
         assert!(clock.sample(17250, 8500));
+    }
+
+    #[test]
+    fn expired_icloud_schedule_skips_once_without_replaying_after_login() {
+        let (_d, m, _, _) = setup();
+        let a = call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","email":"schedule@icloud.com"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        ready(&m, &a, "SERVICE");
+        let t = now();
+        call(
+            &m,
+            json!({"action":"saveSchedule","accountId":a,"cron":"0 */5 * * * *","zone":"UTC","enabled":true,"count":1,"revision":0}),
+        );
+        let mut db = m.db().unwrap();
+        db.execute("UPDATE mail_schedule SET next_due_at=?", [t])
+            .unwrap();
+        db.execute(
+            "UPDATE mail_auth SET icloud_login_at=? WHERE account_id=? AND channel='SERVICE'",
+            params![t - 86400000, a],
+        )
+        .unwrap();
+        let tasks = claim(&mut db, t, 0).unwrap();
+        assert!(matches!(&tasks[..], [(_, None)]));
+        let item = &jobs::history(&db).unwrap()[0];
+        assert_eq!(item["state"], "SKIPPED");
+        assert!(item.to_string().contains("登录已过期"));
+        db.execute(
+            "UPDATE mail_auth SET icloud_login_at=? WHERE account_id=? AND channel='SERVICE'",
+            params![t, a],
+        )
+        .unwrap();
+        assert!(claim(&mut db, t, 0).unwrap().is_empty());
+        let next: i64 = db
+            .query_row(
+                "SELECT next_due_at FROM mail_schedule WHERE account_id=?",
+                [a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(matches!(
+            &claim(&mut db, next, 0).unwrap()[..],
+            [(_, Some(_))]
+        ));
     }
 
     #[test]

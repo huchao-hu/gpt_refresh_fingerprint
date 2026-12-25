@@ -18,6 +18,25 @@ pub(crate) struct PreviewSlot {
     pub(crate) pending: Option<icloud::Pending>,
     pub(crate) current: Option<Preview>,
     active_cloud: std::collections::HashSet<String>,
+    pub(crate) renewing: Option<String>,
+}
+
+impl PreviewSlot {
+    // 前台请求优先。正在返回的旧验证结果不能覆盖新登录或新的 Cookie。
+    fn begin_cloud(&mut self, account: &str) -> bool {
+        if self.renewing.as_deref() == Some(account) {
+            self.renewing = None;
+        }
+        self.active_cloud.insert(account.to_owned())
+    }
+
+    pub(crate) fn can_renew(&self, account: &str) -> bool {
+        !self.active_cloud.contains(account)
+            && !self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.for_account(account))
+    }
 }
 
 // 拉取命令仅接受目标账户与请求号，拒绝旧登录参数和凭据。
@@ -452,7 +471,7 @@ impl Mailbox {
     ) -> Result<T> {
         {
             let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
-            if !slot.active_cloud.insert(account.to_owned()) {
+            if !slot.begin_cloud(account) {
                 return Err("此账户正在登录、拉取或创建隐私邮箱，请稍后再试".into());
             }
         }
@@ -476,7 +495,7 @@ impl Mailbox {
         let target = self.read(|db| icloud::owner(db, account))?;
         {
             let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
-            if !slot.active_cloud.insert(account.to_owned()) {
+            if !slot.begin_cloud(account) {
                 return Err("此账户正在登录或拉取隐私邮箱，请等待当前操作结束".into());
             }
             if !verify {

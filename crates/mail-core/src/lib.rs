@@ -24,7 +24,7 @@ use std::{
     fs::{File, OpenOptions},
     path::Path,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
         Arc, Mutex, MutexGuard,
     },
     time::{Duration, Instant},
@@ -110,6 +110,8 @@ pub struct Mailbox {
     notify: Box<dyn Fn(Value) + Send + Sync>,
     preview: Mutex<api::PreviewSlot>,
     clock: Mutex<schedule::Clock>,
+    cloud_scan_at: AtomicI64,
+    cloud_worker: AtomicBool,
     scheduler_wake: std::sync::Condvar,
 }
 struct Permit(Arc<Mailbox>);
@@ -165,6 +167,8 @@ impl Mailbox {
             preview: Mutex::default(),
             notify: Box::new(notify),
             clock: Mutex::default(),
+            cloud_scan_at: AtomicI64::new(now() + 5_000),
+            cloud_worker: AtomicBool::new(false),
             scheduler_wake: std::sync::Condvar::new(),
         }))
     }

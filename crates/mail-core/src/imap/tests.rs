@@ -166,6 +166,254 @@ pub(crate) fn open(replies: &str) -> (Session<Script>, Rc<RefCell<Vec<u8>>>) {
     open_at(81, replies)
 }
 
+const NETEASE_READY: &str = "* ID (\"name\" \"IMAPServer\")\r\na2 OK ID completed\r\n";
+
+pub(crate) fn open_163(replies: &str) -> (Session<Script>, Rc<RefCell<Vec<u8>>>) {
+    let stream = script(&format!("{READY}{NETEASE_READY}{replies}"));
+    let output = stream.output.clone();
+    let session = Session::open(
+        stream,
+        "test@163.com",
+        "fixture",
+        "INBOX",
+        true,
+        &|_| Ok(()),
+        None,
+    )
+    .unwrap();
+    (session, output)
+}
+
+#[test]
+fn netease_missing_uidnext_starts_after_the_examined_tail_without_reading_mail() {
+    let (session, output) = open_163(concat!(
+        "* FLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft)\r\n",
+        "* OK [PERMANENTFLAGS (\\Answered \\Flagged \\Deleted \\Seen \\Draft \\*)] Flags permitted\r\n",
+        "* 312 EXISTS\r\n* 0 RECENT\r\n* OK [UNSEEN 18] First unseen\r\n",
+        "* OK [UIDVALIDITY 1] UIDs valid\r\n",
+        "a3 OK [READ-ONLY] EXAMINE completed\r\n",
+        "* 312 FETCH (UID 1521371011)\r\na4 OK FETCH completed\r\n",
+    ));
+    assert_eq!(session.range(), (1, 1_521_371_012));
+    let sent = String::from_utf8(output.take()).unwrap();
+    assert!(sent.ends_with("a3 EXAMINE \"INBOX\"\r\na4 FETCH 312 (UID)\r\n"));
+    assert!(!sent.contains("BODY") && !sent.contains("SEARCH"));
+}
+
+#[test]
+fn netease_only_an_explicit_zero_exists_is_an_empty_inbox() {
+    let (session, output) = open_163("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK done\r\n");
+    assert_eq!(session.range(), (1, 1));
+    assert!(!String::from_utf8(output.take()).unwrap().contains("FETCH"));
+    for (folder, response, reason) in [
+        ("INBOX", "* OK [UIDVALIDITY 1] valid\r\n", "起点"),
+        ("INBOX", "* 0 EXISTS\r\n", "UIDVALIDITY"),
+        (
+            "INBOX",
+            "* 0 EXISTS\r\n* OK [UIDVALIDITY 0] bad\r\n",
+            "UIDVALIDITY",
+        ),
+        (
+            "INBOX",
+            "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT 0] bad\r\n",
+            "UIDNEXT",
+        ),
+        (
+            "INBOX",
+            "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT invalid] bad\r\n",
+            "UIDNEXT",
+        ),
+        (
+            "INBOX",
+            "* 3 EXISTS\r\n* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n",
+            "起点",
+        ),
+        (
+            "Other",
+            "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n",
+            "UIDNEXT",
+        ),
+    ] {
+        let stream = script(&format!("{READY}{NETEASE_READY}{response}a3 OK done\r\n"));
+        let output = stream.output.clone();
+        let error = Session::open(stream, "fixture", "test", folder, true, &|_| Ok(()), None)
+            .err()
+            .unwrap();
+        assert!(error.contains(reason), "{response:?}: {error}");
+        assert!(!String::from_utf8(output.take()).unwrap().contains("FETCH"));
+    }
+}
+
+#[test]
+fn netease_tail_must_be_a_unique_usable_uid_for_the_requested_sequence() {
+    for reply in [
+        "",
+        "a4 NO private server message\r\n",
+        "a4 OK empty\r\n",
+        "* 2 FETCH (UID 6)\r\na4 OK unrelated\r\n",
+        "* 3 FETCH (UID 0)\r\na4 OK invalid\r\n",
+        "* 3 FETCH (UID 4294967295)\r\na4 OK overflow\r\n",
+        "* 3 FETCH (UID 9)\r\n* 3 FETCH (UID 11)\r\na4 OK ambiguous\r\n",
+        "* 3 FETCH (UID 9)\r\n* BYE private\r\na4 OK done\r\n",
+        "* 3 FETCH (UID 9)\r\n* OK [UIDVALIDITY 2] reset\r\na4 OK done\r\n",
+    ] {
+        let stream = script(&format!("{READY}{NETEASE_READY}* 3 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n{reply}"));
+        let error = Session::open(stream, "fixture", "test", "INBOX", true, &|_| Ok(()), None)
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("起点") && !error.contains("private"),
+            "{reply:?}: {error}"
+        );
+    }
+}
+
+#[test]
+fn netease_arrival_during_tail_probe_wakes_idle_without_skipping_the_arrival() {
+    let (mut session, output) = open_163(concat!(
+        "* 3 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n",
+        "* 4 EXISTS\r\n* 2 FETCH (FLAGS (\\Seen))\r\n* 3 FETCH (UID 55)\r\na4 OK done\r\n",
+        "* 4 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na5 OK examined\r\n",
+        "* 4 FETCH (UID 76)\r\na6 OK done\r\n",
+        "* SEARCH 55 76 77 76\r\na7 OK done\r\n",
+        "* 4 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na8 OK examined\r\na9 NO busy\r\n",
+    ));
+    assert_eq!(session.range(), (1, 56));
+    assert_eq!(
+        session.idle_once(Duration::from_secs(1)).unwrap(),
+        IdleOutcome::MailboxChanged
+    );
+    session.refresh("INBOX").unwrap();
+    assert_eq!(session.range(), (1, 77));
+    assert_eq!(session.uids(56, u32::MAX).unwrap(), [76]);
+    assert!(session.refresh("INBOX").is_err());
+    assert_eq!(session.range(), (1, 77));
+    let wire = String::from_utf8(output.take()).unwrap();
+    assert!(!wire.contains("IDLE") && !wire.contains("FETCH *"));
+    assert!(wire.contains("a7 UID SEARCH UID 56:76\r\n"));
+}
+
+#[test]
+fn netease_cancellation_between_examine_and_fetch_stops_before_the_tail_probe() {
+    let stream = script(&format!(
+        "{READY}{NETEASE_READY}* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n"
+    ));
+    let output = stream.output.clone();
+    let inbox = std::cell::Cell::new(false);
+    let error = Session::open(
+        stream,
+        "fixture",
+        "test",
+        "INBOX",
+        true,
+        &|step| {
+            if step == "INBOX" && inbox.replace(true) {
+                return Err("cancelled".into());
+            }
+            Ok(())
+        },
+        None,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error, "cancelled");
+    assert!(!String::from_utf8(output.take()).unwrap().contains("FETCH"));
+}
+
+#[test]
+fn netease_search_requires_data_before_advancing_across_gaps() {
+    for response in [
+        "a5 OK no data\r\n",
+        "* SEARCH 99\r\n",
+        "a5 BAD invalid\r\n",
+        "* BYE closed\r\na5 OK bye\r\n",
+    ] {
+        let (mut session, _) = open_163(&format!(
+            "* 2 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n* 2 FETCH (UID 99)\r\na4 OK done\r\n{response}"
+        ));
+        assert_eq!(session.uids(88, 99).unwrap_err(), SEARCH_ERROR);
+    }
+}
+
+#[test]
+fn netease_sparse_first_delivery_with_explicit_uidnext_needs_one_search() {
+    let (mut session, out) = open_163(concat!(
+        "* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK empty\r\n",
+        "+ waiting\r\n* 1 EXISTS\r\na4 OK done\r\n",
+        "* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n* OK [UIDNEXT 1521371012] next\r\na5 OK examined\r\n",
+        "* SEARCH 1521371011\r\na6 OK search\r\n",
+    ));
+    let (_, start) = session.range();
+    assert_eq!(start, 1);
+    assert_eq!(
+        session.idle_once(Duration::from_secs(1)).unwrap(),
+        IdleOutcome::MailboxChanged
+    );
+    session.refresh("INBOX").unwrap();
+    let end = session.page_end(start, || false).unwrap().unwrap();
+    assert_eq!(end, 1_521_371_012);
+    assert_eq!(session.uids(start, end - 1).unwrap(), [end - 1]);
+    // 显式返回的 UIDNEXT 倒退时仍需按原有规则确认新起点。
+    assert_eq!(session.bounds().resume(Some((1, end + 1))), (1, end));
+    let commands = String::from_utf8(out.take()).unwrap();
+    assert_eq!(commands.matches("UID SEARCH").count(), 1);
+    assert!(!commands.contains("FETCH"));
+}
+
+#[test]
+fn netease_sparse_pages_probe_sequence_boundaries_and_cap_the_uid_snapshot() {
+    let (mut session, out) = open_163(concat!(
+        "* 20001 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n",
+        "* 20001 FETCH (UID 4294967294)\r\na4 OK tail\r\n",
+        "* 10000 FETCH (UID 1000000000)\r\na5 OK boundary\r\n",
+        "* 10000 FETCH (UID 1000000000)\r\na6 OK boundary\r\n",
+        "* 20000 FETCH (UID 3000000000)\r\na7 OK boundary\r\n",
+        "* 10000 FETCH (UID 1000000000)\r\na8 OK boundary\r\n",
+        "* 20000 FETCH (UID 3000000000)\r\na9 OK boundary\r\n",
+    ));
+    assert_eq!(session.page_end(1, || true).unwrap(), None);
+    let first = session.page_end(1, || false).unwrap().unwrap();
+    assert_eq!(first, 1_000_000_001);
+    let second = session.page_end(first, || false).unwrap().unwrap();
+    assert_eq!(second, 3_000_000_001);
+    assert_eq!(session.page_end(second, || false).unwrap(), Some(u32::MAX));
+    let wire = String::from_utf8(out.take()).unwrap();
+    assert_eq!(wire.matches("FETCH 10000 (UID)").count(), 3);
+    assert_eq!(wire.matches("FETCH 20000 (UID)").count(), 2);
+    assert!(!wire.contains("BODY"));
+    assert!(session.page_end(1, || false).is_err());
+}
+
+#[test]
+fn netease_full_search_page_handles_split_results_and_duplicate_exists() {
+    let mut replies = String::from(
+        "* 10000 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\na3 OK examined\r\n\
+         * 10000 EXISTS\r\n* 10000 FETCH (UID 2000000000)\r\na4 OK tail\r\n",
+    );
+    for start in [1, 5001] {
+        replies.push_str("* SEARCH");
+        for index in start..start + 5000 {
+            replies.push_str(&format!(" {}", index * 200_000));
+        }
+        replies.push_str("\r\n");
+    }
+    replies.push_str(
+        "* 10000 EXISTS\r\na5 OK search\r\n+ waiting\r\n* 10001 EXISTS\r\na6 OK done\r\n",
+    );
+    let (mut session, out) = open_163(&replies);
+    assert_eq!(session.page_end(1, || false).unwrap(), Some(2_000_000_001));
+    let ids = session.uids(1, u32::MAX).unwrap();
+    assert_eq!(ids.len(), 10_000);
+    assert_eq!(ids.last(), Some(&2_000_000_000));
+    assert_eq!(
+        session.idle_once(Duration::from_secs(1)).unwrap(),
+        IdleOutcome::MailboxChanged
+    );
+    assert!(String::from_utf8(out.take())
+        .unwrap()
+        .contains("a6 IDLE\r\nDONE\r\n"));
+}
+
 #[cfg(windows)]
 pub(crate) fn loopback(socket: crate::wait::Socket) -> Session<crate::wait::Socket> {
     let mut session =
@@ -239,10 +487,11 @@ fn wait_delivers_once_for_duck_icloud_and_direct_163() {
         receive::tests::wait_mailbox,
         storage,
     };
-    for (service, recipient) in [
-        ("DUCK", "To: note@duck.com\r\n"),
-        ("ICLOUD", "To: note@icloud.com\r\n"),
-        (storage::NETEASE, ""), // A blind copy still belongs to the direct mailbox.
+    for (service, recipient, missing_uidnext) in [
+        ("DUCK", "To: note@duck.com\r\n", false),
+        ("ICLOUD", "To: note@icloud.com\r\n", false),
+        (storage::NETEASE, "", false), // A blind copy still belongs to the direct mailbox.
+        (storage::NETEASE, "", true),
     ] {
         for push in [true, false] {
             let (_dir, m, alias) = wait_mailbox(service);
@@ -266,12 +515,17 @@ fn wait_delivers_once_for_duck_icloud_and_direct_163() {
                 n += 1;
                 t
             };
-            let mailbox = |next, tag: String| {
-                MAILBOX
-                    .replace("UIDNEXT 81", &format!("UIDNEXT {next}"))
-                    .replace("a2 OK", &format!("{tag} OK"))
+            let mailbox = |next: u32, tag: &mut dyn FnMut() -> String| {
+                if missing_uidnext {
+                    let seq = next - 50;
+                    format!("* {seq} EXISTS\r\n* OK [UIDVALIDITY 45] valid\r\n{} OK examined\r\n* {seq} FETCH (UID {})\r\n{} OK tail\r\n", tag(), next - 1, tag())
+                } else {
+                    MAILBOX
+                        .replace("UIDNEXT 81", &format!("UIDNEXT {next}"))
+                        .replace("a2 OK", &format!("{} OK", tag()))
+                }
             };
-            replies += &mailbox(54, tag());
+            replies += &mailbox(54, &mut tag);
             let capability = if push { " IDLE" } else { "" };
             replies += &format!(
                 "* CAPABILITY IMAP4rev1{capability}\r\n{} OK caps\r\n",
@@ -280,7 +534,7 @@ fn wait_delivers_once_for_duck_icloud_and_direct_163() {
             if push {
                 replies += &format!("+ idling\r\n* 5 EXISTS\r\n{} OK done\r\n", tag());
             }
-            replies += &mailbox(55, tag());
+            replies += &mailbox(55, &mut tag);
             replies += &format!("* SEARCH 54\r\n{} OK search\r\n", tag());
             let h = format!("{recipient}Subject: receipt\r\n\r\n");
             let raw = format!("{h}Body\r\n");

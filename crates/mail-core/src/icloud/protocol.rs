@@ -97,6 +97,9 @@ impl Transport for Client {
 
 #[derive(Default)]
 pub(super) struct Session {
+    // 时间戳单独保存在 mail_auth。检查到期和安排续期时不需要解密会话。
+    pub login_at: i64,
+    pub renew_at: i64,
     cookies: CookieStore,
     scnt: String,
     auth_scnt: String,
@@ -115,6 +118,10 @@ struct Saved {
 }
 
 impl Session {
+    pub fn expired(&self) -> bool {
+        self.login_at != 0 && super::deadline(self.login_at, crate::now()).is_none()
+    }
+
     pub fn saved(&self, login: &str) -> Result<Zeroizing<Vec<u8>>> {
         let mut buf = Vec::new();
         cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.cookies, &mut buf)
@@ -179,8 +186,8 @@ impl Flow<'_> {
         body: Option<Value>,
         api_key: &str,
     ) -> Result<Reply> {
-        if (self.stopped)() {
-            return Err("拉取已取消".into());
+        if self.session.expired() {
+            return Err(super::LOGIN_EXPIRED.into());
         }
         let base = match site {
             Site::Portal | Site::Bootstrap => PORTAL,
@@ -260,6 +267,13 @@ impl Flow<'_> {
         }
         if let Some(data) = body {
             *req.body_mut() = Some(serde_json::to_vec(&data).map_err(|_| FORMAT)?.into())
+        }
+        if (self.stopped)() {
+            return Err("拉取已取消".into());
+        }
+        // 构造请求、等待前台操作释放锁或系统休眠时，可能恰好跨过截止时间。
+        if s.expired() {
+            return Err(super::LOGIN_EXPIRED.into());
         }
         let reply = self.transport.send(req)?;
         // 已经发出的创建确认有明确结果时必须保存，取消只阻止后续请求。
@@ -374,6 +388,16 @@ impl Flow<'_> {
             return Ok(false);
         }
         response.require(200)?;
+        // Apple 的 timeOutInterval 以毫秒表示。旧响应不一定提供这个字段。
+        let idle = serde_json::from_slice::<Value>(&response.data)
+            .ok()
+            .and_then(|v| {
+                let n = &v["timeOutInterval"];
+                n.as_i64().or_else(|| n.as_str()?.parse().ok())
+            })
+            .filter(|ms| *ms > 0)
+            .unwrap_or(30 * 60 * 1000);
+        self.session.renew_at = crate::now().saturating_add(idle.saturating_mul(2) / 3);
         Ok(true)
     }
 

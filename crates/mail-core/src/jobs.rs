@@ -97,9 +97,23 @@ pub(crate) struct Report {
 }
 
 pub fn ready(db: &Connection, account: &str, channel: &str) -> Result<()> {
-    storage::active(db, account)?;
-    let ok:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM mail_auth WHERE account_id=?1 AND channel=?2 AND status='READY')",params![account,channel],|r|r.get(0))?;
-    if !ok {
+    let service = storage::active(db, account)?;
+    let auth: Option<(String, i64)> = db
+        .query_row(
+            "SELECT status,icloud_login_at FROM mail_auth WHERE account_id=?1 AND channel=?2",
+            params![account, channel],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let (status, login_at) = auth.unwrap_or_default();
+    if channel == "SERVICE"
+        && service == "ICLOUD"
+        && (status == "REAUTH"
+            || status == "READY" && crate::icloud::deadline(login_at, now()).is_none())
+    {
+        return Err(crate::icloud::LOGIN_EXPIRED.into());
+    }
+    if status != "READY" {
         return Err("请先在主邮箱管理中完成相应授权".into());
     }
     if channel=="IMAP"&&!db.query_row("SELECT EXISTS(SELECT 1 FROM mail_cursor c JOIN mail_account a ON c.account_id=a.id AND c.folder=a.folder WHERE a.id=?1 AND c.state='READY')",[account],|r|r.get::<_,bool>(0))?{
@@ -387,6 +401,20 @@ impl Mailbox {
             ("UNKNOWN", "有创建结果待核对，未自动重试".to_owned())
         } else if let Some(done) = wait_done {
             done
+        } else if job.due > 0
+            && job.kind == "CREATE_ALIAS"
+            && report.added == 0
+            && outcome
+                .as_ref()
+                .is_err_and(|e| e.0 == crate::icloud::LOGIN_EXPIRED)
+            && !tx
+                .prepare_cached(
+                    "SELECT 1 FROM mail_job_item WHERE job_id=? AND state!='NOT_SENT' LIMIT 1",
+                )?
+                .exists([&job.id])?
+        {
+            // 领取后在首次申请前过期，与领取时已过期一致。已发送的请求保留实际结果。
+            ("SKIPPED", crate::icloud::SKIP_EXPIRED.to_owned())
         } else if let Err(e) = outcome {
             (
                 if report.added > 0 {

@@ -164,9 +164,10 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       return () => listeners.delete(fn);
     },
   };
+  const appWindow = new Element("window");
   const page = vm.createContext({
     Date: class extends Date { static now() { return now; } },
-    window: { __TAURI__: { core, event } },
+    window: Object.assign(appWindow, { __TAURI__: { core, event } }),
     document: { getElementById: el },
     crypto: { randomUUID },
     setTimeout(fn, ms) {
@@ -198,6 +199,10 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       await click("inbox");
     },
     timers,
+    resumeAfter(ms) {
+      now += ms;
+      appWindow.events.get("focus")?.();
+    },
     advance(ms) {
       now += ms;
       for (const [id,timer] of [...timers]) {
@@ -1722,6 +1727,82 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   assert.equal(count,1);
   assert.ok(!view.calls.some(c=>c.action==="authorize"||c.action==="syncApply"));
   view.api.close();
+});
+
+test("iCloud 重新登录期间迟到的过期通知不能覆盖新会话或丢失其他任务状态", async () => {
+  let release;
+  const cloud = { ...account, service: "ICLOUD", serviceStatus: "READY", cloudExpiresAt: Date.now() + 3600000 };
+  const view = fixture({
+    data: { accounts: [cloud], aliases: [], capabilities: { sync: true } },
+    handle: {
+      snapshot: async ({ summaryOnly }) => {
+        const data = structuredClone(view.store);
+        if (summaryOnly) {
+          delete data.aliases;
+          if (!release) await new Promise(done => { release = done; });
+        }
+        return data;
+      },
+      icloudLogin: () => {
+        cloud.serviceStatus = "READY";
+        cloud.cloudExpiresAt = Date.now() + 86400000;
+        return { status: "LOGGED_IN", region: "CN", cloudExpiresAt: cloud.cloudExpiresAt };
+      },
+    }
+  });
+  await view.api.open();
+  await view.click("cloudLogin:owner");
+  cloud.serviceStatus = "REAUTH";
+  view.notify("REAUTH", "ICLOUD_SESSION");
+  await tick();
+  view.el("mailApplePassword").value = "fixture-password";
+  await view.click("loginIcloud");
+  assert.match(view.body(), /已登录/);
+  release();
+  await tick();
+  assert.match(view.body(), /已登录/);
+  assert.doesNotMatch(view.body(), /登录已过期|剩余 60 分钟/);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "snapshot", "icloudLogin", "snapshot"]);
+  view.api.close();
+});
+
+test("iCloud 睡眠唤醒时校正剩余时间，过期通知不会重复刷新或触发拉取", async () => {
+  const cloud = { ...account, service: "ICLOUD", cloudExpiresAt: Date.now() + 86400000 };
+  const view = fixture({ data: { accounts: [cloud], aliases: [], capabilities: { sync: true } } });
+  await view.api.open();
+  const writes = view.el("mailWork").writes;
+  view.resumeAfter(86400000 - 15 * 60000);
+  assert.match(view.el("cloudStatus-owner").html, /剩余 15 分钟/);
+  view.resumeAfter(15 * 60000);
+  assert.match(view.el("cloudStatus-owner").html, /登录已过期/);
+  view.notify("REAUTH", "ICLOUD_SESSION");
+  await tick();
+  assert.deepEqual(view.calls, [{ action: "snapshot" }]);
+  assert.equal(view.el("mailWork").writes, writes);
+  assert.equal(view.timers.size, 0);
+  view.api.close();
+});
+
+test("iCloud 最后一小时只更新状态，倒计时和到期都不请求清单或重绘邮箱页", async () => {
+  const cloud = { ...account, service: "ICLOUD", cloudExpiresAt: Date.now() + 61 * 60000 };
+  const view = fixture({ data: { accounts: [cloud], aliases: [], capabilities: { icloud: true, sync: true } } });
+  await view.api.open();
+  const writes = view.el("mailWork").writes, calls = view.calls.length;
+  assert.match(view.body(), /已登录/);
+  view.advance(60000);
+  const status = view.el("cloudStatus-owner");
+  assert.match(status.html, /剩余 60 分钟/);
+  view.advance(55 * 60000);
+  assert.match(status.html, /剩余 5 分钟/);
+  view.advance(270000);
+  assert.match(status.html, /不足 1 分钟/);
+  view.advance(30000);
+  assert.match(status.html, /登录已过期/);
+  await view.click("sync:owner");
+  assert.equal(view.calls.length, calls);
+  assert.equal(view.el("mailWork").writes, writes);
+  view.api.close();
+  assert.equal(view.timers.size, 0);
 });
 
 test("iCloud 多账户只在明确点击时拉取，切换、刷新、登录和关闭不会发送清单请求",async()=>{

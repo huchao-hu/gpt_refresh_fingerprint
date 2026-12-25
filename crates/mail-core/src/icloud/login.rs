@@ -45,6 +45,10 @@ pub(crate) struct Pending {
     session: Session,
 }
 impl Pending {
+    pub(crate) fn for_account(&self, account: &str) -> bool {
+        self.account == account && !self.expired()
+    }
+
     pub fn expired(&self) -> bool {
         self.created.elapsed() >= Duration::from_secs(300)
     }
@@ -144,8 +148,12 @@ impl Mailbox {
         if !flow.session_valid()? {
             return Err("Apple 账户未能建立有效会话，请重新登录".into());
         }
+        flow.session.login_at = now();
         self.save_cloud_session(target, Some(&flow.session), stopped)?;
-        Ok(json!({"status":"LOGGED_IN","region":if flow.session.china {"CN"} else {"GLOBAL"}}))
+        Ok(
+            json!({"status":"LOGGED_IN","region":if flow.session.china {"CN"} else {"GLOBAL"},
+            "cloudExpiresAt":flow.session.login_at + super::LIFETIME}),
+        )
     }
 
     /// 只有手动拉取会调用此处。缺少或失效的会话只能提示登录，绝不代为登录。
@@ -186,6 +194,10 @@ impl Mailbox {
         } else {
             Ok(None)
         };
+        if flow.session.expired() {
+            self.save_cloud_session(target, None, stopped)?;
+            return reauth();
+        }
         let outcome = match result {
             Ok(Some(data)) => Outcome::List(data),
             Err(error) => Outcome::Prompt(super::list_error(error)),
@@ -201,15 +213,28 @@ impl Mailbox {
 
     pub(super) fn restore_cloud_session(&self, target: &Owner) -> Result<Option<Session>> {
         let account = &target.id;
-        let blob: Option<Vec<u8>> = self.read(|db| {
-            Ok(db.query_row(
-                "SELECT protected_value FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND status='READY'",
-                [account], |row| row.get(0)
-            ).optional()?)
+        let saved: Option<(Vec<u8>, i64, i64)> = self.read(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT protected_value,icloud_login_at,icloud_renew_at FROM mail_auth
+                 WHERE account_id=? AND channel='SERVICE' AND status='READY'",
+                    [account],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?)
         })?;
-        let Some(blob) = blob else { return Ok(None) };
+        let Some((blob, login_at, renew_at)) = saved else {
+            return Ok(None);
+        };
+        if super::deadline(login_at, now()).is_none() {
+            return Ok(None);
+        }
         let bytes = vault::open(&blob, &format!("{account}:icloud-session:v1"))?;
-        Ok(Session::restore(&bytes, &target.login))
+        Ok(Session::restore(&bytes, &target.login).map(|mut s| {
+            s.login_at = login_at;
+            s.renew_at = renew_at;
+            s
+        }))
     }
 
     pub(super) fn save_cloud_session(
@@ -219,15 +244,14 @@ impl Mailbox {
         stopped: &dyn Fn() -> bool,
     ) -> Result<()> {
         let account = &target.id;
-        let verified = match session {
-            Some(s) => Some((
-                vault::seal(
-                    &s.saved(&target.login)?,
-                    &format!("{account}:icloud-session:v1"),
-                )?,
-                s.china,
-            )),
-            None => None,
+        let verified = if let Some(s) = session {
+            let blob = vault::seal(
+                &s.saved(&target.login)?,
+                &format!("{account}:icloud-session:v1"),
+            )?;
+            Some((s, blob))
+        } else {
+            None
         };
         let mut db = self.db()?;
         let tx = db.transaction()?;
@@ -239,20 +263,18 @@ impl Mailbox {
             return Err(CANCELLED.into());
         }
         let t = now();
-        if let Some((blob, china)) = verified {
+        if let Some((s, blob)) = verified.filter(|(s, _)| super::deadline(s.login_at, t).is_some())
+        {
             tx.execute(
-                "INSERT INTO mail_auth(account_id,channel,protected_value,status,verified_at,created_at,updated_at,login_region)
-                 VALUES(?1,'SERVICE',?2,'READY',?3,?3,?3,?4)
+                "INSERT INTO mail_auth(account_id,channel,protected_value,status,verified_at,created_at,updated_at,login_region,icloud_login_at,icloud_renew_at)
+                 VALUES(?1,'SERVICE',?2,'READY',?3,?3,?3,?4,?5,?6)
                  ON CONFLICT(account_id,channel) DO UPDATE SET protected_value=excluded.protected_value,
-                 status='READY',verified_at=?3,error_code='',updated_at=?3,login_region=?4",
-                params![account,blob,t, if china { "CN" } else { "GLOBAL" }],
+                 status='READY',verified_at=?3,error_code='',updated_at=?3,login_region=?4,
+                 icloud_login_at=?5,icloud_renew_at=?6",
+                params![account,blob,t, if s.china { "CN" } else { "GLOBAL" },s.login_at,s.renew_at],
             )?;
         } else {
-            tx.execute(
-                "UPDATE mail_auth SET protected_value=X'',status='REAUTH',updated_at=?2
-                 WHERE account_id=?1 AND channel='SERVICE' AND status='READY'",
-                params![account, t],
-            )?;
+            super::expire(&tx, account, t)?;
         }
         tx.commit()?;
         Ok(())
@@ -353,6 +375,56 @@ mod tests {
         }
     }
     #[test]
+    fn icloud_renewal_preserves_login_and_retries_without_pulling() {
+        let (_dir, m, _, _) = setup();
+        let a = call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","email":"timer@icloud.com"}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let target = owner(&m.db().unwrap(), &a).unwrap();
+        let login = [&START[..7], &[("/signin/complete", 200), ("/token", 200)]].concat();
+        m.cloud_login_with(&target, "test", sign(), &|| false, &Mock::new(&login))
+            .unwrap();
+        let original = m.restore_cloud_session(&target).unwrap().unwrap();
+        assert!((1_190_000..=1_200_000).contains(&(original.renew_at - original.login_at)));
+        let due = || {
+            m.db().unwrap().execute(
+            "UPDATE mail_auth SET icloud_renew_at=1 WHERE account_id=? AND channel='SERVICE'",[&a]).unwrap()
+        };
+        let check = |steps: &[(&'static str, u16)]| {
+            let mock = Mock::new(steps);
+            let result = m.renew_cloud_with(&a, &mock);
+            assert!(mock.0.borrow().is_empty());
+            result
+        };
+        check(&[]).unwrap();
+        due();
+        assert!(check(&[("/token", 503)]).is_err());
+        assert!(m.restore_cloud_session(&target).unwrap().is_some());
+        check(&[("/token", 200)]).unwrap();
+        let updated = m.restore_cloud_session(&target).unwrap().unwrap();
+        assert_eq!(updated.login_at, original.login_at);
+        assert!(updated.renew_at > now());
+        let db = m.db().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT last_pull_at FROM mail_auth WHERE account_id=? AND channel='SERVICE'",
+                [&a],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        drop(db);
+        due();
+        check(&[("/token", 401)]).unwrap();
+        assert!(m.restore_cloud_session(&target).unwrap().is_none());
+    }
+
+    #[test]
     fn cloud_login_otp_reuse_after_restart_expiry_and_no_imap_changes() {
         let (dir, m, _, _) = setup();
         let key = "icloud:request";
@@ -371,6 +443,8 @@ mod tests {
         };
         let otp = run(sign(), START).unwrap();
         assert_eq!(otp["status"], "OTP_REQUIRED");
+        assert!(!m.preview.lock().unwrap().can_renew(&a));
+        m.renew_cloud_with(&a, &Mock::new(&[])).unwrap();
         let verify = |id: &str| Login::Verify {
             challenge_id: id.into(),
             code: "123456".into(),
@@ -385,6 +459,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done["status"], "LOGGED_IN");
+        let deadline = done["cloudExpiresAt"]
+            .as_i64()
+            .expect("登录成功应告知本轮截止时间");
+        assert!((now() + 86_390_000..=now() + 86_400_000).contains(&deadline));
         assert!(done.get("previewId").is_none());
         assert!(m.preview.lock().unwrap().current.is_none());
         assert!(run(verify(challenge), &[]).is_err());
@@ -413,6 +491,17 @@ mod tests {
             m.cloud_pull_with(&target, key, &|| false, &Mock::new(script))
         };
         assert!(matches!(reuse(LIST), Ok(Outcome::List(_))));
+        let snapshot = call(&m, json!({"action":"snapshot","summaryOnly":true}));
+        let card = snapshot["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == a)
+            .unwrap();
+        assert_eq!(
+            card["cloudExpiresAt"], deadline,
+            "重启和拉取都不能顺延到期时间"
+        );
         assert!(reuse(&[("/token", 503)]).is_err());
         assert!(matches!(reuse(LIST), Ok(Outcome::List(_))));
         let Outcome::Prompt(p) = reuse(&[("/token", 401)]).unwrap() else {

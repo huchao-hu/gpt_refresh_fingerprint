@@ -101,7 +101,9 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
             .unwrap()
             .to_owned();
         let target = owner(&m.db().unwrap(), &a).unwrap();
-        m.save_cloud_session(&target, Some(&Session::default()), &|| false)
+        let mut session = Session::default();
+        session.login_at = now();
+        m.save_cloud_session(&target, Some(&session), &|| false)
             .unwrap();
         let successful = expected == "SUCCEEDED";
         let work = Work::Create {

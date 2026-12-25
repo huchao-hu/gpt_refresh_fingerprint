@@ -135,8 +135,8 @@ fn verify_imap(
     login: &str,
     token: &str,
     folder: &str,
-) -> std::result::Result<(u32, u32), String> {
-    Ok(imap::connect(host, login, token, folder)?.range())
+) -> std::result::Result<imap::Bounds, String> {
+    Ok(imap::connect(host, login, token, folder)?.bounds())
 }
 
 fn save_auth(
@@ -261,7 +261,7 @@ impl Mailbox {
         channel: &str,
         mut secret: Zeroizing<String>,
         confirm: Option<(u32, u32)>,
-        examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<(u32, u32), String>,
+        examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<imap::Bounds, String>,
     ) -> Result<Value> {
         let reusing = secret.is_empty();
         let (service, config, revision) = {
@@ -291,7 +291,7 @@ impl Mailbox {
         {
             return Err("请检查授权内容，不能包含换行或无效字符".into());
         }
-        // 验证只执行 EXAMINE，不读取任何信件。
+        // 验证只检查文件夹和必要的末封 UID，不读取信头或正文。
         let range = if let Some(c) = &config {
             match examine(&c.host, &c.login, &secret, &c.folder) {
                 Ok(bounds) => Some(bounds),
@@ -327,6 +327,7 @@ impl Mailbox {
         let mut reply = json!({"message":"已保存 Duck 授权，创建时由服务商验证"});
         if let (Some(cfg), Some(bounds)) = (config, range) {
             let old = cursor(&tx, account, &cfg.folder)?;
+            let bounds = bounds.resume(old.as_ref().map(|c| (c.validity, c.next)));
             let mismatch = old.as_ref().is_some_and(|c| changed(c, bounds));
             let reset = confirm == Some(bounds) && mismatch;
             if mismatch && !reset {
@@ -574,7 +575,7 @@ impl Mailbox {
             current,
             aliases,
         } = inbox;
-        let upper = conn.range();
+        let upper = conn.bounds().resume(Some((current.validity, current.next)));
         if changed(current, upper) {
             self.db()?.execute("UPDATE mail_cursor SET state='RANGE_CHANGED',updated_at=?3 WHERE account_id=?1 AND folder=?2",params![a,cfg.folder,now()])?;
             return Err("收件范围已变动，请先在主邮箱中验证并确认新起点".into());
@@ -584,7 +585,12 @@ impl Mailbox {
             if stopped() {
                 return Ok(());
             }
-            let end = start.saturating_add(10000).min(upper.1);
+            let Some(end) = conn.page_end(start, stopped)? else {
+                return Ok(());
+            };
+            if stopped() {
+                return Ok(());
+            }
             let uids = conn.uids(start, end - 1)?;
             for uid in uids {
                 if stopped() {
@@ -971,6 +977,108 @@ pub(super) mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn netease_reverification_clamps_only_inferred_tail_in_the_same_uidvalidity() {
+        let (_dir, m, alias) = wait_mailbox(storage::NETEASE);
+        let position = || cursor(&m.db().unwrap(), &alias, "INBOX").unwrap().unwrap();
+        let check = |validity, confirm| {
+            let (session, _) = imap::tests::open_163(&format!(
+                "* 1 EXISTS\r\n* OK [UIDVALIDITY {validity}] valid\r\na3 OK examined\r\n\
+                * 1 FETCH (UID 30)\r\na4 OK tail\r\n"
+            ));
+            m.authorize_with(
+                &alias,
+                "IMAP",
+                Zeroizing::new(String::new()),
+                confirm,
+                |_, _, _, _| Ok(session.bounds()),
+            )
+            .unwrap()
+        };
+        assert!(check(45, None)["needsReset"].is_null());
+        assert_eq!(position().next, 54);
+        assert_eq!(position().state, "READY");
+        let changed = check(46, None);
+        assert_eq!(changed["needsReset"], true);
+        assert_eq!(changed["nextUid"], 31);
+        assert_eq!(position().next, 54);
+        assert_eq!(position().state, "RANGE_CHANGED");
+        assert_eq!(check(46, Some((46, 31)))["needsReset"], Value::Null);
+        assert_eq!(position().next, 31);
+        assert_eq!(position().state, "READY");
+        let (session, _) = imap::tests::open_163(
+            "* 1 EXISTS\r\n* OK [UIDVALIDITY 46] valid\r\n* OK [UIDNEXT 20] next\r\na3 OK examined\r\n"
+        );
+        let reply = m
+            .authorize_with(
+                &alias,
+                "IMAP",
+                Zeroizing::new(String::new()),
+                None,
+                |_, _, _, _| Ok(session.bounds()),
+            )
+            .unwrap();
+        assert_eq!(reply["needsReset"], true);
+        assert_eq!(position().next, 31);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn netease_manual_receive_skips_empty_uid_ranges_and_keeps_progress_after_deletion() {
+        use crate::jobs::{self, Reservation, Work};
+        let (_dir, m, alias) = wait_mailbox(storage::NETEASE);
+        let position = || cursor(&m.db().unwrap(), &alias, "INBOX").unwrap().unwrap();
+        let receive = |replies: &str, success: bool| {
+            let Reservation::Started(job) = jobs::reserve(
+                &m.db().unwrap(),
+                Work::Receive {
+                    alias_id: alias.clone(),
+                },
+                &id(),
+                0,
+            )
+            .unwrap() else {
+                panic!("receive did not start")
+            };
+            let mut report = Report::default();
+            let (session, output) = imap::tests::open_163(replies);
+            let result = m.receive_with(&job, &mut report, |_, _, _, _| Ok(session));
+            assert_eq!(result.is_ok(), success, "{result:?}");
+            m.finish(&job, report, result).unwrap();
+            String::from_utf8(output.take()).unwrap()
+        };
+        let empty = "* 0 EXISTS\r\n* OK [UIDVALIDITY 45] valid\r\na3 OK examined\r\n";
+        assert!(!receive(empty, true).contains("SEARCH"));
+        assert_eq!(position().next, 54);
+        let examined = "* 1 EXISTS\r\n* OK [UIDVALIDITY 45] valid\r\na3 OK examined\r\n* 1 FETCH (UID 1521371011)\r\na4 OK tail\r\n";
+        let incomplete = format!("{examined}* SEARCH 1521371011\r\na5 OK search\r\n");
+        assert!(receive(&incomplete, false).contains("UID FETCH 1521371011 "));
+        assert_eq!(position().next, 54);
+        let h = "Subject: fixture\r\n\r\n";
+        let raw = format!("{h}message\r\n");
+        let replies = format!(
+            "{examined}* SEARCH 53 1521371011 1521371012\r\na5 OK search\r\n\
+            * 1 FETCH (UID 1521371011 RFC822.SIZE {} BODY[HEADER.FIELDS (SUBJECT)]<0> {{{}}}\r\n{h})\r\na6 OK headers\r\n\
+            * 1 FETCH (BODY[]<0> {{{}}}\r\n{raw} UID 1521371011)\r\na7 OK body\r\n",
+            raw.len(), h.len(), raw.len()
+        );
+        let wire = receive(&replies, true);
+        assert_eq!(wire.matches("UID SEARCH").count(), 1);
+        assert!(wire.contains("UID SEARCH UID 54:1521371011"));
+        assert!(!wire.contains("UID FETCH 53 ") && !wire.contains("UID FETCH 1521371012 "));
+        assert_eq!(position().next, 1_521_371_012);
+        assert_eq!(
+            crate::tests::call(&m, json!({"action":"messages","aliasId":alias}))["total"],
+            1
+        );
+        assert!(!receive(empty, true).contains("SEARCH"));
+        assert_eq!(position().next, 1_521_371_012);
+        receive(&empty.replace("VALIDITY 45", "VALIDITY 46"), false);
+        assert_eq!(position().state, "RANGE_CHANGED");
+        assert_eq!(position().next, 1_521_371_012);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn direct_163_keeps_one_address_and_receives_hidden_recipients_after_baseline() {
         use crate::jobs::{self, Reservation, Work};
         use crate::tests::{call, NoFiles};
@@ -1031,7 +1139,7 @@ pub(super) mod tests {
             "IMAP",
             Zeroizing::new("updated".into()),
             None,
-            |_, _, _, _| Ok((45, 80)),
+            |_, _, _, _| Ok((45, 80).into()),
         )
         .unwrap();
         let Reservation::Started(job) = jobs::reserve(
@@ -1143,7 +1251,7 @@ pub(super) mod tests {
     #[test]
     fn initial_examine_retest_and_explicit_reset_preserve_mail_position() {
         let (_d, m, a, _) = crate::tests::setup();
-        let check = |token: &str, confirm, result| {
+        let check = |token: &str, confirm, result: std::result::Result<(u32, u32), String>| {
             m.authorize_with(
                 &a,
                 "IMAP",
@@ -1154,7 +1262,7 @@ pub(super) mod tests {
                         (host, login, folder),
                         ("imap.qq.com", "owner@qq.com", "INBOX")
                     );
-                    result
+                    result.map(Into::into)
                 },
             )
         };
