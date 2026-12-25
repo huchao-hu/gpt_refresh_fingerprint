@@ -16,6 +16,7 @@ use std::net::ToSocketAddrs;
 const LIMIT_MS: i64 = 60_000;
 const STEP_MS: u64 = 5_000;
 const ARRIVAL_GRACE_MS: i64 = 5_000;
+const QQ_LOOKBACK_MS: i64 = 60_000;
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -52,7 +53,8 @@ impl Deadline {
 #[derive(Default)]
 struct State {
     closed: bool,
-    interrupt: Option<Waker>,
+    // 主连接与 QQ 补收各占一个唤醒器，短连接重建不会覆盖 IDLE 的停止信号。
+    interrupt: [Option<Waker>; 2],
 }
 
 #[derive(Default)]
@@ -83,6 +85,7 @@ pub struct Window {
     alias: String,
     deadline: Deadline,
     signal: Arc<Signal>,
+    slot: usize,
 }
 
 impl Window {
@@ -96,7 +99,37 @@ impl Window {
                 end: Instant::now() + Duration::from_millis((wall - t).max(0) as u64),
             },
             signal: Arc::default(),
+            slot: 0,
         }
+    }
+
+    pub fn companion(&self) -> Self {
+        Self {
+            alias: self.alias.clone(),
+            deadline: self.deadline,
+            signal: Arc::clone(&self.signal),
+            slot: 1,
+        }
+    }
+
+    pub fn closed(&self) -> bool {
+        self.signal
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+    }
+
+    pub fn at_second(&self, second: u64) -> bool {
+        self.signal
+            .sleep_until(self.deadline, Duration::from_secs(60 - second))
+    }
+
+    pub fn matches_qq(&self, alias: &str, received: i64) -> bool {
+        self.alias == alias
+            && received >= self.deadline.wall - LIMIT_MS - QQ_LOOKBACK_MS
+            && received < self.deadline.wall
+            && received <= now() + ARRIVAL_GRACE_MS
     }
 
     pub fn status(&self) -> Status {
@@ -133,7 +166,7 @@ impl Window {
     pub fn close(&self) {
         let mut state = self.signal.state.lock().unwrap_or_else(|e| e.into_inner());
         state.closed = true;
-        if let Some(waker) = &state.interrupt {
+        for waker in state.interrupt.iter().flatten() {
             let _ = waker.wake();
         }
         self.signal.wake.notify_all();
@@ -426,6 +459,7 @@ impl Socket {
         timeout: Duration,
         io_timeout: Duration,
     ) -> io::Result<Self> {
+        let start = Instant::now();
         let poll = Poll::new()?;
         {
             let mut state = window
@@ -436,7 +470,7 @@ impl Socket {
             if state.closed {
                 return Err(io::ErrorKind::ConnectionAborted.into());
             }
-            state.interrupt = Some(Waker::new(poll.registry(), Token(1))?);
+            state.interrupt[window.slot] = Some(Waker::new(poll.registry(), Token(1))?);
         }
         let mut stream = TcpStream::connect(addr)?;
         poll.registry()
@@ -453,20 +487,66 @@ impl Socket {
             read_timeout: Cell::new(io_timeout),
             write_timeout: io_timeout,
         };
-        socket.perform(timeout, Interest::WRITABLE, |s| {
-            if let Some(err) = s.take_error()? {
-                return Err(err);
-            }
-            match s.peer_addr() {
-                Ok(_) => Ok(()),
-                Err(e) if e.kind() == io::ErrorKind::NotConnected => {
-                    Err(io::ErrorKind::WouldBlock.into())
-                }
-                Err(e) => Err(e),
-            }
-        })?;
+        socket.wait_connected(start, timeout)?;
         Ok(socket)
     }
+
+    // On Windows peer_addr can already succeed during a pending connect.
+    // Wait for the socket's completion event before allowing the TLS write.
+    fn wait_connected(&mut self, start: Instant, timeout: Duration) -> io::Result<()> {
+        loop {
+            let left = self.time_left(start, timeout)?;
+            match self.poll.poll(&mut self.events, Some(left)) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => result?,
+            }
+            // A stop event may arrive together with the connection event.
+            self.time_left(start, timeout)?;
+            let Some(event) = self.events.iter().find(|e| e.token() == Token(0)) else {
+                continue;
+            };
+            if let Some(err) = self.stream.take_error()? {
+                return Err(err);
+            }
+            if event.is_error() || event.is_write_closed() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            if !event.is_writable() {
+                continue;
+            }
+            match self.stream.peer_addr() {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotConnected => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+            // Unlike read/write, peer_addr doesn't re-arm Mio on Windows.
+            self.poll
+                .registry()
+                .reregister(&mut self.stream, Token(0), Interest::WRITABLE)?;
+        }
+    }
+
+    fn time_left(&self, start: Instant, timeout: Duration) -> io::Result<Duration> {
+        if self
+            .signal
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed
+        {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let left = self
+            .deadline
+            .left()
+            .min(timeout.saturating_sub(start.elapsed()));
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(left)
+    }
+
     pub fn set_timeout(&self, duration: Duration) {
         self.read_timeout.set(duration);
     }
@@ -478,22 +558,7 @@ impl Socket {
     ) -> io::Result<T> {
         let start = Instant::now();
         loop {
-            if self
-                .signal
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .closed
-            {
-                return Err(io::ErrorKind::ConnectionAborted.into());
-            }
-            let left = self
-                .deadline
-                .left()
-                .min(timeout.saturating_sub(start.elapsed()));
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
+            let left = self.time_left(start, timeout)?;
             match op(&mut self.stream) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 result => return result,
@@ -543,6 +608,64 @@ mod tests {
     use std::{io::Read, net::TcpListener};
 
     #[test]
+    fn wait_connect_observes_writable_before_first_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let window = Window::new("A", now());
+        let timeout = Duration::from_secs(2);
+        let mut socket =
+            Socket::open(&window, listener.local_addr().unwrap(), timeout, timeout).unwrap();
+        // Even a fast loopback connect must pass the same readiness barrier as TLS.
+        assert!(socket
+            .events
+            .iter()
+            .any(|e| e.token() == Token(0) && e.is_writable()));
+        socket.write_all(b"hello").unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(timeout)).unwrap();
+        let mut bytes = [0; 5];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"hello");
+    }
+
+    #[test]
+    fn wait_connect_rejects_a_refused_connection_before_tls() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let window = Window::new("A", now());
+        let timeout = Duration::from_secs(5);
+        let error = Socket::open(&window, addr, timeout, timeout)
+            .err()
+            .expect("refused TCP connection must not reach TLS");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionReset
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn qq_receipt_and_companion_obey_one_window() {
+        let start = now();
+        let parent = Window::new("A", start);
+        let other = parent.companion();
+        assert_eq!(parent.status().deadline, other.status().deadline);
+        assert!(parent.matches_qq("A", start - 48_000));
+        assert!(!parent.matches_qq("A", start - 60_001));
+        assert!(!parent.matches_qq("B", start));
+        assert!(!parent.matches_qq("A", start + 60_000));
+        assert!(!parent.matches("A", Some(start - 6_000)));
+        parent.close();
+        assert!(other.closed());
+        assert!(parent.companion().closed());
+        assert!(!other.at_second(1));
+    }
+
+    #[test]
     fn wait_arrival_grace_is_inclusive_and_grid_never_extends() {
         let start = now();
         let window = Window::new("A", start);
@@ -558,6 +681,44 @@ mod tests {
             );
         }
         assert!(!Window::new("A", start - 60_000).next_check());
+    }
+
+    #[test]
+    fn cancellation_wakes_idle_and_reconnected_pop_socket_together() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wait = Window::new("A", now());
+        let pop = wait.companion();
+        let connect = |w: &Window| {
+            let socket = w
+                .connect(
+                    "127.0.0.1".into(),
+                    port,
+                    Duration::from_secs(2),
+                    Duration::from_secs(8),
+                )
+                .unwrap();
+            let (peer, _) = listener.accept().unwrap();
+            (socket, peer)
+        };
+        let (mut main, _main_peer) = connect(&wait);
+        drop(connect(&pop));
+        let (mut second, _second_peer) = connect(&pop);
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            for stream in [&mut main, &mut second] {
+                scope.spawn(move || {
+                    assert_eq!(
+                        stream.read(&mut [0]).unwrap_err().kind(),
+                        io::ErrorKind::ConnectionAborted
+                    );
+                    assert!(stream.polls < 16);
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            wait.close();
+        });
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

@@ -23,12 +23,13 @@
 /* 保留原生 select 的键盘操作和 change 事件。旧版 WebView2 使用系统菜单。 */
 @supports (appearance: base-select) and selector(::picker(select)) {
   :is(.settings-row, .skin-position, .page-size) select,
+  #panel-mail .field select,
   select::picker(select) {
     appearance: base-select;
   }
   select { display: flex; align-items: center; }
   :is(.skin-position, .page-size) select::picker-icon { display: none; }
-  .settings-row select::picker-icon {
+  :is(.settings-row, #panel-mail .field) select::picker-icon {
     content: "";
     width: 7px;
     height: 7px;
@@ -38,7 +39,7 @@
     transform: rotate(45deg);
     transition: transform .15s;
   }
-  .settings-row select:open::picker-icon {
+  :is(.settings-row, #panel-mail .field) select:open::picker-icon {
     border-color: var(--ct-primary);
     transform: translateY(3px) rotate(225deg);
   }
@@ -87,4 +88,22 @@
   }
   .page-size select::picker(select) { min-width: 134px; }
   .page-size option { background-color: transparent; }
+  #panel-mail .field select::picker(select) {
+    max-height: min(288px, 42vh);
+    max-width: min(440px, 90vw);
+    overflow: auto;
+    overscroll-behavior: contain;
+    margin-block: 6px;
+    padding: 5px;
+    border-color: var(--ct-border);
+    border-radius: 12px;
+  }
+  #panel-mail .field select option {
+    min-height: 34px;
+    padding: 6px 10px;
+    border-radius: 8px;
+    line-height: 1.45;
+    font-weight: 500;
+  }
+  #panel-mail .field select option + option { margin-block-start: 2px; }
 }

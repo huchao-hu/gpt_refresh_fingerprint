@@ -1,4 +1,4 @@
-use crate::{id, import, jobs, receive, schedule, storage, Mailbox, Result, MAX_PACKAGE};
+use crate::{icloud, id, import, jobs, receive, schedule, storage, Mailbox, Result, MAX_PACKAGE};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -14,17 +14,34 @@ pub trait Files {
 }
 #[derive(Default)]
 pub(crate) struct PreviewSlot {
-    latest: String,
+    pub(crate) latest: String,
+    pub(crate) pending: Option<icloud::Pending>,
     pub(crate) current: Option<Preview>,
+    active_cloud: std::collections::HashSet<String>,
+}
+
+// 拉取命令仅接受目标账户与请求号，拒绝旧登录参数和凭据。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PullRequest {
+    account_id: String,
+    request_id: String,
 }
 
 pub(crate) struct Preview {
     id: String,
     created: Instant,
-    data: Vec<u8>,
-    summary: Value,
-    rows: import::Rows,
+    payload: PreviewData,
 }
+enum PreviewData {
+    Import {
+        data: Vec<u8>,
+        summary: Value,
+        rows: import::Rows,
+    },
+    Cloud(icloud::Plan),
+}
+const SYNC_EXPIRED: &str = "隐私邮箱预览已失效，请重新拉取";
 const PREVIEW_EXPIRED: &str = "预览已失效，请重新选择资料包";
 
 impl Preview {
@@ -99,6 +116,10 @@ enum Command {
         alias_id: String,
         message_id: String,
     },
+    DeleteMessages {
+        alias_id: String,
+        message_ids: Vec<String>,
+    },
     SavePart {
         alias_id: String,
         message_id: String,
@@ -145,8 +166,18 @@ enum Command {
         preview_id: String,
         request_id: String,
     },
-    SyncPreview,
-    SyncApply,
+    IcloudLogin {
+        account_id: String,
+        login: icloud::Login,
+        request_id: String,
+    },
+    SyncPreview(PullRequest),
+    CancelSync {
+        request_id: String,
+    },
+    SyncApply {
+        preview_id: String,
+    },
 }
 
 impl Mailbox {
@@ -229,6 +260,10 @@ impl Mailbox {
                 alias_id,
                 message_id,
             } => self.detail(&alias_id, &message_id),
+            DeleteMessages {
+                alias_id,
+                message_ids,
+            } => receive::delete_messages(&mut *self.db()?, &alias_id, &message_ids),
             SavePart {
                 alias_id,
                 message_id,
@@ -293,19 +328,15 @@ impl Mailbox {
                 }
                 summary["rows"] = rows.page("", 0)?;
                 let guard = json!({"digest":summary["digest"],"snapshot":summary["snapshot"]});
-                let mut slot = self.preview.lock().map_err(|_| "预览不可用")?;
-                if slot.latest != key {
-                    return Err(PREVIEW_EXPIRED.into());
-                }
-                slot.current = Some(Preview {
-                    id: key.clone(),
-                    created: Instant::now(),
-                    data,
-                    summary: guard,
-                    rows,
-                });
-                summary["previewId"] = json!(key);
-                Ok(summary)
+                self.set_preview(
+                    key,
+                    PreviewData::Import {
+                        data,
+                        summary: guard,
+                        rows,
+                    },
+                    summary,
+                )
             }
             ImportPage {
                 preview_id,
@@ -318,7 +349,10 @@ impl Mailbox {
                     .as_ref()
                     .filter(|p| p.id == preview_id && !p.expired())
                     .ok_or(PREVIEW_EXPIRED)?;
-                Ok(p.rows.page(&filter, offset as usize)?)
+                match &p.payload {
+                    PreviewData::Import { rows, .. } => Ok(rows.page(&filter, offset as usize)?),
+                    PreviewData::Cloud(plan) => plan.page(&filter, offset as usize),
+                }
             }
             ImportCancel { preview_id } => {
                 self.take_preview(&preview_id)?;
@@ -332,9 +366,17 @@ impl Mailbox {
                     .take_preview(&preview_id)?
                     .filter(|p| !p.expired())
                     .ok_or(PREVIEW_EXPIRED)?;
-                drop(p.rows);
-                let input = import::prepare(&p.data)?;
-                drop(p.data);
+                let PreviewData::Import {
+                    data,
+                    summary,
+                    rows,
+                } = p.payload
+                else {
+                    return Err(PREVIEW_EXPIRED.into());
+                };
+                drop(rows);
+                let input = import::prepare(&data)?;
+                drop(data);
                 let _lease = self.serve_import_reads(self.import_reader(&input))?;
                 let mut db = self.db()?;
                 if db.query_row(
@@ -348,13 +390,140 @@ impl Mailbox {
                     &mut db,
                     &input,
                     &request_id,
-                    &p.summary,
+                    &summary,
                 )?)
             }
-            SyncPreview | SyncApply => {
-                Err("当前没有可验证的 iCloud 隐私地址同步授权，请手动添加已有地址".into())
+            IcloudLogin {
+                account_id,
+                request_id,
+                login,
+            } => {
+                let verify = matches!(&login, icloud::Login::Verify { .. });
+                self.with_cloud(&account_id, &request_id, verify, |target, key, stopped| {
+                    self.cloud_login(&target, &key, login, stopped)
+                })
+            }
+            SyncPreview(PullRequest {
+                account_id,
+                request_id,
+            }) => self.with_cloud(
+                &account_id,
+                &request_id,
+                false,
+                |target, key, stopped| match self.cloud_pull(&target, &request_id, stopped)? {
+                    icloud::Outcome::Prompt(next) => Ok(next),
+                    icloud::Outcome::List(data) => Ok(self
+                        .cloud_preview(target, key, data)
+                        .unwrap_or_else(icloud::list_error)),
+                },
+            ),
+            CancelSync { request_id } => {
+                let mut slot = self.preview.lock().map_err(|_| "预览不可用")?;
+                if slot.latest == sync_key(&request_id)? {
+                    slot.latest.clear();
+                    slot.pending = None;
+                }
+                Ok(Value::Null)
+            }
+            SyncApply { preview_id } => {
+                let p = self
+                    .take_preview(&preview_id)?
+                    .filter(|p| !p.expired())
+                    .ok_or(SYNC_EXPIRED)?;
+                let PreviewData::Cloud(plan) = p.payload else {
+                    return Err(SYNC_EXPIRED.into());
+                };
+                plan.apply(&mut *self.db()?)
             }
         }
+    }
+    /// 每个主邮箱只允许一个登录或拉取请求。网络期间不持有邮箱库或预览锁。
+    pub(crate) fn with_cloud(
+        &self,
+        account: &str,
+        request: &str,
+        verify: bool,
+        action: impl FnOnce(icloud::Owner, String, &dyn Fn() -> bool) -> Result<Value>,
+    ) -> Result<Value> {
+        let key = sync_key(request)?;
+        let target = self.read(|db| icloud::owner(db, account))?;
+        {
+            let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
+            if !slot.active_cloud.insert(account.to_owned()) {
+                return Err("此账户正在登录或拉取隐私邮箱，请等待当前操作结束".into());
+            }
+            if !verify {
+                slot.latest = key.clone();
+                slot.pending = None;
+                if matches!(&slot.current,
+                    Some(Preview { payload: PreviewData::Cloud(plan), .. })
+                        if plan.account_id() == account
+                ) {
+                    slot.current = None;
+                }
+            }
+        }
+        let stopped = || {
+            self.paused.load(std::sync::atomic::Ordering::SeqCst)
+                || self.preview.lock().map_or(true, |slot| slot.latest != key)
+        };
+        let result = action(target, key.clone(), &stopped);
+        let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
+        slot.active_cloud.remove(account);
+        if slot.latest == key && slot.pending.is_none() {
+            slot.latest.clear();
+        }
+        result
+    }
+
+    pub(crate) fn cloud_preview(
+        &self,
+        target: icloud::Owner,
+        key: String,
+        data: Vec<u8>,
+    ) -> Result<Value> {
+        let aliases = icloud::parse(&data)?;
+        drop(data);
+        let db = self.db()?;
+        let plan = icloud::Plan::new(&db, target, aliases)?;
+        let mut summary = plan.summary();
+        summary["rows"] = plan.page("", 0)?;
+        let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
+        if slot.latest != key || self.paused.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SYNC_EXPIRED.into());
+        }
+        // 仅在有效清单可以交付时记录完成时间，预览取消不会写入任何地址。
+        let pulled = crate::now();
+        db.execute(
+            "UPDATE mail_auth SET last_pull_at=? WHERE account_id=? AND channel='SERVICE'",
+            rusqlite::params![pulled, plan.account_id()],
+        )?;
+        summary["lastPullAt"] = json!(pulled);
+        Ok(Self::publish_preview(
+            &mut slot,
+            PreviewData::Cloud(plan),
+            summary,
+        ))
+    }
+
+    fn set_preview(&self, key: String, payload: PreviewData, summary: Value) -> Result<Value> {
+        let mut slot = self.preview.lock().map_err(|_| "预览不可用")?;
+        if slot.latest != key {
+            return Err("已有新的预览请求，本次操作已取消".into());
+        }
+        Ok(Self::publish_preview(&mut slot, payload, summary))
+    }
+    fn publish_preview(slot: &mut PreviewSlot, payload: PreviewData, mut summary: Value) -> Value {
+        // 请求号只用于终止正在等待的窗口，不能作为提交预览的凭据。
+        slot.latest.clear();
+        let preview_id = id();
+        summary["previewId"] = json!(preview_id);
+        slot.current = Some(Preview {
+            id: preview_id,
+            created: Instant::now(),
+            payload,
+        });
+        summary
     }
     fn take_preview(&self, id: &str) -> Result<Option<Preview>> {
         let mut slot = self.preview.lock().map_err(|_| "预览不可用")?;
@@ -366,11 +535,19 @@ impl Mailbox {
     }
     pub(crate) fn expire_preview(&self) {
         if let Ok(mut slot) = self.preview.lock() {
+            if slot.pending.as_ref().is_some_and(icloud::Pending::expired) {
+                slot.pending = None;
+            }
             if slot.current.as_ref().is_some_and(Preview::expired) {
                 slot.current.take();
             }
         }
     }
+}
+
+fn sync_key(request: &str) -> Result<String> {
+    let request = uuid::Uuid::try_parse(request).map_err(|_| "iCloud 请求编号无效")?;
+    Ok(format!("icloud:{request}"))
 }
 
 #[cfg(test)]
@@ -381,9 +558,11 @@ fn idle_ticks_expire_a_preview_even_without_active_schedules() {
     m.preview.lock().unwrap().current = Some(Preview {
         id: id(),
         created: Instant::now() - Duration::from_secs(600),
-        data: Vec::new(),
-        summary: Value::Null,
-        rows: import::Rows::default(),
+        payload: PreviewData::Import {
+            data: Vec::new(),
+            summary: Value::Null,
+            rows: import::Rows::default(),
+        },
     });
     m.tick().unwrap();
     assert!(m.preview.lock().unwrap().current.is_none());

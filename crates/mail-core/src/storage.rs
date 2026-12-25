@@ -11,8 +11,9 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        2 => return Ok(()),
-        1 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        6 => return Ok(()),
+        1..=5 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        2..=5 => return migrate_message_metadata(db, version),
         1 => (),
         0 if !read_only => {
             let tx = db.transaction()?;
@@ -34,7 +35,24 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", false)?;
     let result = migrate_v2(db);
     db.pragma_update(None, "foreign_keys", true)?;
-    result
+    result?;
+    migrate_message_metadata(db, 2)
+}
+
+fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
+    let tx = db.transaction()?;
+    if version == 2 {
+        tx.execute_batch(include_str!("migrate_v3.sql"))?;
+    }
+    if version < 4 {
+        tx.execute_batch(include_str!("migrate_v4.sql"))?;
+    }
+    if version < 5 {
+        tx.execute_batch(include_str!("migrate_v5.sql"))?;
+    }
+    tx.execute_batch(include_str!("migrate_v6.sql"))?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn migrate_v2(db: &mut Connection) -> Result<()> {
@@ -81,6 +99,11 @@ fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     v["lastCheckedAt"] = Value::from(r.get::<_, i64>(12)?);
     v["cursorState"] = Value::String(r.get(21)?);
     v["tlsEnabled"] = Value::Bool(r.get(22)?);
+    if v["service"] == "ICLOUD" {
+        v["region"] = Value::String(r.get(23)?);
+        v["appleLogin"] = Value::String(r.get(24)?);
+        v["lastPullAt"] = Value::from(r.get::<_, i64>(25)?);
+    }
     v["schedule"] = if let Some(enabled) = r.get::<_, Option<bool>>(13)? {
         json!({
             "enabled": enabled, "cron": r.get_ref(14)?.as_str()?, "zone": r.get_ref(15)?.as_str()?,
@@ -123,7 +146,9 @@ fn read_snapshot(
         "SELECT d.id,d.email,d.label,d.state,d.deleted_at,d.revision,a.service,
         a.folder,a.imap_login,ifnull(im.status,'PENDING'),ifnull(sv.status,'PENDING'),
         ifnull(c.initialized_at,0),ifnull(c.last_checked_at,0),s.enabled,s.cron_expr,s.zone_id,s.create_count,
-        s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993)
+        s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993),
+        coalesce(nullif(sv.login_region,''),a.region),
+        coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0)
         FROM mail_address d JOIN mail_account a ON d.id=a.id
         LEFT JOIN mail_auth im ON im.account_id=a.id AND im.channel='IMAP'
         LEFT JOIN mail_auth sv ON sv.account_id=a.id AND sv.channel='SERVICE'
@@ -133,8 +158,7 @@ fn read_snapshot(
     let accounts = stmt
         .query_map([], account_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut data =
-        json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":false,"sync":false}});
+    let mut data = json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":false,"sync":cfg!(windows),"directSync":cfg!(windows)}});
     data["accounts"] = Value::Array(accounts);
     data["jobs"] = Value::Array(crate::jobs::history(db)?);
     if summary_only {

@@ -11,7 +11,7 @@ use ::imap::{
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use native_tls::{Protocol, TlsConnector, TlsStream};
 
-mod mime;
+pub(crate) mod mime;
 pub use mime::{attachment, detail};
 #[cfg(test)]
 pub(crate) mod tests;
@@ -22,7 +22,7 @@ const READ_ERROR: &str = "读取 IMAP 邮件失败，请检查网络后重试。
 const CLIENT_REJECTED: &str =
     "网易 163 限制了本次客户端连接，请登录网页邮箱检查安全提醒和 IMAP 服务设置后再试。";
 const UID_ERROR: &str = "邮箱未返回有效的 UIDVALIDITY 和 UIDNEXT，无法安全地增量同步。";
-const MAX_BYTES: usize = 25 * 1024 * 1024;
+pub(crate) const MAX_BYTES: usize = 25 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -32,6 +32,8 @@ pub struct Fetched {
     pub sender: String,
     pub received_at: i64,
     pub internal_date: Option<i64>,
+    pub qq_received: Option<i64>,
+    pub sent_date: Option<mail_parser::DateTime>,
     pub size: u64,
     pub has_attachment: bool,
     pub content_state: String,
@@ -117,6 +119,18 @@ fn tcp(host: &str, timeout: Duration) -> Result<TcpStream, String> {
         .ok_or_else(|| "连接 IMAP 服务器失败或超时，请检查网络设置。".into())
 }
 
+pub(crate) fn secure_socket<S: Read + Write>(
+    socket: S,
+    host: &str,
+) -> Result<TlsStream<S>, String> {
+    TlsConnector::builder()
+        .min_protocol_version(Some(Protocol::Tlsv12))
+        .build()
+        .map_err(|_| "初始化 IMAP 安全连接失败。")?
+        .connect(host, socket)
+        .map_err(|_| "IMAP 安全连接失败（TLS 握手未完成），尚未登录邮箱。请稍后重试。".into())
+}
+
 fn login_socket<S: Read + Write>(
     socket: S,
     host: &str,
@@ -126,12 +140,7 @@ fn login_socket<S: Read + Write>(
     progress: &Progress<'_>,
     on_idle: Option<OnIdle>,
 ) -> Result<Session<TlsStream<S>>, String> {
-    let tls = TlsConnector::builder()
-        .min_protocol_version(Some(Protocol::Tlsv12))
-        .build()
-        .map_err(|_| "初始化 IMAP 安全连接失败。")?
-        .connect(host, socket)
-        .map_err(|_| "IMAP 安全连接失败，请检查网络、系统时间和服务器证书。")?;
+    let tls = secure_socket(socket, host)?;
     Session::open(
         tls,
         login,

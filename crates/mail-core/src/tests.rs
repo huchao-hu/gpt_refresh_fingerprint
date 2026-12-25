@@ -4,6 +4,77 @@ use rusqlite::params;
 use serde_json::json;
 
 pub struct NoFiles;
+
+#[test]
+fn local_delete_is_atomic_scoped_and_preserves_cursor_and_other_mail() {
+    let (dir, m, account, alias) = setup();
+    let other = call(
+        &m,
+        json!({"action":"saveAlias","accountId":account,"email":"second@duck.com"}),
+    )["id"]
+        .clone();
+    {
+        let db = m.db().unwrap();
+        db.execute("INSERT INTO mail_cursor(account_id,folder,uid_validity,next_uid,initialized_at,created_at,updated_at) VALUES(?1,'INBOX',1,101,1,1,1)",[&account]).unwrap();
+        for i in 1..=100 {
+            let dest = if i == 100 {
+                other.as_str().unwrap()
+            } else {
+                &alias
+            };
+            db.execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+                VALUES(?1,?2,?3,'INBOX',1,?4,'sender','GPT',4,500,1,'COMPLETE',1,1)",params![format!("m{i}"),account,dest,i]).unwrap();
+            db.execute("INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at) VALUES(?1,X'1234',1,1)",[format!("m{i}")]).unwrap();
+        }
+    }
+    let req = |ids: Value| json!({"action":"deleteMessages","aliasId":alias,"messageIds":ids});
+    let reader = Mailbox::open(dir.path(), false, |_| {}).unwrap();
+    assert!(reader.handle(req(json!(["m1"])), &NoFiles).is_err());
+    for bad in [
+        json!([]),
+        json!(["m1", "m1"]),
+        json!(["m1", "unknown"]),
+        json!(["m1", "m100"]),
+        json!(vec!["m1"; 101]),
+    ] {
+        assert!(m.handle(req(bad), &NoFiles).is_err());
+    }
+    let ids: Vec<_> = (1..=99).map(|i| format!("m{i}")).collect();
+    let result = call(&m, req(json!(ids)));
+    assert_eq!(result["deleted"], 99);
+    assert!(m
+        .handle(
+            json!({"action":"detail","aliasId":alias,"messageId":"m1"}),
+            &NoFiles
+        )
+        .is_err());
+    assert_eq!(
+        call(&m, json!({"action":"messages","aliasId":alias}))["total"],
+        0
+    );
+    assert_eq!(
+        call(&m, json!({"action":"messages","aliasId":other}))["unread"],
+        1
+    );
+    let db = m.db().unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mail_content", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row("SELECT next_uid FROM mail_cursor", [], |r| r
+            .get::<_, u32>(0))
+            .unwrap(),
+        101
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mail_job", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        0
+    );
+}
 impl Files for NoFiles {
     fn pick(&self) -> std::result::Result<Option<Vec<u8>>, String> {
         Ok(None)
@@ -340,7 +411,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        2
+        6
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -351,6 +422,60 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
         .exists([])
         .unwrap());
     assert_eq!(db.query_row("SELECT count(*) FROM mail_auth JOIN mail_cursor USING(account_id) WHERE protected_value=X'1234' AND next_uid=100",[],|r|r.get::<_,i64>(0)).unwrap(),2);
+}
+
+#[test]
+fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("migrate_v2.sql")).unwrap();
+    assert!(storage::init(&mut db, true).is_err());
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        2
+    );
+    storage::init(&mut db, false).unwrap();
+    storage::init(&mut db, true).unwrap();
+    storage::init(&mut db, false).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index'
+        AND name IN ('qq_pop_identity','qq_cross_protocol')",
+            [],
+            |r| r.get::<_, u32>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        db.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[test]
+fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute_batch(include_str!("schema.sql")).unwrap();
+    db.execute_batch(include_str!("migrate_v2.sql")).unwrap();
+    db.execute_batch(include_str!("migrate_v3.sql")).unwrap();
+    assert!(storage::init(&mut db, true).is_err());
+    storage::init(&mut db, false).unwrap();
+    storage::init(&mut db, false).unwrap();
+    storage::init(&mut db, true).unwrap();
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
+            .unwrap(),
+        6
+    );
+    assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
 
 #[test]
@@ -470,6 +595,265 @@ fn no_cross_provider_remote_requests() {
         assert!(m.handle(request, &NoFiles).is_err())
     }
     assert_eq!(snapshot(&m)["jobs"], json!([]));
+}
+
+fn preview_fixture(m: &Mailbox, account: &Value, data: &Value) -> crate::Result<Value> {
+    m.with_cloud(account.as_str().unwrap(), &id(), false, |target, key, _| {
+        m.cloud_preview(target, key, serde_json::to_vec(data).unwrap())
+    })
+}
+
+#[test]
+fn icloud_pull_only_adds_confirmed_new_aliases_and_preserves_local_data() {
+    let (_d, m, duck, _) = setup();
+    let add = |email: &str| {
+        call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","email":email}),
+        )["id"]
+            .clone()
+    };
+    let owner = add("main@icloud.com");
+    let other = add("second@icloud.com");
+    for (account, email) in [(&owner, "mine@icloud.com"), (&other, "taken@icloud.com")] {
+        call(
+            &m,
+            json!({"action":"saveAlias","accountId":account,"email":email,"label":"本地名称"}),
+        );
+    }
+    let source = json!({"result":{"hmeEmails":[
+        {"hme":"new@icloud.com","anonymousId":"rid-a","label":"旅行","isActive":true},
+        {"hme":"off@icloud.com","anonymousId":"rid-b","isActive":false},
+        {"hme":"MINE@icloud.com","label":"覆盖","isActive":false},
+        {"hme":"taken@icloud.com"},{"hme":"invalid@duck.com"},
+        {"hme":"NEW@icloud.com","anonymousId":"rid-a"}
+    ]}});
+    assert!(preview_fixture(&m, &json!(duck), &source).is_err());
+    let before = snapshot(&m);
+    let result = preview_fixture(&m, &owner, &source).unwrap();
+    assert_eq!(snapshot(&m)["aliases"], before["aliases"]);
+    assert!(result["lastPullAt"].as_i64().unwrap() > 0);
+    assert_eq!(result["added"], 2);
+    assert_eq!(result["duplicates"], 2);
+    assert_eq!(result["conflicts"], 1);
+    assert_eq!(result["invalid"], 1);
+    assert!(!result.to_string().contains("rid-a"));
+    let save = json!({"action":"syncApply","previewId":result["previewId"]});
+    assert_eq!(call(&m, save.clone())["added"], 2);
+    assert!(m.handle(save, &NoFiles).is_err());
+    let state = snapshot(&m);
+    let find = |email: &str| {
+        state["aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["email"] == email)
+            .unwrap()
+    };
+    assert_eq!(find("mine@icloud.com")["label"], "本地名称");
+    assert_eq!(find("mine@icloud.com")["state"], "ACTIVE");
+    assert_eq!(find("off@icloud.com")["state"], "DISABLED");
+    assert_eq!(find("new@icloud.com")["label"], "旅行");
+    assert_eq!(find("taken@icloud.com")["accountId"], other);
+    assert_eq!(preview_fixture(&m, &owner, &source).unwrap()["added"], 0);
+    let collision = json!({"result":{"hmeEmails":[
+        {"hme":"new-name@icloud.com","anonymousId":"rid-a"},
+        {"hme":"new@icloud.com","anonymousId":"different"}
+    ]}});
+    let result = preview_fixture(&m, &owner, &collision).unwrap();
+    assert_eq!(result["conflicts"], 2);
+    assert_eq!(result["added"], 0);
+    let ambiguous = json!({"result":{"hmeEmails":[
+        {"hme":"a@icloud.com","anonymousId":"same"},
+        {"hme":"b@icloud.com","anonymousId":"same"}
+    ]}});
+    assert!(preview_fixture(&m, &owner, &ambiguous).is_err());
+    assert_eq!(snapshot(&m)["aliases"], state["aliases"]);
+}
+
+#[test]
+fn icloud_wait_can_cancel_without_holding_database_or_preview_lock() {
+    let (_d, m, _, _) = setup();
+    let account = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"icloud@example.test"}),
+    )["id"]
+        .clone();
+    let request = id();
+    let before = snapshot(&m);
+    m.with_cloud(account.as_str().unwrap(), &request, false, |target,key,stopped| {
+        assert!(m.db.try_lock().is_ok() && m.preview.try_lock().is_ok());
+        for cmd in [
+            json!({"action":"syncPreview","accountId":account,"requestId":id()}),
+            json!({"action":"icloudLogin","accountId":account,"requestId":id(),"login":{"mode":"signIn","password":"test"}})
+        ] {
+            assert!(m.handle(cmd,&NoFiles).unwrap_err().to_string().contains("正在登录或拉取"));
+        }
+        call(&m,json!({"action":"cancelSync","requestId":id()}));
+        assert!(!stopped());
+        call(&m,json!({"action":"cancelSync","requestId":request}));
+        assert!(stopped());
+        assert!(m.cloud_preview(target,key,br#"{"result":{"hmeEmails":[]}}"#.to_vec()).is_err());
+        Ok(json!({}))
+    }).unwrap();
+    assert!(m.preview.lock().unwrap().current.is_none());
+    assert_eq!(snapshot(&m), before);
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"syncPreview","accountId":account,"requestId":id()})
+        )["status"],
+        "REAUTH"
+    );
+}
+
+#[test]
+fn icloud_existing_list_ignores_subscription_and_keeps_apple_relays_out_of_import() {
+    let (_dir, m, _, _) = setup();
+    let owner = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"owner@icloud.com"}),
+    )["id"]
+        .clone();
+    let mut rows: Vec<_> = (0..750)
+        .map(|i| {
+            json!({
+                "emailAddress":format!("alias{i}@icloud.com"), "label":format!("标签{i}"),
+                "id":format!("key{i}"), "active":true
+            })
+        })
+        .collect();
+    rows.push(json!({"emailAddress":"first@PrivateRelay.AppleID.com","id":"relay1"}));
+    rows.push(json!({"emailAddress":"other@privaterelay.appleid.com","id":"relay2"}));
+    let mut data = json!({"privateEmailList":rows,"inactivePrivateEmailList":[]});
+    let preview = |v: &Value| preview_fixture(&m, &owner, v).unwrap();
+    let before = snapshot(&m);
+    for flag in [Some(false), Some(true), None] {
+        if let Some(subscribed) = flag {
+            data["subscribedToPrivateEmail"] = json!(subscribed);
+        } else {
+            data.as_object_mut()
+                .unwrap()
+                .remove("subscribedToPrivateEmail");
+        }
+        let v = preview(&data);
+        assert_eq!(v["rowCount"], 752);
+        assert_eq!(v["added"], 750);
+        assert_eq!(v["appleRelay"], 2);
+        assert_eq!(v["invalid"], 0);
+        let page = |filter: &str, offset: usize| {
+            call(
+                &m,
+                json!({"action":"importPage","previewId":v["previewId"],"filter":filter,"offset":offset}),
+            )
+        };
+        let relay = page("APPLE_RELAY", 0);
+        assert_eq!(relay.as_array().unwrap().len(), 2);
+        assert_eq!(relay, page("", 750));
+        assert_eq!(relay[0]["state"], "APPLE_RELAY");
+        assert_eq!(page("NEW", 700).as_array().unwrap().len(), 50);
+        assert_eq!(page("NEW", 750), json!([]));
+        call(
+            &m,
+            json!({"action":"importCancel","previewId":v["previewId"]}),
+        );
+    }
+    assert_eq!(snapshot(&m)["aliases"], before["aliases"]);
+    data["subscribedToPrivateEmail"] = json!(false);
+    let save = |v: &Value| call(&m, json!({"action":"syncApply","previewId":v["previewId"]}));
+    let saved = save(&preview(&data));
+    assert_eq!(saved["added"], 750);
+    assert_eq!(saved["appleRelay"], 2);
+    let repeated = save(&preview(&data));
+    assert_eq!(repeated["duplicates"], 750);
+    assert_eq!(repeated["added"], 0);
+    let db = m.db().unwrap();
+    let (total, relays): (i64, i64) = db
+        .query_row(
+            "SELECT count(*),sum(d.email LIKE '%@privaterelay.appleid.com') FROM mail_alias f
+         JOIN mail_address d ON d.id=f.id WHERE f.account_id=?",
+            [owner.as_str().unwrap()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((total, relays), (750, 0));
+}
+
+#[test]
+fn icloud_subscription_never_masks_a_failed_or_malformed_list() {
+    for bad in [
+        json!({"success":false,"subscribedToPrivateEmail":false,"privateEmailList":[{"email":"x@icloud.com"}],"inactivePrivateEmailList":[]}),
+        json!({"subscribedToPrivateEmail":false,"privateEmailList":[]}),
+        json!({"subscribedToPrivateEmail":false,"privateEmailList":"bad","inactivePrivateEmailList":[]}),
+        json!({"subscribedToPrivateEmail":false}),
+    ] {
+        assert!(crate::icloud::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    let (_dir, m, _, _) = setup();
+    let id = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"owner@icloud.com"}),
+    )["id"]
+        .clone();
+    let preview = |v: Value| preview_fixture(&m, &id, &v).unwrap();
+    let empty = preview(
+        json!({"subscribedToPrivateEmail":false,"privateEmailList":[],"inactivePrivateEmailList":[]}),
+    );
+    assert_eq!(empty["rowCount"], 0);
+    let data = preview(
+        json!({"subscribedToPrivateEmail":false,"result":{"hmeEmails":[
+            {"hme":"valid@icloud.com","isActive":false},{"hme":"bad@icloud.com.evil.com"},
+            {"hme":"bad@privaterelay.appleid.com.example.com"},{"hme":"@privaterelay.appleid.com"},
+            {"hme":"one@privaterelay.appleid.com","anonymousId":"key"},{"hme":"two@icloud.com","anonymousId":"key"}
+        ]}}),
+    );
+    assert_eq!(data["rows"][0]["addressState"], "DISABLED");
+    assert_eq!(data["added"], 2);
+    assert_eq!(data["appleRelay"], 1);
+    assert_eq!(data["invalid"], 3);
+}
+
+#[test]
+fn icloud_pull_pages_cancel_and_stale_data_never_partially_apply() {
+    let (_d, m, _, _) = setup();
+    let owner = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"owner@icloud.com"}),
+    )["id"]
+        .clone();
+    let list: Vec<_> = (0..51)
+        .map(|i| json!({"emailAddress":format!("alias{i}@icloud.com"),"id":format!("id{i}")}))
+        .collect();
+    let source =
+        json!({"privateEmailList":list,"inactivePrivateEmailList":[{"email":"old@icloud.com"}]});
+    let preview = || preview_fixture(&m, &owner, &source).unwrap();
+    let p = preview();
+    assert_eq!(p["rows"].as_array().unwrap().len(), 50);
+    let page = call(
+        &m,
+        json!({"action":"importPage","previewId":p["previewId"],"filter":"NEW","offset":50}),
+    );
+    assert_eq!(page[1]["addressState"], "DISABLED");
+    call(
+        &m,
+        json!({"action":"importCancel","previewId":p["previewId"]}),
+    );
+    let apply = |p: &Value| {
+        m.handle(
+            json!({"action":"syncApply","previewId":p["previewId"]}),
+            &NoFiles,
+        )
+    };
+    assert!(apply(&p).is_err());
+    let p = preview();
+    call(
+        &m,
+        json!({"action":"saveAlias","accountId":owner,"email":"alias50@icloud.com"}),
+    );
+    let before = snapshot(&m);
+    assert!(apply(&p).is_err());
+    assert_eq!(snapshot(&m), before);
+    assert!(preview_fixture(&m, &owner, &json!({"success":false})).is_err());
 }
 #[cfg(windows)]
 #[test]
@@ -865,4 +1249,164 @@ fn manual_receive_persists_only_unambiguous_mail_and_resumes_after_disconnect() 
         call(&m, json!({"action":"messages","aliasId":c,"query":"%"}))["total"],
         0
     );
+}
+
+#[test]
+fn v4_upgrade_keeps_auth_and_direct_mail_then_deletes_only_the_selected_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
+    for sql in [
+        include_str!("schema.sql"),
+        include_str!("migrate_v2.sql"),
+        include_str!("migrate_v3.sql"),
+        include_str!("migrate_v4.sql"),
+    ] {
+        db.execute_batch(sql).unwrap();
+    }
+    let tx = db.transaction().unwrap();
+    let direct = storage::insert_163(&tx, "fixture@163.com".into(), "test".into()).unwrap();
+    tx.execute(
+        "INSERT INTO mail_auth(account_id,channel,protected_value,status,created_at,updated_at)
+        VALUES(?1,'IMAP',X'1234','READY',1,1)",
+        [&direct],
+    )
+    .unwrap();
+    tx.execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+        VALUES('old',?1,?1,'INBOX',5,1,'mail','GPT',42,1024,1,'COMPLETE',1,1)",[&direct]).unwrap();
+    tx.execute("INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at) VALUES('old',X'0001',1,1)",[]).unwrap();
+    tx.commit().unwrap();
+    assert!(storage::init(&mut db, true).is_err());
+    drop(db);
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"messages","aliasId":direct,"gptOnly":true})
+        )["total"],
+        1
+    );
+    let owner = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"i@icloud.com"}),
+    );
+    let alias = call(
+        &m,
+        json!({"action":"saveAlias","accountId":owner["id"],"email":"apple@icloud.com"}),
+    );
+    m.db().unwrap().execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+        VALUES('summary',?1,?2,'INBOX',5,2,'mail','GPT',42,1024,0,'TOO_LARGE',1,1)",params![owner["id"].as_str(),alias["id"].as_str()]).unwrap();
+    for (a, message) in [(json!(direct), "old"), (alias["id"].clone(), "summary")] {
+        assert_eq!(
+            call(
+                &m,
+                json!({"action":"deleteMessages","aliasId":a,"messageIds":[message]})
+            )["deleted"],
+            1
+        );
+        assert_eq!(
+            call(
+                &m,
+                json!({"action":"messages","aliasId":a,"unreadOnly":true})
+            )["total"],
+            0
+        );
+    }
+    let db = m.db().unwrap();
+    for table in ["mail_message", "mail_content", "mail_qq_seen"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, u32>(0))
+                .unwrap(),
+            0
+        );
+    }
+    assert_eq!(db.query_row("SELECT count(*) FROM mail_auth WHERE channel='IMAP' AND status='READY' AND protected_value=X'1234'",[],|r|r.get::<_,u32>(0)).unwrap(),1);
+    assert!(!db
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn icloud_upgrade_v5_preserves_session_region_and_imap_without_fabricating_pull_time() {
+    let (dir, m, _, _) = setup();
+    let a = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"test@icloud.com"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ready(&m, &a, "SERVICE");
+    ready(&m, &a, "IMAP");
+    drop(m);
+    let mut db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE mail_auth DROP COLUMN last_pull_at;
+        PRAGMA user_version=5;
+        UPDATE mail_auth SET login_region='CN',verified_at=100 WHERE channel='SERVICE';",
+    )
+    .unwrap();
+    let saved = |db: &Connection| {
+        db.query_row(
+        "SELECT protected_value FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND verified_at=100",
+        [&a], |r| r.get::<_,Vec<u8>>(0)).unwrap()
+    };
+    let blob = saved(&db);
+    assert!(storage::init(&mut db, true).is_err());
+    drop(db);
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    assert_eq!(blob, saved(&m.db().unwrap()));
+    let data = snapshot(&m);
+    let account = data["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == a)
+        .unwrap();
+    assert_eq!(account["serviceStatus"], "READY");
+    assert_eq!(account["imapStatus"], "READY");
+    assert_eq!(account["region"], "CN");
+    assert_eq!(account["lastPullAt"], 0);
+}
+
+#[test]
+fn direct_icloud_sync_rejects_login_payloads_and_requires_saved_session() {
+    let (_dir, m, duck, _) = setup();
+    let owner = call(
+        &m,
+        json!({"action":"saveAccount","service":"ICLOUD","email":"test@icloud.com"}),
+    )["id"]
+        .clone();
+    let before = snapshot(&m);
+    let pull = json!({"action":"syncPreview","accountId":owner,"requestId":id()});
+    assert_eq!(call(&m, pull.clone())["status"], "REAUTH");
+    for cmd in [
+        json!({"action":"syncPreview","accountId":duck,"requestId":id()}),
+        json!({"action":"syncPreview","accountId":owner}),
+        json!({"action":"syncPreview","accountId":owner,"requestId":id(),"china":true}),
+        json!({"action":"icloudLogin","accountId":owner,"requestId":id(),"login":{"mode":"reuse"}}),
+    ] {
+        assert!(m.handle(cmd, &NoFiles).is_err());
+    }
+    let verify = json!({"mode":"verify","challengeId":"wrong","code":"123456"});
+    for login in [
+        json!({"mode":"reuse"}),
+        json!({"mode":"signIn","password":"test"}),
+        verify.clone(),
+    ] {
+        let mut old = pull.clone();
+        old["login"] = login;
+        assert!(m.handle(old, &NoFiles).is_err());
+    }
+    assert!(m
+        .handle(
+            json!({"action":"icloudLogin","accountId":owner,"requestId":id(),"login":verify}),
+            &NoFiles
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("验证已失效"));
+    assert_eq!(snapshot(&m), before);
 }

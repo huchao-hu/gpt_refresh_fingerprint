@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const source = ["mail-model.js", "mail.js"].map(file => readFileSync(join(__dirname, "../ui", file), "utf8")).join("\n");
+const source = ["mail-model.js", "mail-view.js", "mail.js"].map(file => readFileSync(join(__dirname, "../ui", file), "utf8")).join("\n");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const account = {
   id: "owner",
@@ -32,7 +32,7 @@ const message = {
   receivedAt: 1,
 };
 
-function fixture({ data = {}, handle = {} } = {}) {
+function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" } = {}) {
   const dom = new Map();
   const timers = new Map();
   let now = Date.now();
@@ -47,6 +47,10 @@ function fixture({ data = {}, handle = {} } = {}) {
       this.html = "";
       this.open = false;
       this.value = "";
+      if (id === "mailPlanSwitch") {
+        this.checked = true;
+        this.previousElementSibling = {};
+      }
     }
     set innerHTML(markup) {
       this.html = markup;
@@ -69,6 +73,7 @@ function fixture({ data = {}, handle = {} } = {}) {
     }
     querySelector(selector) {
       if (selector === '[data-mail="saveMain"]') return dom.get("saveMain");
+      if (selector === '[data-mail="saveSchedule"]') return dom.get("saveSchedule");
       return null;
     }
     checkValidity() {
@@ -91,6 +96,7 @@ function fixture({ data = {}, handle = {} } = {}) {
   const root = new Element("panel-mail");
   dom.set(root.id, root);
   dom.set("saveMain", new Element("saveMain"));
+  dom.set("saveSchedule", new Element("saveSchedule"));
   const store = {
     accounts: [account],
     aliases,
@@ -152,7 +158,7 @@ function fixture({ data = {}, handle = {} } = {}) {
     Date: class extends Date { static now() { return now; } },
     window: { __TAURI__: { core, event } },
     document: { getElementById: el },
-    crypto: { randomUUID: () => "test-request-id" },
+    crypto: { randomUUID },
     setTimeout(fn, ms) {
       timers.set(++nextTimer, { fn, ms });
       return nextTimer;
@@ -190,6 +196,7 @@ function fixture({ data = {}, handle = {} } = {}) {
     listeners,
     calls,
     click,
+    change: id => root.events.get("change")({ target: { ...el(id), hasAttribute: () => false } }),
     input: (id, value) => root.events.get("input")({ target: { id, value, checked: value } }),
     provider: value => root.events.get("change")({ target: { name: "mailProvider", value, hasAttribute: () => false } }),
     flushSearch: async () => {
@@ -280,6 +287,65 @@ test("按 GPT 账号筛选随本地快照更新，打码时清除关联条件，
   await tick();
   assert.doesNotMatch(view.body(), /匹配账号|@example\.test/);
   assert.equal(view.calls.some(r => r.action === "receive"), false);
+  view.api.close();
+});
+
+test("邮件详情统一为北京时间，保留原始时区，跨天和负时差也能正确显示", async () => {
+  for (const [at, date, received, sent, elapsed] of [
+    ["2026-12-24T15:11:59Z", "Thu, 24 Dec 2026 15:04:38 +0000", "2026-12-24 23:11:59", "2026-12-24 23:04:38", "7 分 21 秒"],
+    ["2026-12-24T15:07:21Z", "Thu, 24 Dec 2026 15:07:16 +0000", "2026-12-24 23:07:21", "2026-12-24 23:07:16", "5 秒"],
+    ["2026-12-24T16:00:01Z", "Thu, 24 Dec 2026 10:59:58 -0500", "2026-12-25 00:00:01", "2026-12-24 23:59:58", "3 秒"],
+    ["2026-12-24T15:11:59Z", "Thu, 24 Dec 2026 23:12:00 +0800", "2026-12-24 23:11:59", "2026-12-24 23:12:00", null],
+    ["2026-12-24T15:11:59Z", null, "2026-12-24 23:11:59", null, null],
+    ["2026-12-24T15:11:59Z", "invalid", "2026-12-24 23:11:59", null, null],
+  ]) {
+    const receivedAt = Date.parse(at);
+    const view = fixture({ handle: {
+      messages: () => ({ total: 1, items: [{ ...message, receivedAt }] }),
+      detail: () => ({ body: "延迟投递", headers: { date } }),
+    } });
+    await view.api.open();
+    await view.click("read:0");
+    const visible = view.body().replace(/<[^>]+>/g, "");
+    assert.match(visible, /北京时间/);
+    assert.ok(visible.includes("收件时间　" + received));
+    if (sent) {
+      assert.ok(visible.includes("发送时间　" + sent));
+      assert.ok(!visible.includes(date));
+      assert.ok(view.body().includes('title="' + date + '"'));
+    } else assert.doesNotMatch(visible, /发送时间|Invalid Date/);
+    if (elapsed) assert.ok(visible.includes("投递耗时　" + elapsed));
+    else assert.doesNotMatch(visible, /投递耗时/);
+    view.api.close();
+  }
+});
+
+test("HTML 原文使用独立沙箱，可切换纯文本和按封加载外部图片，打码清除原文", async () => {
+  const view = fixture({ handle: { detail: () => ({
+    html: '<script>bad()</script><table><tr><td>图片<img src="https://example.test/pixel"></td></tr></table>',
+    body: "只读内容", headers: {to: "收件人 <to@example.test>", cc: "<b>副本</b>"},
+    images: [{id:"0", cid:"abc", src:"data:image/png;base64,YWJj"}],
+    attachments: [{id:"0",name:"logo.png",size:3}],
+  }) } });
+  await view.api.open();
+  await view.click("read:0");
+  assert.match(view.body(), /iframe[^>]*sandbox=""[^>]*referrerpolicy="no-referrer"/);
+  assert.match(view.body(), /&lt;to@example.test&gt;/);
+  assert.match(view.body(), /&lt;b&gt;副本&lt;\/b&gt;/);
+  assert.match(view.body(), /加载外部图片/);
+  assert.match(view.body(), /data-mail="previewImage:0"/);
+  assert.doesNotMatch(view.body(), /base64,YWJj/);
+  assert.equal(view.el("mailImage0").src,"data:image/png;base64,YWJj");
+  assert.doesNotMatch(view.body(), /bad\(\)|example.test\/pixel|<table>/);
+  await view.click("toggleRemote");
+  assert.match(view.body(), /隐藏外部图片/);
+  await view.click("toggleText");
+  assert.match(view.body(), /只读内容/);
+  assert.doesNotMatch(view.body(), /<iframe/);
+  assert.equal(view.calls.filter(c => c.action === "detail").length,1);
+  await view.click("toggleText");
+  view.api.context({privacy: true});
+  assert.doesNotMatch(view.body(), /<iframe|example.test|logo.png|只读内容/);
   view.api.close();
 });
 
@@ -478,6 +544,7 @@ test("等待由事件更新，倒计时不查后台，切换地址不改目标�
   const job = view.store.jobs[0];
   assert.equal(job.aliasId, "alias-a");
   assert.match(view.body(), /停止等待.*已开启推送/s);
+  assert.match(view.body(), /POP3/);
   const calls = view.calls.length;
   assert.equal(view.el("mailCountdown").textContent, "01:00");
   view.advance(18000);
@@ -774,6 +841,130 @@ test("导入期间切换打码，提交完成后仍更新本地地址，保持�
   assert.match(view.body(),/fresh@duck.com/);
   assert.equal(view.calls.filter(r => r.action==="importApply").length,1);
   view.api.close();
+});
+
+test("定时计划使用时分选择框，刷新预览期间保留三张卡片，支持高级表达式", async () => {
+  const view = fixture({handle:{schedulePreview: () => ({ times: [1,2,3] })}});
+  await view.api.open();
+  await view.click("masters");
+  await view.click("schedule:owner");
+  const html = view.el("mailDialog").html;
+  assert.doesNotMatch(html, /type="time"/);
+  view.el("mailPlanCount").valueAsNumber = 1;
+  assert.match(html, /mailHour.*value="09" selected.*mailMinute.*value="00" selected/s);
+  for (const [key, val] of Object.entries({ mailHour:"23",mailMinute:"59",mailZone:"UTC",mailFrequency:"MON" }))
+    view.el(key).value = val;
+  await view.flushSearch();
+  assert.equal(view.calls.at(-1).cron,"0 59 23 * * MON");
+  const cards = view.el("mailTimes").html;
+  assert.equal(cards.match(/<b>/g).length, 3);
+  view.el("mailMinute").value = "01";
+  view.change("mailMinute");
+  assert.equal(view.el("mailTimes").html,cards);
+  assert.equal(view.el("saveSchedule").disabled,true);
+  await view.flushSearch();
+  assert.equal(view.calls.at(-1).cron,"0 1 23 * * MON");
+  view.el("mailFrequency").value = "advanced";
+  view.el("mailCron").value = "0 0 8 * * *";
+  view.change("mailFrequency");
+  await view.flushSearch();
+  assert.equal(view.calls.at(-1).cron,"0 0 8 * * *");
+  assert.equal(view.el("mailTimeField").hidden,true);
+  view.api.close();
+});
+
+test("iCloud 拉取与别名创建及收件授权分离，预览需确认且关闭时释放", async () => {
+  const cloud = {...account, service:"ICLOUD", imapStatus:"PENDING", serviceStatus:"READY"};
+  const view = fixture({
+    data:{ accounts:[cloud], aliases:[], capabilities:{icloud:false,sync:true} },
+    handle:{
+      syncPreview: () => ({previewId:"cloud-preview",added:1,duplicates:0,conflicts:0,invalid:0,
+        rows:[{email:"relay@icloud.com",account:cloud.email,kind:"ALIAS",state:"NEW"}]}),
+      syncApply: () => ({added:1}),
+      importCancel: () => null,
+    }
+  });
+  await view.api.open();
+  await view.click("masters");
+  assert.match(view.body(),/data-mail="sync:owner"[^>]*>.*?拉取隐私邮箱/);
+  for (const apply of [false,true]) {
+    await view.click("sync:owner");
+    assert.match(view.el("mailDialog").html,/relay@icloud.com/);
+    await view.click("applyPreview");
+    assert.equal(view.calls.some(c=>c.action==="syncApply"),false);
+    if (apply) {
+      view.el("mailConfirm").checked=true;
+      await view.click("applyPreview");
+    } else await view.click("close");
+  }
+  assert.equal(view.calls.filter(c=>c.action==="syncPreview" && c.accountId===cloud.id).length,2);
+  assert.equal(view.calls.filter(c=>c.action==="syncApply" && c.previewId==="cloud-preview").length,1);
+  assert.equal(view.calls.filter(c=>c.action==="importCancel" && c.previewId==="cloud-preview").length,1);
+  view.api.close();
+});
+
+test("iCloud 拉取中可取消，打码后迟到的清单只释放不显示", async () => {
+  const cloud = { ...account, service: "ICLOUD", region: "CN" };
+  for (const mask of [false, true]) {
+    let finish;
+    const view = fixture({
+      data: { accounts: [cloud], aliases: [], capabilities: { icloud: false, sync: true } },
+      handle: {
+        syncPreview: () => new Promise(resolve => { finish = resolve; }),
+        cancelSync: () => null,
+        importCancel: () => null,
+      },
+    });
+    await view.api.open();
+    await view.click("masters");
+    const pending = view.click("sync:owner");
+    const request = view.calls.at(-1);
+    assert.match(view.el("mailDialog").html,/正在验证登录状态/);
+    const stage = requestId => view.listeners.forEach(fn => fn({payload: {
+      accountId: cloud.id, requestId, kind: "ICLOUD_PULL", stage: "READING"
+    }}));
+    stage("wrong");
+    assert.notEqual(view.el("mailCloudStage").textContent,"正在读取地址清单");
+    stage(request.requestId);
+    assert.equal(view.el("mailCloudStage").textContent,"正在读取地址清单");
+    view.advance(3000);
+    assert.match(view.el("mailCloudElapsed").textContent,/3 秒/);
+    await view.click("sync:owner");
+    assert.equal(view.calls.filter(r=>r.action==="syncPreview").length,1);
+    if (mask) view.api.context({privacy: true});
+    else await view.click("close");
+    assert.deepEqual(view.calls.find(c => c.action === "cancelSync"), {
+      action: "cancelSync", requestId: request.requestId,
+    });
+    finish({ previewId: "late", rows: [{email: "late@icloud.com"}] });
+    await pending;
+    assert.equal(view.el("mailDialog").open, false);
+    assert.doesNotMatch(view.body(), /late@icloud.com/);
+    assert.ok(view.calls.some(c => c.action === "importCancel" && c.previewId === "late"));
+    assert.ok(!view.calls.some(c => c.action === "syncApply"));
+    view.api.close();
+  }
+});
+
+test("无可拉取的地址时显示空态，只读窗口和已停用邮箱不能拉取", async () => {
+  for (const mode of ["ready", "disabled", "readOnly"]) {
+    const cloud = { ...account, service: "ICLOUD", state: mode === "disabled" ? "DISABLED" : "ACTIVE" };
+    const view = fixture({
+      data: { accounts: [cloud], aliases: [], readOnly: mode === "readOnly", capabilities: { sync: true } },
+      handle: {
+        syncPreview: () => ({previewId: "empty", rows: [], added: 0, invalid: 0, conflicts: 0, duplicates: 0}),
+        importCancel: () => null,
+      },
+    });
+    await view.api.open();
+    await view.click("masters");
+    await view.click("sync:owner");
+    if (mode === "ready") {
+      assert.match(view.el("mailDialog").html, /暂时没有隐私邮箱/);
+      assert.doesNotMatch(view.el("mailDialog").html, /applyPreview/);
+    } else assert.equal(view.el("mailDialog").open, false);
+    view.api.close();
+  }
 });
 
 test("导入预览按页加载，首个可配置主邮箱来自全部结果，关闭和打码释放预览", async () => {
@@ -1155,5 +1346,180 @@ test("从已移除的 163 地址恢复时仅提交主邮箱的同一份记录", 
   ]);
   assert.match(view.body(), /收取新邮件/);
   assert.equal(view.calls.some(v => v.action === "receive"), false);
+  view.api.close();
+});
+
+test("本地多选不打开邮件，取消、切换筛选和单删不误删其他邮件", async () => {
+  const items = [message, {...message,id:"second",subject:"第二封"}];
+  const view=fixture({handle:{
+    messages:()=>({total:items.length,items:structuredClone(items)}),
+    deleteMessages:req=>{assert.equal(req.aliasId,aliases[0].id);return {deleted:req.messageIds.length}},
+    detail:()=>({body:"测试",headers:{}})
+  }});
+  await view.api.open();
+  assert.match(view.el("mailSelection").html,/全选本页/);
+  view.el("mailPickAll").checked=true;
+  view.change("mailPickAll");
+  await view.click("deletePicked");
+  assert.match(view.el("mailDialog").html,/删除所选的 2 封/);
+  assert.doesNotMatch(view.el("mailDialog").html,/<script>/);
+  await view.click("close");
+  assert.ok(!view.calls.some(r=>["deleteMessages","detail"].includes(r.action)));
+  await view.click("deleteOne:1");
+  await view.click("confirmMailDelete");
+  assert.deepEqual(view.calls.find(r=>r.action==="deleteMessages").messageIds,["second"]);
+  view.el("mailPickAll").checked=true;
+  view.change("mailPickAll");
+  view.input("mailGptOnly",true);
+  await view.flushSearch();
+  await view.click("deletePicked");
+  assert.equal(view.el("mailDialog").open,false);
+  await view.click("read:0");
+  await view.click("deleteOpen");
+  await view.click("confirmMailDelete");
+  assert.deepEqual(view.calls.filter(r=>r.action==="deleteMessages").at(-1).messageIds,["message"]);
+  assert.doesNotMatch(view.body(),/id="mailReader"/);
+  assert.ok(!view.calls.some(r=>["receive","resetCursor","savePart"].includes(r.action)));
+  view.api.close();
+});
+
+test("打码和只读窗口隐藏邮件删除，失败后保持列表且不重放删除",async()=>{
+  for(const mode of ["mask","readOnly","failure"]){
+    const view=fixture({data:{readOnly:mode==="readOnly"},handle:{
+      messages:()=>({total:1,items:[message]}),
+      deleteMessages:()=>{throw Error("写入失败")}
+    }});
+    await view.api.open({privacy:mode==="mask"});
+    if(mode!=="failure")assert.doesNotMatch(view.body(),/data-mail="deleteOne:|mailPickAll/);
+    else{
+      await view.click("deleteOne:0");await view.click("confirmMailDelete");
+      assert.match(view.el("mailError").html,/写入失败/);
+      assert.equal(view.calls.filter(r=>r.action==="deleteMessages").length,1);
+    }
+    view.api.close();
+  }
+});
+
+test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不会自动续拉", async () => {
+  const cloud = { ...account, service:"ICLOUD", appleLogin:"source@icloud.com", serviceStatus:"PENDING", lastPullAt:0 };
+  let count=0;
+  const view = fixture({
+    data:{ accounts:[cloud], aliases:[], capabilities:{sync:true} },
+    handle:{
+      icloudLogin:r=>r.login.mode==="signIn" && !count
+        ? {status:"OTP_REQUIRED",challengeId:"otp-id",seconds:300}
+        : {status:"LOGGED_IN",region:"CN"},
+      syncPreview:()=>{ count++; return {status:"REAUTH"}; },
+      cancelSync:()=>null,
+    }
+  });
+  await view.api.open();
+  await view.click("masters");
+  assert.match(view.body(),/未登录/);
+  assert.match(view.body(),/data-mail="sync:owner" disabled/);
+  await view.click("sync:owner");
+  assert.equal(view.el("mailDialog").open,false);
+  await view.click("cloudLogin:owner");
+  assert.match(view.el("mailDialog").html,/source@icloud.com/);
+  assert.doesNotMatch(view.el("mailDialog").html,/前往 iCloud|新窗口|cloud-steps|登录并拉取/);
+  view.el("mailApplePassword").value="fixture-password";
+  view.el("mailCloudChina").checked=true;
+  await view.click("loginIcloud");
+  assert.match(view.el("mailDialog").html,/验证并登录/);
+  assert.doesNotMatch(view.el("mailDialog").html,/fixture-password|cloud-steps|验证并拉取/);
+  view.el("mailAppleCode").value="123456";
+  await view.click("loginIcloud");
+  assert.equal(view.el("mailDialog").open,false);
+  assert.match(view.body(),/已登录/);
+  assert.match(view.body(),/本机隐私邮箱/);
+  assert.match(view.body(),/暂无记录/);
+  assert.equal(count,0);
+  const logins=view.calls.filter(c=>c.action==="icloudLogin");
+  assert.deepEqual(logins.map(r=>r.login.mode),["signIn","verify"]);
+  assert.equal(logins[0].requestId,logins[1].requestId);
+  assert.ok(logins[0].login.china && !logins[1].login.password);
+  await view.click("sync:owner");
+  assert.equal(count,1);
+  assert.match(view.el("mailDialog").html,/登录已过期/);
+  assert.doesNotMatch(view.el("mailDialog").html,/mailApplePassword/);
+  await view.click("cloudLogin:owner");
+  view.el("mailApplePassword").value="fixture-only";
+  await view.click("loginIcloud");
+  assert.equal(view.el("mailDialog").open,false);
+  assert.match(view.body(),/已登录/);
+  assert.equal(count,1);
+  assert.ok(!view.calls.some(c=>c.action==="authorize"||c.action==="syncApply"));
+  view.api.close();
+});
+
+test("iCloud 多账户只在明确点击时拉取，切换、刷新、登录和关闭不会发送清单请求",async()=>{
+  const cloud={...account,service:"ICLOUD",serviceStatus:"READY"};
+  const other={...cloud,id:"another",email:"other@example.com",serviceStatus:"PENDING"};
+  const view=fixture({data:{accounts:[cloud,other],capabilities:{sync:true}},handle:{
+    icloudLogin:()=>({status:"LOGGED_IN",region:"CN"}),
+    syncPreview:()=>({previewId:"ok",rows:[],added:0}),
+    importCancel:()=>null
+  }});
+  await view.api.open();
+  await view.api.refresh();
+  await view.click("masters");
+  await view.click("inbox");
+  await view.click("quickPull");
+  view.el("mailCloudOwner").value="another";
+  view.change("mailCloudOwner");
+  assert.match(view.el("mailDialog").html,/data-mail="sync:another" disabled/);
+  await view.click("cloudLogin:another");
+  view.el("mailApplePassword").value="fixture";
+  await view.click("loginIcloud");
+  assert.equal(view.el("mailDialog").open,false);
+  assert.match(view.body(),/quickPull/);
+  await view.click("quickPull");
+  view.el("mailCloudOwner").value="another";
+  view.change("mailCloudOwner");
+  assert.equal(view.calls.filter(c=>c.action==="syncPreview").length,0);
+  await view.click("sync:another");
+  assert.deepEqual(view.calls.filter(c=>c.action==="syncPreview").map(c=>c.accountId),["another"]);
+  view.api.close();
+});
+
+test("iCloud 手动拉取失败保留会话，手动重试不带凭据，Apple 登录专用地址单列", async () => {
+  let serial = 0, attempts=0;
+  const cloud = { ...account, service: "ICLOUD", serviceStatus: "READY" };
+  const special = { state: "APPLE_RELAY", email: "demo@privaterelay.appleid.com", message: "仅用于通过 Apple 登录，不导入" };
+  const view = fixture({
+    randomUUID: () => "pull-" + (++serial),
+    data: { accounts: [cloud], aliases: [], capabilities: { sync: true } },
+    handle: {
+      syncPreview: () => {
+        if (!attempts++) return {status:"LIST_ERROR",message:"读取失败 <img>"};
+        return { previewId: "verified", rowCount: 752, added: 750, appleRelay: 2, invalid: 0,
+          lastPullAt:1700000000000, duplicates: 0, conflicts: 0, rows: [{ email: "demo@icloud.com", state: "NEW" }] };
+      },
+      importPage: () => [special],
+      importCancel: () => null,
+    }
+  });
+  await view.api.open();
+  await view.click("sync:owner");
+  assert.match(view.el("mailDialog").html, /读取失败 &lt;img&gt;/);
+  assert.match(view.el("mailDialog").html, /已登录/);
+  assert.doesNotMatch(view.el("mailDialog").html, /mailApplePassword|mailAppleCode/);
+  view.advance(30000);
+  assert.equal(attempts,1);
+  await view.click("sync:owner");
+  assert.match(view.el("mailDialog").html, /Apple 登录专用 2/);
+  assert.match(view.el("mailDialog").html, /保存 750 个新地址/);
+  await view.click("cloudFilter:APPLE_RELAY");
+  assert.match(view.el("mailDialog").html, /demo@privaterelay\.appleid\.com/);
+  assert.match(view.el("mailDialog").html, /不导入/);
+  assert.equal(view.calls.find(c => c.action === "importPage").filter, "APPLE_RELAY");
+  await view.click("close");
+  await view.click("masters");
+  assert.doesNotMatch(view.body(), /暂无记录/);
+  const calls = view.calls.filter(c => c.action === "syncPreview");
+  assert.equal(calls.length,2);
+  assert.ok(calls.every(c=>Object.keys(c).sort().join(",")==="accountId,action,requestId"));
+  assert.notEqual(calls[0].requestId, calls[1].requestId);
+  assert.ok(!view.calls.some(c => c.action === "syncApply" || c.action === "icloudLogin"));
   view.api.close();
 });

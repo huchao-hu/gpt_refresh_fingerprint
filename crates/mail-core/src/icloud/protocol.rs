@@ -1,0 +1,399 @@
+//! Apple Account 只读清单客户端。所有请求固定目标，禁止重定向，不把 Apple 响应、凭据或链接写入错误。
+use super::proof::{Challenge, Exchange};
+use crate::{id, Result};
+use cookie_store::CookieStore;
+use reqwest::{
+    blocking::{Client, Request},
+    header::{HeaderMap, HeaderValue, COOKIE, SET_COOKIE},
+    Method, Url,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{io::Read, time::Duration};
+use zeroize::Zeroizing;
+
+const PORTAL: &str = "https://account.apple.com";
+const API: &str = "https://appleid.apple.com";
+const ID: &str = "https://idmsa.apple.com";
+const AUTH: &str = "/appleauth/auth";
+const TOKEN: &str = "/account/manage/gs/ws/token";
+const CLIENT: &str = "af1139274f266b22b68c2a3e7ad932cb3c0bbe854e13a79af78dcc73136882c3";
+const FORMAT: &str = "Apple 服务响应异常，请稍后重试";
+const NETWORK: &str = "无法连接 Apple 服务，请检查网络后重试";
+const CAP: u64 = 4 * 1024 * 1024;
+
+pub(super) struct Reply {
+    pub status: u16,
+    pub headers: HeaderMap,
+    pub data: Vec<u8>,
+}
+impl Reply {
+    fn require(&self, expected: u16) -> Result<()> {
+        if self.status == expected {
+            return Ok(());
+        }
+        Err(match self.status {
+            412 => "请先在 Apple 账户中确认最新条款，再重新登录".into(),
+            429 => "Apple 请求过于频繁，请稍后再试".into(),
+            403 => "Apple 未允许此操作，请检查账户和服务权限".into(),
+            _ => format!("Apple 服务请求失败（HTTP {}）", self.status).into(),
+        })
+    }
+    fn json(&self) -> Result<Value> {
+        serde_json::from_slice(&self.data).map_err(|_| FORMAT.into())
+    }
+}
+
+pub(super) trait Transport {
+    fn send(&self, req: Request) -> Result<Reply>;
+}
+
+pub(super) fn client() -> Result<Client> {
+    Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent(concat!("CodexAegis/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(18))
+        .build()
+        .map_err(|_| NETWORK.into())
+}
+
+impl Transport for Client {
+    fn send(&self, req: Request) -> Result<Reply> {
+        let res = self.execute(req).map_err(|err| {
+            if err.is_timeout() {
+                "Apple 服务连接超时，请重试"
+            } else {
+                NETWORK
+            }
+        })?;
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        let mut data = Vec::new();
+        res.take(CAP + 1)
+            .read_to_end(&mut data)
+            .map_err(|_| NETWORK)?;
+        if data.len() as u64 > CAP {
+            return Err("Apple 服务返回的数据过大".into());
+        }
+        Ok(Reply {
+            status,
+            headers,
+            data,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Session {
+    cookies: CookieStore,
+    scnt: String,
+    auth_scnt: String,
+    attributes: String,
+    auth_id: String,
+    frame: String,
+    pub china: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    cookies: String,
+    scnt: String,
+    login: String,
+    china: bool,
+}
+
+impl Session {
+    pub fn saved(&self, login: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let mut buf = Vec::new();
+        cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.cookies, &mut buf)
+            .map_err(|_| FORMAT)?;
+        if buf.len() > 128 * 1024 {
+            return Err(FORMAT.into());
+        }
+        let data = Saved {
+            cookies: String::from_utf8(buf).map_err(|_| FORMAT)?,
+            scnt: self.scnt.clone(),
+            login: login.into(),
+            china: self.china,
+        };
+        Ok(Zeroizing::new(
+            serde_json::to_vec(&data).map_err(|_| FORMAT)?,
+        ))
+    }
+    pub fn restore(bytes: &[u8], login: &str) -> Option<Self> {
+        let data: Saved = serde_json::from_slice(bytes).ok()?;
+        if !data.login.eq_ignore_ascii_case(login) {
+            return None;
+        }
+        let cookies = cookie_store::serde::json::load(data.cookies.as_bytes()).ok()?;
+        Some(Self {
+            cookies,
+            scnt: data.scnt,
+            china: data.china,
+            ..Self::default()
+        })
+    }
+}
+
+pub(super) struct Flow<'a> {
+    pub session: Session,
+    pub transport: &'a dyn Transport,
+    pub stopped: &'a dyn Fn() -> bool,
+}
+
+fn header(h: &mut HeaderMap, k: &'static str, v: &str) -> Result<()> {
+    if !v.is_empty() {
+        let mut value = HeaderValue::from_str(v).map_err(|_| FORMAT)?;
+        value.set_sensitive(true);
+        h.insert(k, value);
+    }
+    Ok(())
+}
+
+#[derive(PartialEq)]
+enum Site {
+    Portal,
+    Bootstrap,
+    Frame,
+    Login,
+    Account,
+}
+
+impl Flow<'_> {
+    fn request(
+        &mut self,
+        site: Site,
+        path: &str,
+        body: Option<Value>,
+        api_key: &str,
+    ) -> Result<Reply> {
+        if (self.stopped)() {
+            return Err("拉取已取消".into());
+        }
+        let base = match site {
+            Site::Portal | Site::Bootstrap => PORTAL,
+            Site::Frame | Site::Login => ID,
+            Site::Account => API,
+        };
+        let url = Url::parse(&format!("{base}{path}")).map_err(|_| FORMAT)?;
+        let s = &mut self.session;
+        let mut req = Request::new(
+            if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
+            url.clone(),
+        );
+        let h = req.headers_mut();
+        header(
+            h,
+            "accept-language",
+            if s.china {
+                "zh-CN,zh;q=0.9"
+            } else {
+                "en-US,en;q=0.9"
+            },
+        )?;
+        if site != Site::Bootstrap {
+            let cookies = s
+                .cookies
+                .get_request_values(&url)
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            header(h, COOKIE.as_str(), &cookies)?;
+        }
+        if matches!(site, Site::Frame | Site::Portal) {
+            header(h, "accept", "text/html,application/xhtml+xml,*/*")?;
+            if site == Site::Frame {
+                header(h, "referer", "https://account.apple.com/")?;
+            }
+        } else {
+            header(h, "accept", "application/json, text/plain, */*")?;
+            header(h, "content-type", "application/json")?;
+            if site == Site::Login {
+                for (k, v) in [
+                    ("origin", ID),
+                    ("referer", "https://idmsa.apple.com/"),
+                    ("x-apple-widget-key", CLIENT),
+                    ("x-apple-app-id", CLIENT),
+                    ("x-apple-oauth-client-id", CLIENT),
+                    ("x-apple-oauth-redirect-uri", PORTAL),
+                    ("x-apple-oauth-response-type", "code"),
+                    ("x-apple-oauth-response-mode", "web_message"),
+                    ("x-apple-oauth-client-type", "firstPartyAuth"),
+                    ("x-apple-domain-id", "11"),
+                    ("x-apple-locale", if s.china { "zh_CN" } else { "en_US" }),
+                    ("x-apple-frame-id", &s.frame),
+                    ("x-apple-oauth-state", &s.frame),
+                    ("x-apple-id-session-id", &s.auth_id),
+                    ("scnt", &s.auth_scnt),
+                    ("x-apple-auth-attributes", &s.attributes),
+                ] {
+                    header(h, k, v)?;
+                }
+            } else {
+                header(h, "origin", PORTAL)?;
+                header(h, "referer", "https://account.apple.com/")?;
+                header(h, "x-apple-i-timezone", "Asia/Shanghai")?;
+                header(h, "x-apple-i-request-context", "ca")?;
+                if site == Site::Account {
+                    header(h, "scnt", &s.scnt)?;
+                    header(h, "x-apple-api-key", api_key)?;
+                }
+            }
+        }
+        if let Some(data) = body {
+            *req.body_mut() = Some(serde_json::to_vec(&data).map_err(|_| FORMAT)?.into())
+        }
+        let reply = self.transport.send(req)?;
+        if (self.stopped)() {
+            return Err("拉取已取消".into());
+        }
+        if site != Site::Bootstrap {
+            for v in reply.headers.get_all(SET_COOKIE) {
+                if let Ok(cookie) = v.to_str() {
+                    let _ = s.cookies.parse(cookie, &url);
+                }
+            }
+        }
+        let update = |key: &str, target: &mut String| {
+            if let Some(v) = reply
+                .headers
+                .get(key)
+                .and_then(|v| v.to_str().ok())
+                .filter(|v| !v.is_empty())
+            {
+                *target = v.to_owned()
+            }
+        };
+        if matches!(site, Site::Login | Site::Frame) {
+            update("x-apple-auth-attributes", &mut s.attributes)
+        }
+        if site == Site::Login {
+            update("scnt", &mut s.auth_scnt);
+            if !path.contains("/federate") && !path.ends_with("/signin/init") {
+                update("x-apple-id-session-id", &mut s.auth_id)
+            }
+        }
+        if site == Site::Account {
+            update("scnt", &mut s.scnt)
+        }
+        Ok(reply)
+    }
+
+    fn initialize(&mut self) -> Result<()> {
+        let frame = id();
+        self.session.frame = frame.clone();
+        let redirect=format!("{AUTH}/authorize/signin?frame_id={frame}&skVersion=7&iframeId={frame}&client_id={CLIENT}&redirect_uri={PORTAL}&response_type=code&response_mode=web_message&state={frame}&authVersion=8.0.2");
+        self.request(Site::Portal, "/", None, "")?.require(200)?;
+        self.request(Site::Frame, &redirect, None, "")?
+            .require(200)?;
+        let init = self.request(Site::Bootstrap, "/bootstrap/portal", None, "")?;
+        init.require(200)?;
+        if !matches!(
+            init.json()?["apiUrl"].as_str(),
+            Some("https://appleid.apple.com" | "https://appleid.apple.com/")
+        ) {
+            return Err(FORMAT.into());
+        }
+        self.request(Site::Account, TOKEN, None, "")?.require(401)?;
+        self.request(Site::Frame, &redirect, None, "")?.require(200)
+    }
+
+    /// 返回 true 时仅允许继续本次受信任设备验证，不保存密码。
+    pub fn login(&mut self, login: &str, password: &str) -> Result<bool> {
+        self.initialize()?;
+        self.request(
+            Site::Login,
+            &format!("{AUTH}/federate?isRememberMeEnabled=true"),
+            Some(json!({"accountName":login,"rememberMe":true})),
+            "",
+        )?
+        .require(200)?;
+        let exchange = Exchange::new()?;
+        let init = self.request(
+            Site::Login,
+            &format!("{AUTH}/signin/init"),
+            Some(json!({"a":exchange.public(),"accountName":login,"protocols":["s2k","s2k_fo"]})),
+            "",
+        )?;
+        init.require(200)?;
+        let challenge: Challenge = serde_json::from_slice(&init.data).map_err(|_| FORMAT)?;
+        let (m1, m2) = exchange.respond(login, password, &challenge)?;
+        let complete=self.request(Site::Login,&format!("{AUTH}/signin/complete?isRememberMeEnabled=true"),
+            Some(json!({"accountName":login,"rememberMe":true,"trustTokens":[],"m1":m1,"m2":m2,"c":challenge.c})),"")?;
+        if complete.status == 409 {
+            let otp = self.request(Site::Login, AUTH, None, "")?;
+            if otp.status != 201 {
+                otp.require(200)?
+            }
+            return Ok(true);
+        }
+        if matches!(complete.status, 401 | 403) {
+            return Err("Apple 账户或密码未通过验证".into());
+        }
+        complete.require(200)?;
+        Ok(false)
+    }
+
+    pub fn verify(&mut self, code: &str) -> Result<bool> {
+        let reply = self.request(
+            Site::Login,
+            &format!("{AUTH}/verify/trusteddevice/securitycode"),
+            Some(json!({"securityCode":{"code":code}})),
+            "",
+        )?;
+        if matches!(reply.status, 400 | 401 | 403 | 422) {
+            return Ok(false);
+        }
+        reply.require(204)?;
+        Ok(true)
+    }
+
+    // 独立确认登录状态。后续清单接口故障不应丢弃已通过验证的会话。
+    pub fn session_valid(&mut self) -> Result<bool> {
+        let response = self.request(Site::Account, TOKEN, None, "")?;
+        if response.status == 401 {
+            return Ok(false);
+        }
+        response.require(200)?;
+        Ok(true)
+    }
+
+    pub fn list(&mut self, on_read: impl FnOnce()) -> Result<Option<Vec<u8>>> {
+        let account = self.request(Site::Account, "/account/manage", None, "")?;
+        if account.status == 401 {
+            return Ok(None);
+        }
+        account.require(200)?;
+        let info = account.json()?;
+        let key = info["apiKey"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or(FORMAT)?;
+        on_read();
+        let response = self.request(Site::Account, "/account/manage/email/private", None, key)?;
+        if response.status == 401 {
+            return Ok(None);
+        }
+        response.require(200)?;
+        Ok(Some(response.data))
+    }
+}
+
+#[test]
+#[ignore = "network: anonymous Apple sign-in initialization only, no account or login submission"]
+fn apple_public_login_initialization() {
+    let transport = client().unwrap();
+    let mut flow = Flow {
+        session: Session::default(),
+        transport: &transport,
+        stopped: &|| false,
+    };
+    flow.initialize().unwrap();
+}

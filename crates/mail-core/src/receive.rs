@@ -11,12 +11,29 @@ use serde_json::{json, Value};
 use std::{collections::HashMap, sync::Arc};
 use zeroize::Zeroizing;
 
+mod archive;
+mod delete;
+pub(crate) use delete::delete_messages;
+mod pop;
+mod qq;
+use archive::{Archive, Original, Source};
+
+#[derive(Clone)]
 struct Settings {
     direct: bool,
     host: String,
     login: String,
     folder: String,
     revision: i64,
+}
+impl Settings {
+    fn qq(&self) -> bool {
+        self.host == "imap.qq.com"
+    }
+
+    fn qq_inbox(&self) -> bool {
+        self.qq() && self.folder.eq_ignore_ascii_case("INBOX")
+    }
 }
 fn settings(db: &Connection, account: &str) -> Result<Settings> {
     let service = storage::active(db, account)?;
@@ -53,24 +70,26 @@ fn settings(db: &Connection, account: &str) -> Result<Settings> {
 struct Cursor {
     validity: u32,
     next: u32,
+    initialized: i64,
     state: String,
 }
 
 struct Inbox {
     cfg: Settings,
     current: Cursor,
-    aliases: HashMap<String, String>,
+    aliases: Arc<HashMap<String, String>>,
 }
 fn cursor(db: &Connection, account: &str, folder: &str) -> Result<Option<Cursor>> {
     Ok(db
         .query_row(
-            "SELECT uid_validity,next_uid,state FROM mail_cursor WHERE account_id=? AND folder=?",
+            "SELECT uid_validity,next_uid,state,initialized_at FROM mail_cursor WHERE account_id=? AND folder=?",
             params![account, folder],
             |r| {
                 Ok(Cursor {
                     validity: r.get(0)?,
                     next: r.get(1)?,
                     state: r.get(2)?,
+                    initialized: r.get(3)?,
                 })
             },
         )
@@ -300,20 +319,25 @@ impl Mailbox {
         if let Some(wait) = job.wait() {
             let service = Arc::clone(self);
             let task = Arc::clone(job);
-            self.receive_with(job, report, |host, login, token, folder| {
-                imap::connect_wait(
-                    host,
-                    login,
-                    token,
-                    folder,
-                    wait,
-                    Box::new(move || {
-                        service
-                            .wait_mode(&task, Mode::Push)
-                            .map_err(std::io::Error::other)
-                    }),
-                )
-            })
+            self.receive_using(
+                job,
+                report,
+                |host, login, token, folder| {
+                    imap::connect_wait(
+                        host,
+                        login,
+                        token,
+                        folder,
+                        wait,
+                        Box::new(move || {
+                            service
+                                .wait_mode(&task, Mode::Push)
+                                .map_err(std::io::Error::other)
+                        }),
+                    )
+                },
+                Some(&qq::run),
+            )
         } else {
             self.receive_with(job, report, imap::connect)
         }
@@ -323,6 +347,16 @@ impl Mailbox {
         job: &Job,
         report: &mut Report,
         connect: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<imap::Session<S>, String>,
+    ) -> Result<()> {
+        self.receive_using(job, report, connect, None)
+    }
+
+    fn receive_using<S: imap::Transport>(
+        &self,
+        job: &Job,
+        report: &mut Report,
+        connect: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<imap::Session<S>, String>,
+        supplement: Option<&qq::Runner<'_>>,
     ) -> Result<()> {
         report.wait = job.wait().map(|w| w.status());
         let a = &job.account;
@@ -360,12 +394,13 @@ impl Mailbox {
                 return Err(msg.into());
             }
         };
-        drop(token);
         let mut inbox = Inbox {
             cfg,
             current,
-            aliases,
+            aliases: Arc::new(aliases),
         };
+        let supplement = supplement.filter(|_| inbox.cfg.qq_inbox() && job.wait().is_some());
+        let token = supplement.map(|_| token);
         self.scan(job, report, &mut inbox, &mut conn)?;
         let Some(wait) = job.wait() else {
             return Ok(());
@@ -373,8 +408,35 @@ impl Mailbox {
         if job.cancelled() || report.wait.as_ref().is_some_and(|w| w.matched > 0) {
             return Ok(());
         }
+        if let (Some(run), Some(token)) = (supplement, token) {
+            let watch = qq::Watch::new(self, job, wait, &inbox);
+            return std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("mail-qq-pop".into())
+                    .spawn_scoped(scope, || run(&watch, &token))
+                    .ok();
+                let result = self.watch_imap(job, report, &mut inbox, &mut conn);
+                wait.close();
+                if let Some((alias, gpt)) = worker.and_then(|h| h.join().ok()).flatten() {
+                    record(report, &alias, gpt, true);
+                    return Ok(());
+                }
+                result
+            });
+        }
+        self.watch_imap(job, report, &mut inbox, &mut conn)
+    }
+
+    fn watch_imap<S: imap::Transport>(
+        &self,
+        job: &Job,
+        report: &mut Report,
+        inbox: &mut Inbox,
+        conn: &mut imap::Session<S>,
+    ) -> Result<()> {
+        let wait = job.wait().ok_or("等待任务未初始化")?;
         let mut push = conn.supports_idle()?;
-        while !job.cancelled() {
+        while !job.cancelled() && !wait.closed() {
             let status = report.wait.as_mut().ok_or("等待任务未初始化")?;
             if push {
                 status.mode = Mode::Push;
@@ -395,11 +457,11 @@ impl Mailbox {
                     break;
                 }
             }
-            if job.cancelled() {
+            if job.cancelled() || wait.closed() {
                 break;
             }
             conn.refresh(&inbox.cfg.folder)?;
-            self.scan(job, report, &mut inbox, &mut conn)?;
+            self.scan(job, report, inbox, conn)?;
             if report.wait.as_ref().is_some_and(|w| w.matched > 0) {
                 break;
             }
@@ -414,7 +476,8 @@ impl Mailbox {
         inbox: &mut Inbox,
         conn: &mut imap::Session<S>,
     ) -> Result<()> {
-        if job.cancelled() {
+        let stopped = || job.cancelled() || job.wait().is_some_and(|w| w.closed());
+        if stopped() {
             return Ok(());
         }
         let a = &job.account;
@@ -438,17 +501,16 @@ impl Mailbox {
             }
         };
         while start < upper.1 {
-            if job.cancelled() {
+            if stopped() {
                 return Ok(());
             }
             let end = start.saturating_add(10000).min(upper.1);
             let uids = conn.uids(start, end - 1)?;
             for uid in uids {
-                if job.cancelled() {
+                if stopped() {
                     return Ok(());
                 }
-                let object = id();
-                let mut protected = None;
+                let mut original = Original::new();
                 let mut target = None;
                 let mail = conn.fetch_matching(
                     uid,
@@ -457,70 +519,55 @@ impl Mailbox {
                         target.is_some()
                     },
                     |bytes| {
-                        if !job.cancelled() {
-                            protected =
-                                Some(vault::seal(bytes, &object).map_err(|err| err.to_string())?);
+                        if !stopped() {
+                            original
+                                .protect(bytes, cfg.qq_inbox())
+                                .map_err(|err| err.to_string())?;
                         }
                         Ok(())
                     },
                 )?;
-                if job.cancelled() {
+                if stopped() {
                     return Ok(());
                 }
                 if let Some(m) = mail {
                     let mut db = self.db()?;
-                    if job.cancelled() {
+                    if stopped() {
                         return Ok(());
                     }
                     let tx = db.transaction()?;
                     if let Some(alias) = target {
-                        let stored = tx.prepare_cached(
-                            "INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
-                                received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)
-                             ON CONFLICT(account_id,folder,uid_validity,uid) DO NOTHING RETURNING gpt_related",
-                        )?.query_row(
-                            params![object, a, alias, cfg.folder, current.validity, uid, m.sender, m.subject,
-                                m.received_at, m.size, m.has_attachment, m.content_state, now()],
-                            |r| r.get::<_, bool>(0),
-                        ).optional()?;
-                        if stored.is_some() {
-                            if let Some(raw) = protected {
-                                tx.prepare_cached(
-                                    "INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at)
-                                     VALUES(?1,?2,?3,?3)",
-                                )?.execute(params![object, raw, now()])?;
-                            }
-                        }
+                        let archive = Archive {
+                            account: a,
+                            alias,
+                            folder: &cfg.folder,
+                            validity: current.validity,
+                            qq: cfg.qq(),
+                        };
+                        let stored = archive.store(&tx, Source::Imap(uid), &m, original)?;
                         let matched = stored.is_some()
-                            && job
-                                .wait()
-                                .is_some_and(|w| w.matches(alias, m.internal_date));
+                            && job.wait().is_some_and(|w| match m.qq_received {
+                                Some(receipt) if cfg.qq_inbox() => w.matches_qq(alias, receipt),
+                                _ => w.matches(alias, m.internal_date),
+                            });
                         advance(&tx, a, cfg, current.validity, uid + 1, matched)?;
-                        if job.cancelled() {
+                        if stopped() {
                             return Ok(());
                         }
                         tx.commit()?;
                         if let Some(gpt_related) = stored {
-                            // 显式保留 0，区分本次没有匹配项和旧任务未记录分类。
-                            *report.gpt_counts.entry(alias.to_owned()).or_default() +=
-                                u32::from(gpt_related);
-                            *report.counts.entry(alias.to_owned()).or_default() += 1;
-                            report.added += 1;
+                            record(report, alias, gpt_related, matched);
                             if matched {
-                                // Commit only through this UID. Later UIDs stay
-                                // available for the next click, even in one page.
-                                if !job.cancelled() {
-                                    if let Some(status) = &mut report.wait {
-                                        status.matched = 1;
-                                    }
+                                // 在释放写锁前通知另一条连接，只有先提交的目标邮件可以结束等待。
+                                if let Some(wait) = job.wait() {
+                                    wait.close();
                                 }
                                 return Ok(());
                             }
                         }
                     } else {
                         advance(&tx, a, cfg, current.validity, uid + 1, false)?;
-                        if job.cancelled() {
+                        if stopped() {
                             return Ok(());
                         }
                         tx.commit()?;
@@ -529,13 +576,13 @@ impl Mailbox {
                 }
             }
             // UID 允许空洞；只有本页查询及处理全部成功才越过尾部空洞。
-            if job.cancelled() {
+            if stopped() {
                 return Ok(());
             }
             advance(&*self.db()?, a, cfg, current.validity, end, false)?;
             start = end;
         }
-        if !job.cancelled() {
+        if !stopped() {
             advance(&*self.db()?, a, cfg, current.validity, upper.1, true)?;
             current.next = upper.1;
         }
@@ -553,16 +600,16 @@ impl Mailbox {
         vault::open(&protected, message)
     }
     pub(crate) fn detail(&self, alias: &str, message: &str) -> Result<Value> {
-        let (complete, unread): (bool, bool) = self.read(|db| {
+        let (complete, unread, summary_date): (bool, bool, Option<String>) = self.read(|db| {
             Ok(db.query_row(
-                "SELECT content_state='COMPLETE',read_at=0 FROM mail_message WHERE id=?1 AND alias_id=?2",
-                params![message, alias], |r| Ok((r.get(0)?,r.get(1)?)),
+                "SELECT content_state='COMPLETE',read_at=0,summary_date FROM mail_message WHERE id=?1 AND alias_id=?2",
+                params![message, alias], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )?)
         })?;
         let value = if complete {
             imap::detail(&self.raw(alias, message)?)?
         } else {
-            json!({"body":"","attachments":[]})
+            json!({"body":"","attachments":[],"headers":{"date":summary_date}})
         };
         if !self.read_only && unread {
             self.db()?.execute("UPDATE mail_message SET read_at=?3,updated_at=?3 WHERE id=?1 AND alias_id=?2 AND read_at=0",params![message,alias,now()])?;
@@ -590,6 +637,15 @@ impl Mailbox {
             }
         };
         Ok(json!({"saved":saved}))
+    }
+}
+
+fn record(report: &mut Report, alias: &str, gpt: bool, matched: bool) {
+    *report.gpt_counts.entry(alias.to_owned()).or_default() += u32::from(gpt);
+    *report.counts.entry(alias.to_owned()).or_default() += 1;
+    report.added += 1;
+    if let Some(status) = &mut report.wait {
+        status.matched += u32::from(matched);
     }
 }
 
@@ -693,8 +749,43 @@ pub fn messages(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    pub(crate) fn wait_mailbox(service: &str) -> (tempfile::TempDir, Arc<Mailbox>, String) {
+        use crate::tests::{call, ready};
+        let dir = tempfile::tempdir().unwrap();
+        let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        let alias = if service == storage::NETEASE {
+            m.add_163_with(
+                "owner@163.com",
+                String::new(),
+                Zeroizing::new("fixture".into()),
+                |_, _, _, _| Ok((45, 54)),
+            )
+            .unwrap()
+        } else {
+            let (owner, address) = match service {
+                "DUCK" => ("owner@qq.com", "note@duck.com"),
+                "ICLOUD" => ("owner@icloud.com", "note@icloud.com"),
+                _ => panic!("unexpected service"),
+            };
+            let account = call(
+                &m,
+                json!({"action":"saveAccount","service":service,"email":owner}),
+            );
+            let key = account["id"].as_str().unwrap();
+            let alias = call(
+                &m,
+                json!({"action":"saveAlias","accountId":key,"email":address}),
+            );
+            ready(&m, key, "IMAP");
+            alias
+        };
+        (dir, m, alias["id"].as_str().unwrap().to_owned())
+    }
+
     #[test]
     fn cancelling_163_during_examine_discards_the_successful_probe() {
         let (_dir, m, _, _) = crate::tests::setup();
@@ -986,6 +1077,7 @@ mod tests {
         let c = Cursor {
             validity: 7,
             next: 401,
+            initialized: 1,
             state: "READY".into(),
         };
         assert!(!changed(&c, (7, 401)));

@@ -43,6 +43,75 @@ fn script(input: &str) -> Script {
 }
 
 #[test]
+fn tls_failure_is_reported_before_login_without_exposing_server_data() {
+    let stream = script("not TLS, private server text\r\n");
+    let output = stream.output.clone();
+    let err = login_socket(
+        stream,
+        "localhost",
+        "fixture",
+        "test-only-secret",
+        "INBOX",
+        &|_| panic!("login must not start"),
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(err.contains("TLS") && err.contains("尚未登录"), "{err}");
+    assert!(!err.contains("private") && !err.contains("secret"));
+    assert_eq!(output.borrow().first(), Some(&0x16)); // TLS handshake record
+}
+
+#[test]
+fn wait_stop_interrupts_pending_tls_handshake() {
+    use std::{net::TcpListener, sync::Arc};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let window = Arc::new(crate::wait::Window::new("fixture", crate::now()));
+    let socket = window
+        .connect(
+            "127.0.0.1".into(),
+            listener.local_addr().unwrap().port(),
+            CONNECT_TIMEOUT,
+            IO_TIMEOUT,
+        )
+        .unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let worker = std::thread::spawn(move || secure_socket(socket, "localhost").is_err());
+    let mut first = [0; 1];
+    peer.read_exact(&mut first).unwrap();
+    assert_eq!(first[0], 0x16);
+    // Keep the peer open and silent. Only the stop signal should wake the client.
+    let start = Instant::now();
+    window.close();
+    assert!(worker.join().unwrap());
+    assert!(start.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+#[ignore = "network: TLS only, no IMAP commands or credentials"]
+fn wait_provider_tls_handshakes_without_login() {
+    let mut failures = Vec::new();
+    for (service, host, port) in [
+        ("DUCK", crate::storage::host("DUCK").unwrap(), 993),
+        ("QQ POP3", "pop.qq.com", 995),
+        ("ICLOUD", crate::storage::host("ICLOUD").unwrap(), 993),
+        (crate::storage::NETEASE, crate::storage::NETEASE_HOST, 993),
+    ] {
+        let window = crate::wait::Window::new("fixture", crate::now());
+        let start = Instant::now();
+        let result = window
+            .connect(host.into(), port, CONNECT_TIMEOUT, IO_TIMEOUT)
+            .and_then(|socket| secure_socket(socket, host));
+        match result {
+            Ok(_) => eprintln!("{service} TLS OK in {:?}", start.elapsed()),
+            Err(err) => failures.push((service, err)),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn netease_identifies_client_before_read_only_examine_and_redacts_refusals() {
     let input = format!(
         "{READY}* ID (\"name\" \"IMAPServer\")\r\na2 OK ID done\r\n{}",
@@ -95,6 +164,14 @@ fn netease_identifies_client_before_read_only_examine_and_redacts_refusals() {
 
 pub(crate) fn open(replies: &str) -> (Session<Script>, Rc<RefCell<Vec<u8>>>) {
     open_at(81, replies)
+}
+
+#[cfg(windows)]
+pub(crate) fn loopback(socket: crate::wait::Socket) -> Session<crate::wait::Socket> {
+    let mut session =
+        Session::open(socket, "fixture", "test", "INBOX", false, &|_| Ok(()), None).unwrap();
+    session.logout = false;
+    session
 }
 
 pub(crate) fn open_at(next_uid: u32, replies: &str) -> (Session<Script>, Rc<RefCell<Vec<u8>>>) {
@@ -154,80 +231,201 @@ impl Transport for crate::wait::Socket {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "real-time 60s IMAP push and fallback on loopback"]
-fn wait_full_minute_without_mail() {
+fn wait_delivers_once_for_duck_icloud_and_direct_163() {
     use crate::{
         id,
         jobs::{self, Reservation, Work},
         now,
-        tests::{ready, setup},
+        receive::tests::wait_mailbox,
+        storage,
+    };
+    for (service, recipient) in [
+        ("DUCK", "To: note@duck.com\r\n"),
+        ("ICLOUD", "To: note@icloud.com\r\n"),
+        (storage::NETEASE, ""), // A blind copy still belongs to the direct mailbox.
+    ] {
+        for push in [true, false] {
+            let (_dir, m, alias) = wait_mailbox(service);
+            let work = Work::Wait {
+                alias_id: alias.clone(),
+                started_at: now() - if push { 0 } else { 54_000 },
+            };
+            let Reservation::Started(job) =
+                jobs::reserve(&m.db().unwrap(), work, &id(), 0).unwrap()
+            else {
+                panic!("wait not started")
+            };
+            let netease = service == storage::NETEASE;
+            let mut replies = READY.to_owned();
+            if netease {
+                replies.push_str("a2 OK ID done\r\n");
+            }
+            let mut n = if netease { 3 } else { 2 };
+            let mut tag = || {
+                let t = format!("a{n}");
+                n += 1;
+                t
+            };
+            let mailbox = |next, tag: String| {
+                MAILBOX
+                    .replace("UIDNEXT 81", &format!("UIDNEXT {next}"))
+                    .replace("a2 OK", &format!("{tag} OK"))
+            };
+            replies += &mailbox(54, tag());
+            let capability = if push { " IDLE" } else { "" };
+            replies += &format!(
+                "* CAPABILITY IMAP4rev1{capability}\r\n{} OK caps\r\n",
+                tag()
+            );
+            if push {
+                replies += &format!("+ idling\r\n* 5 EXISTS\r\n{} OK done\r\n", tag());
+            }
+            replies += &mailbox(55, tag());
+            replies += &format!("* SEARCH 54\r\n{} OK search\r\n", tag());
+            let h = format!("{recipient}Subject: receipt\r\n\r\n");
+            let raw = format!("{h}Body\r\n");
+            replies += &format!("* 1 FETCH (UID 54 RFC822.SIZE {} BODY[HEADER.FIELDS (TO SUBJECT)]<0> {{{}}}\r\n{h})\r\n{} OK header\r\n",raw.len(),h.len(),tag());
+            replies += &format!(
+                "* 1 FETCH (BODY[]<0> {{{}}}\r\n{raw} UID 54)\r\n{} OK body\r\n",
+                raw.len(),
+                tag()
+            );
+            let stream = script(&replies);
+            let output = stream.output.clone();
+            let mut report = jobs::Report::default();
+            m.receive_with(&job, &mut report, |host, login, token, folder| {
+                assert_eq!(host, storage::host(service).unwrap());
+                assert_eq!(folder, "INBOX");
+                Session::open(stream, login, token, folder, netease, &|_| Ok(()), None)
+            })
+            .unwrap();
+            let sent = String::from_utf8(output.take()).unwrap();
+            assert_eq!(sent.contains(" ID ("), netease);
+            assert_eq!(sent.contains(" IDLE\r\nDONE\r\n"), push);
+            assert_eq!(sent.matches(" LOGIN ").count(), 1);
+            assert_eq!(sent.matches(" EXAMINE ").count(), 2);
+            assert_eq!(report.counts[&alias], 1);
+            m.finish(&job, report, Ok(())).unwrap();
+            let history = jobs::history(&m.db().unwrap()).unwrap();
+            assert_eq!(history[0]["state"], "SUCCEEDED");
+            assert_eq!(history[0]["wait"]["matched"], 1);
+            assert_eq!(
+                history[0]["wait"]["mode"],
+                if push { "PUSH" } else { "POLL" }
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "real-time 60s IMAP push and fallback on loopback"]
+fn wait_full_minute_without_mail() {
+    std::thread::scope(|scope| {
+        for service in ["DUCK", "ICLOUD", crate::storage::NETEASE] {
+            for push in [true, false] {
+                scope.spawn(move || check_full_minute(service, push));
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+fn check_full_minute(service: &'static str, push: bool) {
+    use crate::{
+        id,
+        jobs::{self, Reservation, Work},
+        now,
+        receive::tests::wait_mailbox,
     };
     use std::{
         io::{BufRead, BufReader},
         net::TcpListener,
         thread,
     };
-    thread::scope(|scope| {
-        for push in [true, false] {
-            scope.spawn(move || {
-                let (_d,m,account,alias)=setup();
-                ready(&m,&account,"IMAP");
-                let listener=TcpListener::bind("127.0.0.1:0").unwrap();
-                let port=listener.local_addr().unwrap().port();
-                let started=now();
-                let start=Instant::now();
-                let server=thread::spawn(move || {
-                    let (tcp,_)=listener.accept().unwrap();
-                    tcp.set_read_timeout(Some(Duration::from_secs(65))).unwrap();
-                    let mut wire=BufReader::new(tcp);
-                    wire.get_mut().write_all(b"* OK fixture ready\r\n").unwrap();
-                    let mut checks=Vec::new();
-                    let mut listens=0;
-                    loop {
-                        let mut line=String::new();
-                        if wire.read_line(&mut line).unwrap()==0 {break;}
-                        let (tag,cmd)=line.split_once(' ').unwrap();
-                        let response=if cmd.starts_with("LOGIN ") {
-                            format!("{tag} OK logged in\r\n")
-                        } else if cmd.starts_with("EXAMINE ") {
-                            checks.push(start.elapsed().as_secs_f64());
-                            format!("* 4 EXISTS\r\n* OK [UIDVALIDITY 45] same\r\n* OK [UIDNEXT 54] next\r\n{tag} OK examined\r\n")
-                        } else if cmd.starts_with("CAPABILITY") {
-                            format!("* CAPABILITY IMAP4rev1{}\r\n{tag} OK caps\r\n",if push {" IDLE"}else{""})
-                        } else {
-                            assert!(push && cmd.trim()=="IDLE");
-                            listens+=1;
-                            "+ listening\r\n".to_owned()
-                        };
-                        wire.get_mut().write_all(response.as_bytes()).unwrap();
-                    }
-                    (checks,listens)
-                });
-                let work=Work::Wait{alias_id:alias,started_at:started};
-                let Reservation::Started(job)=jobs::reserve(&m.db().unwrap(),work,&id(),0).unwrap() else{panic!()};
-                let wait=job.wait().unwrap();
-                let socket=wait.connect("127.0.0.1".into(),port,CONNECT_TIMEOUT,IO_TIMEOUT).unwrap();
-                let (tx,rx)=std::sync::mpsc::channel();
-                let mut session=Session::open(socket,"fixture","test","INBOX",false,&|_|Ok(()),
-                    Some(Box::new(move||{tx.send(()).unwrap();Ok(())}))).unwrap();
-                session.logout=false;
-                let mut report=jobs::Report::default();
-                let result=m.receive_with(&job,&mut report,|_,_,_,_| Ok(session));
-                m.finish(&job,report,result).unwrap();
-                let elapsed=start.elapsed().as_secs_f64();
-                let (checks,listens)=server.join().unwrap();
-                eprintln!("push={push} elapsed={elapsed:.3} IDLE={listens} EXAMINE={checks:.3?}");
-                assert!((59.9..61.0).contains(&elapsed));
-                assert_eq!(rx.try_recv().is_ok(),push);
-                assert_eq!(listens,usize::from(push));
-                assert_eq!(checks.len(),if push {1}else{12});
-                for (i,check) in checks.iter().enumerate(){
-                    assert!((check-5.0*i as f64).abs()<1.);
-                }
-                assert_eq!(jobs::history(&m.db().unwrap()).unwrap()[0]["state"],"TIMED_OUT");
-            });
+    let (_d, m, alias) = wait_mailbox(service);
+    let netease = service == crate::storage::NETEASE;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let started = now();
+    let start = Instant::now();
+    let server = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(65))).unwrap();
+        let mut wire = BufReader::new(tcp);
+        wire.get_mut().write_all(b"* OK fixture ready\r\n").unwrap();
+        let mut checks = Vec::new();
+        let mut listens = 0;
+        loop {
+            let mut line = String::new();
+            if wire.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            let (tag, cmd) = line.split_once(' ').unwrap();
+            let response = if cmd.starts_with("LOGIN ") {
+                format!("{tag} OK logged in\r\n")
+            } else if netease && cmd.starts_with("ID (") {
+                format!("{tag} OK ID done\r\n")
+            } else if cmd.starts_with("EXAMINE ") {
+                checks.push(start.elapsed().as_secs_f64());
+                format!("* 4 EXISTS\r\n* OK [UIDVALIDITY 45] same\r\n* OK [UIDNEXT 54] next\r\n{tag} OK examined\r\n")
+            } else if cmd.starts_with("CAPABILITY") {
+                format!(
+                    "* CAPABILITY IMAP4rev1{}\r\n{tag} OK caps\r\n",
+                    if push { " IDLE" } else { "" }
+                )
+            } else {
+                assert!(push && cmd.trim() == "IDLE");
+                listens += 1;
+                "+ listening\r\n".to_owned()
+            };
+            wire.get_mut().write_all(response.as_bytes()).unwrap();
         }
+        (checks, listens)
     });
+    let work = Work::Wait {
+        alias_id: alias,
+        started_at: started,
+    };
+    let Reservation::Started(job) = jobs::reserve(&m.db().unwrap(), work, &id(), 0).unwrap() else {
+        panic!()
+    };
+    let wait = job.wait().unwrap();
+    let socket = wait
+        .connect("127.0.0.1".into(), port, CONNECT_TIMEOUT, IO_TIMEOUT)
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut session = Session::open(
+        socket,
+        "fixture",
+        "test",
+        "INBOX",
+        netease,
+        &|_| Ok(()),
+        Some(Box::new(move || {
+            tx.send(()).unwrap();
+            Ok(())
+        })),
+    )
+    .unwrap();
+    session.logout = false;
+    let mut report = jobs::Report::default();
+    let result = m.receive_with(&job, &mut report, |_, _, _, _| Ok(session));
+    m.finish(&job, report, result).unwrap();
+    let elapsed = start.elapsed().as_secs_f64();
+    let (checks, listens) = server.join().unwrap();
+    eprintln!("{service} push={push} elapsed={elapsed:.3} IDLE={listens} EXAMINE={checks:.3?}");
+    assert!((59.9..61.0).contains(&elapsed));
+    assert_eq!(rx.try_recv().is_ok(), push);
+    assert_eq!(listens, usize::from(push));
+    assert_eq!(checks.len(), if push { 1 } else { 12 });
+    for (i, check) in checks.iter().enumerate() {
+        assert!((check - 5.0 * i as f64).abs() < 1.);
+    }
+    assert_eq!(
+        jobs::history(&m.db().unwrap()).unwrap()[0]["state"],
+        "TIMED_OUT"
+    );
 }
 
 #[test]
@@ -483,6 +681,80 @@ fn only_structured_delivery_addresses_match_even_with_forwarding_and_groups() {
 }
 
 #[test]
+fn qq_arrival_uses_only_first_qq_relay_and_never_date_or_forwarder() {
+    let qq = "Received: from sender.example.org by mx1.qq.com with SMTP; Fri, 25 Dec 2026 09:01:02 +0800\r\n";
+    let expected = chrono::DateTime::parse_from_rfc2822("Fri, 25 Dec 2026 09:01:02 +0800")
+        .unwrap()
+        .timestamp_millis();
+    let meta = |header: &str| {
+        mime::metadata(
+            format!("{header}Date: Fri, 25 Dec 2026 10:00:00 +0800\r\n\r\n").as_bytes(),
+            Some(1),
+            1,
+        )
+    };
+    assert_eq!(meta(qq).qq_received, Some(expected));
+    assert_eq!(meta("").qq_received, None);
+    assert_eq!(
+        meta(&format!(
+            "Received: by notqq.com; Fri, 25 Dec 2026 09:01:02 +0800\r\n{qq}"
+        ))
+        .qq_received,
+        None
+    );
+    assert_eq!(
+        meta(&qq.replace("mx1.qq.com", "mx.qq.com.example.org")).qq_received,
+        None
+    );
+}
+
+#[test]
+fn inline_image_with_generic_type_keeps_original_bytes_and_svg_is_download_only() {
+    let raw=concat!(
+        "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=parts\r\n\r\n",
+        "--parts\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:cover\">\r\n",
+        "--parts\r\nContent-Type: application/octet-stream\r\nContent-ID: <cover>\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n",
+        "--parts\r\nContent-Type: image/svg+xml; name=\"download.svg\"\r\n\r\n<svg></svg>\r\n--parts--\r\n"
+    ).as_bytes();
+    let d = detail(raw).unwrap();
+    assert_eq!(d["images"].as_array().unwrap().len(), 1);
+    assert_eq!(d["images"][0]["cid"], "cover");
+    assert_eq!(d["attachments"][0]["name"], "附件-1.png");
+    assert_eq!(d["attachments"][1]["name"], "download.svg");
+    assert_eq!(attachment(raw, "1").unwrap().1.as_ref(), b"<svg></svg>");
+}
+
+#[test]
+fn mime_preserves_html_cid_location_names_and_original_image() {
+    let raw = concat!(
+        "From: Test <from@example.org>\r\nTo: Team <note@duck.com>\r\nCc: copy@example.org\r\n",
+        "Reply-To: reply@example.org\r\nDate: Fri, 25 Dec 2026 09:00:00 +0800\r\n",
+        "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=msg\r\n\r\n",
+        "--msg\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+        "<table><tr><td>中文<img src=\"cid:p1\"></td></tr></table>\r\n",
+        "--msg\r\nContent-Type: image/png; name=\"logo.png\"\r\n",
+        "Content-Disposition: inline\r\nContent-ID: <p1>\r\nContent-Location: logo.png\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--msg--\r\n"
+    )
+    .as_bytes();
+    let d = detail(raw).unwrap();
+    assert!(d["html"].as_str().unwrap().contains("中文<img"));
+    assert_eq!(d["headers"]["to"], "Team <note@duck.com>");
+    assert_eq!(d["headers"]["cc"], "copy@example.org");
+    assert_eq!(d["headers"]["replyTo"], "reply@example.org");
+    assert!(d["headers"]["date"].as_str().unwrap().contains("+0800"));
+    assert_eq!(d["images"][0]["cid"], "p1");
+    assert_eq!(d["images"][0]["location"], "logo.png");
+    assert_eq!(d["images"][0]["src"], "data:image/png;base64,iVBORw0KGgo=");
+    assert_eq!(d["attachments"][0]["name"], "logo.png");
+    assert_eq!(
+        attachment(raw, "0").unwrap().1.as_ref(),
+        b"\x89PNG\r\n\x1a\n"
+    );
+}
+
+#[test]
 fn mime_prefers_plain_text_and_keeps_original_attachment_bytes() {
     let raw = concat!(
         "From: sender@example.org\r\nMIME-Version: 1.0\r\n",
@@ -501,6 +773,7 @@ fn mime_prefers_plain_text_and_keeps_original_attachment_bytes() {
     .as_bytes();
     let details = detail(raw).unwrap();
     assert_eq!(details["body"], "中文");
+    assert_eq!(details["html"], "<p>duplicate</p>");
     assert_eq!(
         details["attachments"],
         serde_json::json!([

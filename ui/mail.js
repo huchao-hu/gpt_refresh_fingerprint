@@ -2,6 +2,8 @@
   "use strict";
 
   const iconPaths = {
+    trash: '<path d="M3 6h18M9 6V4c0-1 .5-1.5 1.5-1.5h3C14.5 2.5 15 3 15 4v2m-9.5 0 1.1 13a2 2 0 0 0 2 2h6.8a2 2 0 0 0 2-2l1.1-13M10 10v7m4-7v7"/>',
+    pull: '<path d="M6.7 17.5A4.9 4.9 0 0 1 6 8a6.4 6.4 0 0 1 12.3 1.1 4.4 4.4 0 0 1 .1 8.4M12 11v10m-3.3-3.3L12 21l3.3-3.3"/>',
     letter: '<rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m3.5 6 7.4 5.2q1.1.8 2.2 0L20.5 6"/>',
     receive:
       '<path d="M12 3v10m-4-4 4 4 4-4M6 6H5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-1M3 15h5l1.5 2h5l1.5-2h5"/>',
@@ -159,6 +161,7 @@
   const selected = () => ui.aliases.get(ui.selected);
   const writable = () => !ui.data.readOnly;
   const supports = m => !direct(m) && !!ui.data.capabilities?.[m.service === "ICLOUD" ? "icloud" : "duck"];
+  const canPull = m => m?.service === "ICLOUD" && !!ui.data.capabilities?.sync;
   const redact = t => (ui.mask ? "••••••" : esc(t));
   const addr = t => (ui.mask ? "••••••@••••.•••" : esc(t));
   const errorText = e => (ui.mask ? "操作未完成。关闭隐私打码后可查看详情。" : String(e?.message || e || "操作失败"));
@@ -184,6 +187,7 @@
   }
   function choose(id) {
     clearTimeout(ui.searchTimer);
+    ui.picked.clear();
     ui.selected = id;
     ui.read = null;
     ui.receipt = null;
@@ -235,9 +239,10 @@
         epoch !== ui.epoch ||
         (modal && modal !== ui.modal && !background && !(action === "jobDetail" && args.aliasId))
       ) {
-        if (action === "importPreview") discardPreview(reply?.previewId);
+        if (action === "importPreview" || action === "syncPreview") discardPreview(reply?.previewId);
         // 写入已提交但原弹窗已离开，仍需让当前页面看到本地新数据。
-        if (action === "importApply" && reply && ui) refresh();
+        if (["importApply", "syncApply", "deleteMessages"].includes(action) && reply && ui) refresh();
+        if (ui && (reply?.status === "LOGGED_IN" || reply?.status === "REAUTH" || reply?.lastPullAt)) refresh(false, true);
         if (action === "jobDetail" && reply?.totalAddresses > pageSize && ui?.modal?.id !== args.jobId)
           releaseJobDetail(args.jobId);
         throw stale;
@@ -362,6 +367,7 @@
       countVersion: 0,
       reload: refreshQueue(options => refreshData(current, options)),
       pending: new Set(),
+      picked: new Set(),
       waitStarts: new Map(),
       dismissed: new Set(),
       aliases: new Map(),
@@ -378,7 +384,7 @@
     panel().addEventListener("keydown", keydown);
     dialog().addEventListener("cancel", e => {
       e.preventDefault();
-      if (!ui.modal?.busy) requestClose().catch(fail);
+      if (!ui.modal?.busy || ui.modal.pendingPull) requestClose().catch(fail);
     });
     dialog().addEventListener("click", e => {
       if (e.target !== dialog() || ui.modal?.busy) return;
@@ -403,6 +409,13 @@
       events
         .listen("mail-job-changed", ({ payload }) => {
           if (current !== ui) return;
+          if (payload?.kind === "ICLOUD_PULL") {
+            const modal = ui.modal;
+            if (modal?.kind === "cloudPull" && modal.pendingPull === payload.requestId &&
+                modal.accountId === payload.accountId && payload.stage === "READING")
+              $("mailCloudStage").textContent = "正在读取地址清单";
+            return;
+          }
           if (payload?.kind === "VERIFY_163") {
             if (ui.modal?.kind === "verify163" && ui.modal.jobId === payload.jobId)
               $("mailSteps").innerHTML = verificationSteps(payload.stage);
@@ -482,6 +495,7 @@
     const acts = masters
       ? add
       : btn("任务记录", "jobs", "history", "secondary task") +
+        cloudShortcut(active) +
         (hasAliasService ? btn("创建隐私邮箱", "newAlias", "plus", "secondary", readOnly) : "");
     const toolbar = `<div class="toolbar">
       <div class="tabs">${tab("inbox", "tray", "隐私邮箱", ui.aliasCount)}${tab(
@@ -506,7 +520,10 @@
           : `<section class="split ${ui.single ? "single" : ""}">
         ${!ui.single || !ui.detail ? addresses() : ""}
         ${!ui.single || ui.detail ? inbox() : ""}</section>`);
-      if (reading) ui.read.single = ui.single;
+      if (reading) {
+        ui.read.single = ui.single;
+        mountOriginal();
+      }
       renderLetters();
     }
     if (!masters && (!ui.single || !ui.detail)) loadUnread().catch(fail);
@@ -632,6 +649,7 @@
     update();
   }
   function waitingNotice(job, alias) {
+    const qq = alias.service === "DUCK" && owner(alias.accountId)?.folder?.toUpperCase() === "INBOX";
     const hint = {
       PUSH: "已开启推送，收到通知后立即检查",
       POLL: "邮箱不支持推送，已切换为每 5 秒检查",
@@ -639,7 +657,7 @@
     };
     const title = job.aliasId === alias.id ? "正在等待新邮件" : "正在等待此主邮箱下其他地址的新邮件";
     return `<div class="note wait-note listening">${ico("bell", 18)}
-      <div class="grow" role="status"><strong>${title}</strong><div>${hint[job.wait.mode] || hint.CONNECTING}</div></div>
+      <div class="grow" role="status"><strong>${title}</strong><div>${hint[job.wait.mode] || hint.CONNECTING}${qq ? " · QQ 可用时通过 POP3 补收" : ""}</div></div>
       <span class="wait-remaining">剩余 <b role="timer" id="mailCountdown"></b></span>
       <i id="mailWaitProgress" aria-hidden="true"></i></div>`;
   }
@@ -785,6 +803,7 @@
         ${check("GPT 相关", "mailGptOnly", ui.gptOnly, 'title="筛选发件人或主题含 OpenAI、GPT 的本地邮件"')}
         ${check("只看未读", "mailUnread", ui.unread)}</div>
       ${inboxMessage(a, m)}
+      ${canDeleteMail() ? '<div class="mail-selection line" id="mailSelection" role="group" aria-label="选择邮件" hidden></div>' : ""}
       <div class="list-scroll" id="letters"></div>
       <div class="panel-bottom"><span id="mailCount"></span><span id="mailPages" class="line"></span>
         <span class="line">${ico("clock", 13)}${
@@ -816,6 +835,57 @@
       `收件起点为 ${fullDate(m.initializedAt)}。点击「收取新邮件」查看设置完成后送达的新信。`
     );
   }
+  const canDeleteMail = () => writable() && !ui.mask;
+  function updateSelection() {
+    const bar = $("mailSelection"), items = ui.list?.items || [];
+    if (!bar || !canDeleteMail()) return;
+    // 移除已离开当前页的勾选。新收的邮件不能自动加入已有选择。
+    const ids = new Set(items.map(m => m.id));
+    for (const id of ui.picked) if (!ids.has(id)) ui.picked.delete(id);
+    bar.hidden = !items.length;
+    if (bar.hidden) return;
+    const n = ui.picked.size;
+    bar.setAttribute("data-picked", String(n > 0));
+    bar.innerHTML = check("全选本页", "mailPickAll", n === items.length) +
+      (n ? `<span class="picked-count" aria-live="polite">已选 ${n} 封</span>${link("清空选择", "clearPicked")}` : "") +
+      '<span class="grow"></span>' + btn(n ? `删除所选 (${n})` : "删除所选", "deletePicked", "trash", "secondary compact remove", !n);
+    $("mailPickAll").indeterminate = n > 0 && n < items.length;
+    for (const box of $("letters").querySelectorAll("[data-pick]")) {
+      box.checked = ui.picked.has(box.dataset.pick);
+      box.closest(".mail-envelope").classList.toggle("picked", box.checked);
+    }
+  }
+  function deleteDialog(items) {
+    if (!items.length || !canDeleteMail() || !selected()) return;
+    const n = items.length, attachments = items.filter(m => m.hasAttachment).length;
+    const rows = items.map(m => {
+      const from = senderInfo(m.sender).name;
+      return `<div class="line deletion-row">${face(from)}<div class="grow"><strong>${esc(m.subject || "（无主题）")}</strong>
+        <div class="muted-t">${esc(from)} · ${shortDate(m.receivedAt)}</div></div>${m.hasAttachment ? ico("clip", 15) : ""}</div>`;
+    }).join("");
+    present({ kind: "deleteMail", aliasId: ui.selected, ids: items.map(m => m.id) },
+      n === 1 ? "删除这封邮件？" : `删除所选的 ${n} 封邮件？`, "trash",
+      `<div class="line">${badge(logo(selected()))}<div class="grow"><strong>${addr(selected().email)}</strong>
+        <div class="muted-t">${n} 封邮件 · ${items.filter(m => !m.readAt).length} 封未读 · ${attachments} 封含附件</div></div></div>
+       <div class="mail-deletion-list" tabindex="0">${rows}</div>
+       <div class="line deletion-warn">${ico("warn", 17)}<div>仅删除本机邮件及其图片和附件，<b>删除后无法撤销。</b><br>服务器上的原邮件和已另存的文件会保留，收件进度不变。</div></div>`,
+      cancel + btn(`删除 ${n} 封`, "confirmMailDelete", "trash", "secondary danger-submit"), "medium delete-mail");
+  }
+  async function deleteSelected(modal) {
+    if (modal?.kind !== "deleteMail" || !canDeleteMail() || ui.selected !== modal.aliasId) return;
+    const { deleted } = await call("deleteMessages", { aliasId: modal.aliasId, messageIds: modal.ids });
+    closeDialog();
+    for (const id of modal.ids) ui.picked.delete(id);
+    ui.read = null;
+    ui.detailVersion++;
+    ui.listVersion++;
+    ui.list = null;
+    ui.countKey = "";
+    ui.countVersion++;
+    render();
+    await loadMessages();
+    tip(`已从本机删除 ${deleted} 封邮件`);
+  }
   function renderLetters() {
     const el = $("letters");
     if (!el) return;
@@ -823,6 +893,7 @@
     $("mailCount").textContent = "";
     $("mailPages").replaceChildren();
     if (!list || list.error) {
+      if ($("mailSelection")) $("mailSelection").hidden = true;
       el.innerHTML = list
         ? blank("warn", "读取本地邮件失败", list.error, link("重试", "reload"))
         : blank("tray", "正在读取本地邮件", "");
@@ -839,7 +910,7 @@
       ? list.items
           .map((m, i) => {
             const sender = senderInfo(m.sender);
-            return `
+            const row = `
       <button class="mail-row ${!m.readAt ? "fresh" : ""}" data-mail="read:${i}"><span class="mail-dot"></span>
       ${face(sender.name)}<span class="alias-body">
       <span class="line"><span class="sender grow clip">${redact(sender.name)}</span>
@@ -847,13 +918,62 @@
       <span class="subject clip">${
         ui.mask ? "••••••••••••••••" : esc(m.subject || "（无主题）")
       }</span></span></button>`;
+            if (!canDeleteMail()) return row;
+            return `<div class="mail-envelope"><label class="check"><input type="checkbox" data-pick="${esc(m.id)}"
+              aria-label="选择邮件 ${esc(m.subject || "（无主题）")}"></label>${row}
+              ${mini("trash","deleteOne:" + i,"删除邮件「" + esc(m.subject || "（无主题）") + "」")}</div>`;
           })
           .join("")
       : emptyLetters();
+    updateSelection();
+  }
+  function mountOriginal() {
+    const { html, textOnly, remote, images = [] } = ui.read;
+    // 通过图片属性直接引用本地数据，避免大图在收件箱 HTML 中重复转义与拼接。
+    for (const image of images) {
+      const img = $("mailImage" + image.id);
+      if (img && /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|apng|x-icon);base64,/i.test(image.src)) {
+        img.src = image.src;
+      }
+    }
+    const frame = $("mailOriginal");
+    if (!html || textOnly || !frame || !document.createElement) return;
+    try {
+      const resources = images.map(image => ({ ...image, name: ui.read.attachments[image.id]?.name }));
+      frame.srcdoc = window.MailView.render(html, resources, remote);
+    } catch {
+      frame.replaceWith(document.createTextNode(ui.read.body || "无法还原此邮件，请保存原邮件查看。"));
+    }
+  }
+
+  // 邮件详情使用同一时区。原信 Date 含时区，直接解析，无需再手动加八小时。
+  const beijingTime = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+  function messageTimes(receivedAt, originalDate) {
+    const sentAt = originalDate ? Date.parse(originalDate) : NaN;
+    const validReceipt = receivedAt > 0 && Number.isFinite(new Date(receivedAt).getTime());
+    const format = ts => beijingTime.format(ts).replaceAll("/", "-");
+    const received = validReceipt ? format(receivedAt) : "—";
+    const hasDate = Number.isFinite(sentAt);
+    let elapsed = "";
+    // 发件方时钟可能有偏差。时间倒挂、缺失或只是用 Date 代替收件时间时不推算耗时。
+    if (validReceipt && hasDate && receivedAt - sentAt >= 1000) {
+      const seconds = Math.floor((receivedAt - sentAt) / 1000);
+      elapsed = [[Math.floor(seconds / 86400), "天"], [Math.floor(seconds / 3600) % 24, "小时"],
+        [Math.floor(seconds / 60) % 60, "分"], [seconds % 60, "秒"]]
+        .filter(([n]) => n).map(([n, unit]) => n + " " + unit).join(" ");
+    }
+    return `<div class="mail-times muted-t">
+      <div>收件时间　${received} <span>北京时间</span></div>
+      ${hasDate ? `<div>发送时间　<time title="${esc(originalDate)}">${format(sentAt)}</time></div>` : ""}
+      ${elapsed ? `<div title="根据邮件标注的发送时间和收件时间估算">投递耗时　${elapsed}</div>` : ""}
+    </div>`;
   }
   function reader() {
-    const { item: m, body, attachments = [], error, loading } = ui.read;
-    const sender = senderInfo(m.sender);
+    const { item: m, body, html, headers = {}, attachments = [], images = [], error, loading, textOnly, remote } = ui.read;
+    const sender = senderInfo(headers.from || m.sender);
     const unavailable = m.contentState !== "COMPLETE";
     const disabled = unavailable || loading || !!error;
     let content;
@@ -862,24 +982,37 @@
       content = note(`这封邮件有 ${bytes(m.size)}，超出原件保存上限。已保留摘要，请到原邮箱查看正文和附件。`, "warn");
     else if (unavailable) content = note("本地原件不可用。请到原邮箱查看正文和附件。", "warn");
     else if (error) content = note(error, "bad");
-    else content = `<span>${esc(body || "这封邮件没有可显示的纯文本正文。")}</span>`;
-    // 来信与文件名均作为纯文本显示，不渲染 HTML、远程图片或可执行链接。
+    else if (html && !textOnly) {
+      const external = window.MailView.hasExternal(html);
+      content = (external ? `<div class="image-warning line"><div class="grow muted-t">${remote
+        ? "仅本封邮件已允许加载外部图片。" : "已拦截外部图片。加载可能让发件人知道你已阅读。"}</div>
+        ${btn(remote ? "隐藏外部图片" : "加载外部图片", "toggleRemote", "", "secondary compact")}</div>` : "") +
+        `<iframe id="mailOriginal" title="邮件原文" sandbox="" referrerpolicy="no-referrer"></iframe>`;
+    } else content = `<span>${esc(body || "这封邮件没有可显示的纯文本正文。")}</span>`;
+    const thumbnails = new Set(images.map(image => image.id));
     return `<div class="read-nav">${link("返回收件箱", "backInbox", "back")}
-      ${btn("保存原邮件", "saveRaw", "down", "ghost-sm compact", disabled)}</div>
+      <div class="line">${html ? btn(textOnly ? "查看原文" : "纯文本", "toggleText", "", "secondary compact") : ""}
+      ${btn("保存原邮件", "saveRaw", "down", "ghost-sm compact", disabled)}
+      ${canDeleteMail() ? btn("删除邮件", "deleteOpen", "trash", "secondary compact remove", loading) : ""}</div></div>
       <div class="read-content list-scroll" id="mailReader">
         <h2>${esc(m.subject || "（无主题）")}${m.gptRelated ? " " + pill("GPT 相关", "info-b") : ""}</h2>
         <div class="byline line">${face(sender.name)}<div class="grow"><strong>${esc(sender.name)}</strong>
         ${sender.email ? `<span class="muted-t"> &lt;${esc(sender.email)}&gt;</span>` : ""}
-        <div class="muted-t">收件人　${addr(selected().email)}</div></div><span class="muted-t">${fullDate(
-          m.receivedAt
-        )}</span></div>
+        <div class="muted-t">收件人　${headers.to ? esc(headers.to) : addr(selected().email)}</div>
+        ${headers.cc ? `<div class="muted-t">抄送　${esc(headers.cc)}</div>` : ""}
+        ${headers.replyTo ? `<div class="muted-t">回复至　${esc(headers.replyTo)}</div>` : ""}
+        ${messageTimes(m.receivedAt, headers.date)}
+        </div></div>
         <div class="letter-content">${content}</div>
         ${
           unavailable
             ? ""
-            : attachments
+            : (attachments.length ? `<div class="attachment-count">附件（${attachments.length}）</div>` : "") + attachments
                 .map(
-                  (file, i) => `<div class="file"><div class="file-stamp">${ico("clip", 17)}</div>
+                  (file, i) => `<div class="file">${thumbnails.has(file.id)
+                    ? `<button type="button" id="mailZoom${i}" class="attachment-zoom" data-mail="previewImage:${i}" aria-label="展开或收起图片" aria-expanded="false">
+                        <img class="attachment-preview" id="mailImage${i}" loading="lazy" alt="${esc(file.name || "图片")}"></button>`
+                    : `<div class="file-stamp">${ico("clip", 17)}</div>`}
           <div class="grow"><div class="strong text-t">${esc(file.name || "未命名附件")}</div>
           <div class="muted-t">附件 · ${bytes(file.size)}</div></div>${btn(
             "另存为",
@@ -896,6 +1029,7 @@
   async function readMessage(index) {
     const m = ui.list?.items?.[index];
     if (!m || ui.mask) return;
+    ui.picked.clear();
     const current = ui, aliasId = ui.selected;
     const version = ++ui.detailVersion;
     ui.listVersion++;
@@ -906,7 +1040,8 @@
     try {
       const result = await call("detail", { aliasId, messageId: m.id });
       if (version !== ui.detailVersion) return;
-      ui.read = { item: m, body: result.body, attachments: result.attachments || [] };
+      ui.read = { item: m, body: result.body, html: result.html?.trim() ? result.html : "",
+        headers: result.headers, images: result.images, attachments: result.attachments || [] };
       if (writable() && !m.readAt) {
         m.readAt = Date.now();
         ui.countKey = "";
@@ -933,6 +1068,9 @@
   }
 
   function authPill(m, imap = false) {
+    if (!imap && canPull(m))
+      return m.serviceStatus === "READY" ? pill("已登录", "good") :
+        m.serviceStatus === "REAUTH" ? pill("登录已过期", "warn") : pill("未登录", "info-b");
     if (!imap && !supports(m)) return pill("手动添加");
     const status = imap ? m.imapStatus : m.serviceStatus;
     if (imap && m.cursorState === "RANGE_CHANGED") return pill("待确认起点", "warn");
@@ -977,40 +1115,34 @@
                   : "尚未设置定时创建";
                 const auth = supports(m) && m.serviceStatus !== "READY" && enabled(m);
                 const canCreate = enabled(m) && supports(m) && m.serviceStatus === "READY";
-                const sync = cloud
-                  ? btn(
-                      "同步预览",
-                      "sync:" + m.id,
-                      "sync",
-                      "ghost-sm compact",
-                      !canCreate || !ui.data.capabilities.sync || !writable()
-                    )
-                  : "";
                 return `<article class="paper master">
           <div class="line master-line">${badge(logo(m, true), true)}
             <div class="grow"><div class="line"><span class="name clip">${redact(m.label || "未命名主邮箱")}</span>
               <span class="tiny-pill">${direct(m) ? "网易 163" : cloud ? "iCloud" : "QQ"} 主邮箱</span>${enabled(m) ? "" : pill("已停用")}</div>
               <div class="mailid clip">${addr(m.email)}</div></div>
-              ${sync}${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div>
+              ${canPull(m) && num ? link("添加已有地址", "newAlias:" + m.id, "plus", !enabled(m) || !writable()) : ""}
+              ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div>
           ${direct(m) ? directData(m) : `<div class="master-data">
             <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>${authPill(m, true)}</div>
-            <div class="data-cell"><span class="meta">${ico(logo(m), 15)}${service(m)} 别名服务</span>
+            <div class="data-cell"><span class="meta">${ico(logo(m), 15)}${canPull(m) ? "iCloud 登录" : service(m) + " 别名服务"}</span>
               <div class="line">${authPill(m)}${
                 auth ? link("去授权", "service:" + m.id, "", !writable()) : ""
               }</div></div>
             <div class="data-cell"><span class="meta">${ico(
               "at",
               14
-            )}隐私邮箱</span><div class="line"><strong>${num} 个</strong>
+            )}${canPull(m) ? "本机隐私邮箱" : "隐私邮箱"}</span><div class="line"><strong>${num} 个</strong>
               ${
                 num
                   ? link("查看地址", "of:" + m.id, "next")
                   : link("添加地址", "newAlias:" + m.id, "plus", !writable() || !enabled(m))
               }</div></div>
           </div>
-          <div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
+          ${canPull(m) ? `<div class="master-foot cloud-foot"><div class="line">${ico("history", 15)}上次拉取　${
+            m.lastPullAt ? fullDate(m.lastPullAt, "Asia/Shanghai") : "暂无记录"}</div>${cloudActions(m)}</div>` : ""}
+          ${canPull(m) && !plan ? "" : `<div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
             <div class="line">${plan?.lastResult && !ui.mask ? resultPill(plan.lastResult) : ""}
-            ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!canCreate && !plan))}</div></div>`}
+            ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!canCreate && !plan))}</div></div>`}`}
         </article>`;
               })
               .join("")
@@ -1042,8 +1174,14 @@
   function releaseDialog(modal) {
     if (!modal) return;
     clearTimeout(modal.previewTimer);
+    clearTimeout(modal.elapsedTimer);
+    if (modal.pendingPull) {
+      const request = { action: "cancelSync", requestId: modal.pendingPull };
+      window.__TAURI__.core.invoke("mail_command", { request }).catch(() => {});
+      dialog().removeAttribute("aria-busy");
+    }
     if (modal.kind === "job" && modal.job?.totalAddresses > pageSize) releaseJobDetail(modal.id);
-    if (modal.kind === "preview" && !modal.sync && !modal.submitting) discardPreview(modal.result.previewId);
+    if (modal.kind === "preview" && !modal.submitting) discardPreview(modal.result.previewId);
   }
   function closeDialog() {
     if (ui.modal?.kind === "verify163" && ui.modal.jobId && !ui.modal.cancelling)
@@ -1224,17 +1362,21 @@
     if (direct(m)) return manage163(m);
     const blocked = !enabled(m);
     const imap = btn("测试连接", "imap", "sync", "secondary compact", blocked || m.tlsEnabled === false);
-    const action = supports(m)
-      ? btn(m.serviceStatus === "READY" ? "更新授权" : "前往授权", "authorize", "shield", "secondary compact", blocked)
-      : btn("添加地址", "newAlias:" + m.id, "plus", "secondary compact", blocked);
+    const action = canPull(m)
+      ? cloudActions(m)
+      : supports(m)
+        ? btn(m.serviceStatus === "READY" ? "更新授权" : "前往授权", "authorize", "shield", "secondary compact", blocked)
+        : btn("添加地址", "newAlias:" + m.id, "plus", "secondary compact", blocked);
     const info =
       m.tlsEnabled === false
         ? note("导入的配置未使用默认安全连接。保存后将使用 TLS 端口 993，并重置收件授权。", "warn")
         : blocked
           ? note("主邮箱已停用，启用并保存后可验证授权。", "warn")
-          : !supports(m)
-            ? note("当前版本暂不支持该服务的远端创建和同步。可以添加已有转发地址，收件授权独立可用。")
-            : note("两种授权可以单独更新。重新验证不会清空已存邮件。");
+          : canPull(m)
+            ? note("在应用内登录 Apple 账户后可拉取已有隐私地址。收件仍使用单独的应用专用密码。")
+            : !supports(m)
+              ? note("当前版本暂不支持该服务的远端创建和同步。可以添加已有转发地址，收件授权独立可用。")
+              : note("两种授权可以单独更新。重新验证不会清空已存邮件。");
     present(
       { kind: "manage", account: m },
       "管理主邮箱",
@@ -1252,11 +1394,11 @@
           <div class="muted-t">${esc(m.folder || "INBOX")} · ${
             m.tlsEnabled === false ? "待启用 TLS" : "安全连接"
           } · 手动收取</div></div>${imap}</div>
-        <div class="pair"><div class="grow"><div class="line"><strong>${service(m)} 别名服务</strong>${authPill(
+        <div class="pair"><div class="grow"><div class="line"><strong>${canPull(m) ? "iCloud 登录" : service(m) + " 别名服务"}</strong>${authPill(
           m
         )}</div>
           <div class="muted-t">${
-            supports(m) ? "用于创建和管理隐私地址" : "本机登记已有隐私地址"
+            canPull(m) ? "登录后手动拉取地址" : supports(m) ? "用于创建和管理隐私地址" : "本机登记已有隐私地址"
           }</div></div>${action}</div>
        </div>${info}`,
       cancel + primary("保存", "saveMain"),
@@ -1627,8 +1769,10 @@
           : `批量创建 · ${amount} 个`;
     $("mailCreateNote").innerHTML = existing
       ? note(
-          (available ? "" : "当前版本暂不支持此服务的远端创建与同步。") +
-            "仅在本机登记，请确认该地址已转发至所选主邮箱。"
+          (available || canPull(m) ? "" : "请先在 iCloud 创建隐私地址。") +
+            "仅在本机登记，请确认该地址已转发至所选主邮箱。",
+          "info",
+          canPull(m) ? cloudActions(m) : ""
         )
       : m.serviceStatus !== "READY"
         ? note("此主邮箱的别名服务需要授权。", "warn", link("前往授权", "service:" + m.id))
@@ -1723,23 +1867,163 @@
       cancel + primary("选择文件并预览", "preview")
     );
   }
-  async function preview(accountId) {
-    const sync = !!accountId;
-    const result = sync ? await call("syncPreview", { accountId }) : await call("importPreview");
+  function cloudSteps(step) {
+    return `<div class="cloud-steps" aria-label="第 ${step} 步，共 3 步">${["读取清单", "核对地址", "保存结果"]
+      .map((text, i) => `<span class="${i + 1 === step ? "current" : i < step ? "past" : ""}"><i>${
+        i + 1 < step ? ico("ok", 19) : i + 1
+      }</i>${text}</span>`).join("<hr>")}</div>`;
+  }
+  function cloudTarget(m) {
+    const login = m.appleLogin || m.email;
+    return `<div class="line cloud-target">${badge("cloud", true)}<div class="grow">
+      <div class="muted-t">${login === m.email ? "Apple 账户 · 目标主邮箱" : "Apple 账户"}</div>
+      <h3>${addr(login)}</h3>${login !== m.email ? `<div class="muted-t">保存到 ${addr(m.email)}</div>` : ""}
+      </div>${authPill(m)}</div>`;
+  }
+  const cloudLoginLabel = m => ["READY", "REAUTH"].includes(m.serviceStatus) ? "重新登录" : "登录 iCloud";
+  function cloudActions(m) {
+    const ready = m.serviceStatus === "READY";
+    const blocked = !enabled(m) || !writable();
+    return `<div class="line cloud-actions">${
+      btn(cloudLoginLabel(m), "cloudLogin:" + m.id, "shield", ready ? "secondary compact" : "primary compact", blocked)
+    }${btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary compact", blocked || !ready)}</div>`;
+  }
+  function cloudShortcut(accounts) {
+    const options = accounts.filter(m => canPull(m) && enabled(m));
+    if (!options.length) return "";
+    if (options.length === 1) return cloudActions(options[0]);
+    return btn("拉取隐私邮箱", "quickPull", "pull", "secondary cloud-quick", !writable());
+  }
+  function chooseCloud(accountId) {
+    const options = ui.data.accounts.filter(m => canPull(m) && enabled(m));
+    if (!options.length || !writable()) return;
+    const m = options.find(m => m.id === accountId) || options[0];
+    present({ kind: "chooseCloud" }, "选择 iCloud 主邮箱", "cloud",
+      select("目标主邮箱", "mailCloudOwner", options.map(item => [item.id, item.email]), m.id) + cloudTarget(m),
+      cancel + cloudActions(m));
+  }
+  function cloudLogin(m) {
+    if (!canPull(m) || !enabled(m) || !writable()) return;
+    const cn = m.region === "CN" || m.region === "CHINA";
+    const region = (value, title, host, checked) =>
+      `<label><input type="radio" name="cloudRegion" id="mailCloud${value}" ${checked ? "checked" : ""}>
+        <span>${title}<small>${host}</small></span></label>`;
+    present({ kind: "cloudLogin", account: m }, cloudLoginLabel(m) === "重新登录" ? "重新登录 iCloud" : "登录 iCloud", "cloud",
+      cloudTarget(m) +
+      `<div>账户地区<div class="cloud-regions">${region("Global","国际","icloud.com",!cn)}${region("China","中国大陆","icloud.com.cn",cn)}</div></div>` +
+      field("Apple 账户密码", "mailApplePassword", "", 'type="password" maxlength="1024" placeholder="请输入 Apple 账户密码"') +
+      note("登录只在本机加密保存会话，不保存密码。需要更新地址时，请单独点击「拉取隐私邮箱」。"),
+      cancel + btn("登录", "loginIcloud", "shield", "primary"), "medium pull-cloud");
+  }
+  function cloudVerify(modal, result) {
+    modal.kind = "cloudVerify";
+    modal.challenge = result.challengeId;
+    present(modal, "iCloud 双重认证", "shield", cloudTarget(modal.account) +
+      field("受信任设备上的六位验证码", "mailAppleCode", "", 'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"') +
+      note(result.retry ? "验证码无效，请核对后重新输入。" : "验证成功后回到当前邮箱页。密码和验证码不会保存在本机。",
+        result.retry ? "warn" : ""),
+      btn("上一步", "cloudLogin:" + modal.account.id, "back", "ghost") + btn("验证并登录", "loginIcloud", "ok", "primary"),
+      "medium pull-cloud");
+  }
+  async function submitCloudLogin(modal) {
+    const m = owner(modal.account.id);
+    if (!canPull(m) || !enabled(m) || !writable()) return closeDialog();
+    let login;
+    if (modal.kind === "cloudLogin") {
+      const password = $("mailApplePassword").value;
+      if (!password) throw Error("请填写 Apple 账户密码");
+      $("mailApplePassword").value = "";
+      login = { mode: "signIn", password, china: $("mailCloudChina").checked };
+    } else if (modal.kind === "cloudVerify") {
+      const code = $("mailAppleCode").value.trim();
+      if (!/^\d{6}$/.test(code)) throw Error("请输入六位验证码");
+      $("mailAppleCode").value = "";
+      login = { mode: "verify", challengeId: modal.challenge, code };
+    } else return;
+    const requestId = modal.pendingPull ||= crypto.randomUUID();
+    let result;
+    try {
+      result = await call("icloudLogin", { accountId: m.id, requestId, login });
+    } catch (e) {
+      if (e !== stale && ui?.modal === modal && modal.kind === "cloudVerify") cloudLogin(m);
+      throw e;
+    } finally {
+      delete login.password;
+      delete login.code;
+    }
+    if (result.status === "OTP_REQUIRED") return cloudVerify(modal, result);
+    modal.pendingPull = null;
+    if (result.status !== "LOGGED_IN") throw Error("未能保存 iCloud 登录状态，请重新登录。");
+    const current = owner(m.id);
+    if (current) {
+      current.serviceStatus = "READY";
+      current.region = result.region;
+    }
+    closeDialog();
+    render();
+    tip("iCloud 已登录，登录状态已保存在本机。本次未拉取地址。");
+  }
+  function cloudPullError(m, message) {
+    const expired = m.serviceStatus === "REAUTH";
+    present({ kind: "cloudError" }, expired ? "登录已过期" : "未能拉取隐私邮箱", "cloud",
+      cloudTarget(m) + note(expired ? "登录已过期，请重新登录。登录后需手动拉取。" : message, "warn") +
+      (expired ? "" : '<p class="muted-t">已保留登录状态和本机地址，请稍后手动重试。</p>'),
+      btn("关闭", "close", "", "ghost") + (expired
+        ? btn("重新登录", "cloudLogin:" + m.id, "shield", "primary")
+        : btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary")), "medium pull-cloud");
+  }
+  async function pullDialog(m) {
+    if (!canPull(m) || !enabled(m) || !writable() || m.serviceStatus !== "READY" || ui.modal?.pendingPull) return;
+    const requestId = crypto.randomUUID();
+    const modal = { kind: "cloudPull", accountId: m.id, pendingPull: requestId, busy: true };
+    present(modal, "拉取隐私邮箱", "pull", cloudSteps(1) + cloudTarget(m) +
+      `<div class="cloud-status cloud-busy">${ico("sync", 30)}<h3 id="mailCloudStage" role="status">正在验证登录状态</h3>
+        <p class="muted-t" id="mailCloudElapsed">已等待 0 秒</p></div>`,
+      btn("取消拉取", "close", "", "ghost"), "medium pull-cloud");
+    const start = Date.now();
+    function updateElapsed() {
+      if (ui?.modal !== modal) return;
+      $("mailCloudElapsed").textContent = `已等待 ${Math.max(0, Math.floor((Date.now() - start) / 1000))} 秒`;
+      modal.elapsedTimer = setTimeout(updateElapsed, 1000);
+    }
+    modal.elapsedTimer = setTimeout(updateElapsed, 1000);
+    let result;
+    try {
+      result = await call("syncPreview", { accountId: m.id, requestId });
+    } catch (e) {
+      if (e === stale || ui?.modal !== modal) return;
+      result = { status: "LIST_ERROR", message: errorText(e) };
+    }
+    modal.pendingPull = null;
+    const current = owner(m.id);
+    if (result.cancelled || !enabled(current)) {
+      discardPreview(result.previewId);
+      return closeDialog();
+    }
+    if (result.status === "REAUTH") {
+      current.serviceStatus = "REAUTH";
+      render();
+      return cloudPullError(current);
+    }
+    if (result.status === "LIST_ERROR") return cloudPullError(current, result.message);
+    current.lastPullAt = result.lastPullAt;
+    render();
+    previewDialog({ kind: "preview", sync: true, result, accountId: m.id, pageVersion: 0 });
+  }
+  async function preview() {
+    const result = await call("importPreview");
     if (result.cancelled) return;
-    if (result.alreadyImported) return importDone(result, null, false);
+    if (result.alreadyImported) return importDone(result, null);
     const firstEmail = result.firstEmail ?? result.rows.find(r => r.kind === "ACCOUNT" && r.state === "NEW" && !r.deletedAt)?.email;
-    previewDialog({ kind: "preview", sync, result, firstEmail, accountId, pageVersion: 0, requestId: crypto.randomUUID() });
+    previewDialog({ kind: "preview", result, firstEmail, pageVersion: 0, requestId: crypto.randomUUID() });
   }
   async function previewPage(modal, page, filter) {
     if (modal.submitting) return;
     const version = ++modal.pageVersion;
-    const { result, sync } = modal;
-    if (!sync) {
-      const rows = await call("importPage", { previewId: result.previewId, filter, offset: page * pageSize });
-      if (version !== modal.pageVersion || modal.submitting) return;
-      result.rows = rows;
-    }
+    const { result } = modal;
+    const rows = await call("importPage", { previewId: result.previewId, filter, offset: page * pageSize });
+    if (version !== modal.pageVersion || modal.submitting) return;
+    result.rows = rows;
     previewDialog(modal, page, filter);
   }
   function previewDialog(modal, page = 0, filter = "") {
@@ -1747,8 +2031,33 @@
     modal.filter = filter;
     const n = result.added;
     const rowCount = result.rowCount ?? result.rows.length;
-    const totals = { NEW: n, DUPLICATE: result.duplicates, CONFLICT: result.conflicts, INVALID: result.invalid };
-    const rows = sync ? pageItems(filter ? result.rows.filter(r => r.state === filter) : result.rows, page) : result.rows;
+    const totals = { NEW: n, DUPLICATE: result.duplicates, CONFLICT: result.conflicts,
+      APPLE_RELAY: result.appleRelay ?? 0, INVALID: result.invalid };
+    const rows = result.rows;
+    if (sync) {
+      const labels = { NEW: "可新增", DUPLICATE: "已存在", CONFLICT: "冲突",
+        ...(totals.APPLE_RELAY ? { APPLE_RELAY: "Apple 登录专用" } : {}), INVALID: "无效" };
+      const filters = Object.entries({ "": "全部", ...labels }).map(([key, title]) =>
+        `<button type="button" data-mail="cloudFilter:${key}" aria-pressed="${key === filter}">${title} ${key ? totals[key] : rowCount}</button>`
+      ).join("");
+      const mailboxes = rows.map(r => `<div class="line deletion-row"><div class="grow">
+        <strong>${addr(r.email)}</strong><div class="muted-t">${esc([r.label, r.addressState === "DISABLED" ? "已停用" : "",
+          r.state !== "NEW" ? r.message : ""].filter(Boolean).join(" · ") || "隐私邮箱")}</div></div>
+        ${pill(labels[r.state], ({ NEW: "good", CONFLICT: "warn", APPLE_RELAY: "info-b", INVALID: "bad" })[r.state])}</div>`).join("");
+      const m = owner(accountId);
+      return present(modal, "核对 iCloud 隐私邮箱", "pull",
+        cloudSteps(2) + `<div class="line">${badge("cloud")}<div class="grow"><h3>${addr(m?.email)}</h3>
+        <p class="muted-t">已登录 · ${m?.region === "CN" ? "icloud.com.cn" : "icloud.com"} · ${rowCount} 个地址</p></div></div>
+        <div class="cloud-filter line">${filters}</div>
+        <div class="mail-deletion-list cloud-list" tabindex="0">${mailboxes || '<div class="deletion-row muted-t">没有符合条件的地址。</div>'}</div>` +
+        pager("previewPage", page, filter ? totals[filter] : rowCount) +
+        (n ? check(`已核对 Apple 账户和目标主邮箱，同意保存全部 ${n} 个新地址。`, "mailConfirm", modal.confirmed)
+          : note(rowCount ? "没有可新增的地址，本机记录保持不变。" : "此 Apple 账户暂时没有隐私邮箱。本机记录保持不变。")),
+        n ? cancel + btn(`保存 ${n} 个新地址`, "applyPreview", "down", "primary", !modal.confirmed) : done,
+        "large cloud-review", totals.APPLE_RELAY
+          ? `<span class="muted-t">跳过 ${totals.APPLE_RELAY} 个 Apple 登录专用地址</span>`
+          : '<span class="muted-t">只新增，不覆盖或删除</span>');
+    }
     const controls =
       rowCount > pageSize
         ? `<div class="line spread">
@@ -1760,6 +2069,7 @@
           ["NEW", "可新增"],
           ["DUPLICATE", "重复"],
           ["CONFLICT", "冲突"],
+          ...(totals.APPLE_RELAY ? [["APPLE_RELAY", "Apple 登录专用"]] : []),
           ["INVALID", "无效"],
         ],
         filter
@@ -1767,7 +2077,7 @@
       ${pager("previewPage", page, totals[filter] ?? rowCount)}</div>`
         : "";
     const statePill = s =>
-      s === "NEW"
+      s === "APPLE_RELAY" ? pill("Apple 登录专用", "info-b") : s === "NEW"
         ? pill("新增", "good")
         : s === "DUPLICATE"
           ? pill("跳过重复")
@@ -1778,9 +2088,8 @@
               : pill("待核对", "warn");
     present(
       modal,
-      sync ? "同步 iCloud 隐私地址" : "核对导入资料",
-      sync ? "sync" : "upload",
-      (sync ? `<p>${addr(owner(accountId)?.email)}　·　仅保存新增地址</p>` : "") +
+      "核对导入资料",
+      "upload",
         stats([
           ["可新增", n],
           ["重复", result.duplicates],
@@ -1801,12 +2110,11 @@
             statePill(r.state) + `<small>${esc(r.message)}</small>`,
           ])
         ) +
-        (sync ? note("远端未找到的地址不会自动删除。已有标签、归属与启停状态全部保留。") : "") +
         (n
-          ? check(`仅${sync ? "保存" : "导入"}全部 ${n} 条无冲突的新资料，保留本机已有归属`, "mailConfirm")
+          ? check(`仅导入全部 ${n} 条无冲突的新资料，保留本机已有归属`, "mailConfirm")
           : note("没有可新增的资料，本机记录保持不变。")),
-      (sync ? cancel : btn("上一步", "import", "", "ghost")) +
-        (n ? primary(sync ? "保存新增地址" : `确认导入 ${n} 条`, "applyPreview", true) : done),
+      btn("上一步", "import", "", "ghost") +
+        (n ? primary(`确认导入 ${n} 条`, "applyPreview", true) : done),
       "large"
     );
   }
@@ -1824,20 +2132,30 @@
       }
       throw e;
     }
+    if (sync) {
+      const { accountId } = ui.modal;
+      const m = owner(accountId);
+      present({ kind: "cloudDone", accountId, aliasId: summary.firstAliasId }, "拉取 iCloud 隐私邮箱", "pull", cloudSteps(3) +
+        `<div class="cloud-status">${ico("ok", 38)}<h3>已新增 ${summary.added} 个隐私邮箱</h3>
+          <p>保存至 ${addr(m?.email)}</p></div>` +
+        stats([["跳过重复", summary.duplicates], ["跳过冲突", summary.conflicts], ["无效地址", summary.invalid]]) +
+        note((summary.appleRelay ? `已跳过 ${summary.appleRelay} 个 Apple 登录专用地址。` : "") +
+          "已保留原有标签、归属与启停状态。"), btn("完成", "close", "", "ghost") +
+          btn("查看新增地址", "showCloudAliases", "tray", "primary"), "medium");
+      return refresh(false);
+    }
     ui.tab = "masters";
-    importDone(summary, firstEmail, sync);
+    importDone(summary, firstEmail);
     await refresh(false);
   }
-  function importDone(summary, firstEmail, sync) {
+  function importDone(summary, firstEmail) {
     const { added, duplicates = 0, invalid = 0, conflicts = 0, alreadyImported } = summary;
     const info = alreadyImported
       ? "此资料包已经导入过，以下为原批次结果。本次没有重复写入。"
-      : sync
-        ? "已保存新增地址，保留本机所有已有资料。"
-        : "资料已保存在本机。请验证收件授权并按需重新设置定时创建。";
+      : "资料已保存在本机。请验证收件授权并按需重新设置定时创建。";
     present(
       { kind: "importDone", email: firstEmail },
-      alreadyImported ? "此资料包已导入" : sync ? "同步完成" : "邮箱资料已导入",
+      alreadyImported ? "此资料包已导入" : "邮箱资料已导入",
       "ok",
       stats([
         ["已新增", added],
@@ -1853,6 +2171,18 @@
 
   // 时间预览与保存共用后端的 Cron 解释器，前端只负责简单模式和字段之间的转换。
   const weekDays = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+  function timeFields(time) {
+    const [hour, minute] = time.split(":");
+    const part = (id, label, size, current) =>
+      `<select id="${id}" aria-label="${label}">${Array.from({ length: size }, (_, i) => {
+        const value = String(i).padStart(2, "0");
+        return `<option value="${value}"${value === current ? " selected" : ""}>${value}</option>`;
+      }).join("")}</select>`;
+    return `<div class="field" id="mailTimeField" role="group" aria-label="执行时间">执行时间
+      <div class="schedule-clock">${ico("clock", 16)}
+        ${part("mailHour", "小时", 24, hour)}<span aria-hidden="true">:</span>${part("mailMinute", "分钟", 60, minute)}
+      </div></div>`;
+  }
   function scheduleFields(cron = "0 0 9 * * *") {
     const match = /^0 (\d{1,2}) (\d{1,2}) \* \* (\*|SUN|MON|TUE|WED|THU|FRI|SAT)$/.exec(cron);
     if (!match) return { frequency: "advanced", time: "09:00" };
@@ -1888,17 +2218,17 @@
         ${toggle(running ? "已启用" : "已暂停", "mailPlanSwitch", running)}</div>
       <div id="mailScheduleFields" class="stack">
         <div class="fields">${select("重复频率", "mailFrequency", frequencies, frequency)}
-          <div id="mailTimeField">${field("执行时间", "mailWhen", time, 'type="time" step="60"')}</div></div>
+          ${timeFields(time)}
         <div id="mailAdvanced">${field(
           "Cron 表达式 · 六段",
           "mailCron",
           p?.cron || "0 0 9 * * *",
           'maxlength="120"'
-        )}</div>
+        )}</div></div>
         <div class="fields">${select("计划时区", "mailZone", zones, zone)}
           ${field("每次创建数量", "mailPlanCount", p?.count || 1, 'type="number" min="1" max="100"')}</div>
         <div class="stack"><div class="line spread"><h3>接下来三次执行</h3><span class="muted-t">按计划时区显示</span></div>
-          <div id="mailTimes" aria-live="polite"></div></div>
+          <div id="mailTimes" aria-live="polite">正在计算…</div></div>
       </div><div id="mailPlanInfo"></div>`,
       cancel + primary("保存计划", "saveSchedule", true),
       "medium",
@@ -1913,7 +2243,8 @@
     if (!on && p)
       return { accountId: m.id, revision: p.revision, enabled: false, cron: p.cron, zone: p.zone, count: p.count };
     const freq = $("mailFrequency").value;
-    const [hour, minute] = $("mailWhen").value.split(":");
+    const hour = $("mailHour").value;
+    const minute = $("mailMinute").value;
     const cron = freq === "advanced" ? $("mailCron").value.trim() : `0 ${Number(minute)} ${Number(hour)} * * ${freq}`;
     return {
       accountId: m.id,
@@ -1943,7 +2274,7 @@
       if (save.disabled) $("mailPlanInfo").innerHTML = note("新计划需启用后才能保存。");
       return;
     }
-    $("mailTimes").textContent = "正在计算…";
+    $("mailTimes").setAttribute("aria-busy", "true");
     modal.previewTimer = setTimeout(async () => {
       try {
         const { cron, zone } = readSchedule();
@@ -1969,6 +2300,8 @@
       } catch (e) {
         if (e === stale || ui?.modal !== modal || sequence !== modal.sequence) return;
         $("mailTimes").innerHTML = note(errorText(e), "bad");
+      } finally {
+        if (ui?.modal === modal && sequence === modal.sequence) $("mailTimes").removeAttribute("aria-busy");
       }
     }, delay);
   }
@@ -2146,6 +2479,7 @@
     if (previous !== ui.selected || !ui.list) loadMessages();
   }
   function searchMessages(offset = 0, delay = 0) {
+    ui.picked.clear();
     ui.offset = offset;
     ui.list = null;
     ui.listVersion++;
@@ -2170,25 +2504,44 @@
       searchMessages();
     }
     if (id === "mailCountInput") updateAliasForm();
-    if (["mailWhen", "mailPlanCount", "mailCron"].includes(id)) updateSchedule(180);
+    if (["mailPlanCount", "mailCron"].includes(id)) updateSchedule(180);
   }
   function change(e) {
     const { id, name, value, checked } = e.target;
+    if (canDeleteMail() && (id === "mailPickAll" || e.target.hasAttribute("data-pick"))) {
+      const ids = id === "mailPickAll" ? (ui.list?.items || []).map(m => m.id) : [e.target.dataset.pick];
+      for (const key of ids) checked ? ui.picked.add(key) : ui.picked.delete(key);
+      updateSelection();
+      if (id === "mailPickAll") $("mailPickAll").focus?.({ preventScroll: true });
+      return;
+    }
     if (name === "mailProvider") switchProvider(value);
     if (id === "mailSelectAll") updateBulk(checked);
     if (e.target.hasAttribute("data-bulk")) updateBulk();
     if (id === "mailOwner" && ui.modal.kind === "newAlias") updateAliasForm();
+    if (id === "mailCloudOwner" && ui.modal?.kind === "chooseCloud") chooseCloud(value);
     if (id === "mailActive" && ui.modal.kind === "editAlias")
       e.target.previousElementSibling.textContent = checked ? "已启用" : "已停用";
-    if (id === "mailConfirm") dialog().querySelector('[data-mail="applyPreview"]').disabled = !checked;
+    if (id === "mailConfirm") {
+      ui.modal.confirmed = checked;
+      dialog().querySelector('[data-mail="applyPreview"]').disabled = !checked;
+    }
     if (id === "mailPreviewFilter") previewPage(ui.modal, 0, value).catch(fail);
-    if (["mailPlanSwitch", "mailFrequency", "mailZone"].includes(id)) updateSchedule();
+    if (["mailPlanSwitch", "mailFrequency", "mailZone", "mailHour", "mailMinute"].includes(id)) updateSchedule();
   }
   function keydown(e) {
     if (e.isComposing) return;
     if (e.key === "Escape" && !dialog().open) {
+      if (ui.picked.size) {
+        ui.picked.clear();
+        return updateSelection();
+      }
       if (ui.read) backInbox();
       else if (ui.single && ui.detail && !e.target.matches("input")) dispatch("aliases");
+    }
+    if (e.key === "Enter" && ["mailApplePassword", "mailAppleCode"].includes(e.target.id)) {
+      e.preventDefault();
+      if (!e.repeat) dialog().querySelector('[data-mail="loginIcloud"]').click();
     }
     if (e.key === "Enter" && e.target.id === "mailSecret") {
       // 提交后焦点会转到验证弹窗，阻止本次回车再次触发新弹窗的取消按钮。
@@ -2271,10 +2624,35 @@
         return searchMessages(Math.max(0, ui.offset - pageSize));
       case "read":
         return readMessage(Number(param));
+      case "deletePicked":
+        return deleteDialog((ui.list?.items || []).filter(m => ui.picked.has(m.id)));
+      case "deleteOne":
+        return deleteDialog([ui.list?.items?.[Number(param)]].filter(Boolean));
+      case "deleteOpen":
+        return deleteDialog(ui.read && !ui.read.loading ? [ui.read.item] : []);
+      case "clearPicked":
+        ui.picked.clear();
+        return updateSelection();
+      case "confirmMailDelete":
+        return deleteSelected(modal);
       case "backInbox":
         return backInbox();
+      case "toggleText":
+      case "toggleRemote": {
+        if (!ui.read?.html || ui.mask) return;
+        const field = action === "toggleText" ? "textOnly" : "remote";
+        ui.read[field] = !ui.read[field];
+        ui.read.single = undefined;
+        return render();
+      }
       case "saveRaw":
         return savePart();
+      case "previewImage": {
+        if (!ui.read || ui.mask) return;
+        const button = $("mailZoom" + param);
+        if (button) button.setAttribute("aria-expanded", String(button.getAttribute("aria-expanded") !== "true"));
+        return;
+      }
       case "savePart":
         return savePart(Number(param));
       case "copy": {
@@ -2420,7 +2798,28 @@
       case "previewPage":
         return previewPage(modal, Number(param), modal.filter);
       case "sync":
-        return preview(param);
+        return pullDialog(owner(param));
+      case "quickPull":
+        return chooseCloud(selected()?.accountId);
+      case "cloudLogin":
+        return cloudLogin(owner(param));
+      case "cloudFilter":
+        return previewPage(modal, 0, param);
+      case "showCloudAliases": {
+        if (modal.kind !== "cloudDone") return;
+        if (!ui.aliases.has(modal.aliasId)) await refresh(false);
+        if (ui?.modal !== modal) return;
+        closeDialog();
+        ui.tab = "inbox";
+        ui.filters = { ...filterDefaults(), owner: modal.accountId };
+        choose(modal.aliasId);
+        reconcile();
+        ui.detail = false;
+        render();
+        return loadMessages();
+      }
+      case "loginIcloud":
+        return submitCloudLogin(modal);
       case "applyPreview":
         return applyPreview();
       case "configureImport": {
@@ -2431,7 +2830,11 @@
   }
   async function clicked(e) {
     const button = e.target.closest("[data-mail]");
-    if (!button || button.disabled || ui.modal?.busy) return;
+    if (!button || button.disabled) return;
+    if (ui.modal?.busy) {
+      if (ui.modal.pendingPull && button.dataset.mail === "close") closeDialog();
+      return;
+    }
     const [action, param] = button.dataset.mail.split(":");
     if (ui.modal?.kind === "verify163" && action !== "close") return;
     if (
@@ -2461,7 +2864,7 @@
     // 只读翻页仅禁用被点击的按钮，保留关闭弹窗与返回任务列表的操作。
     const modal = action === "jobPage" ? null : ui.modal,
       current = ui;
-    const form = modal && ["saveMain", "verify"].includes(action) && dialog().querySelector(".dialog-main");
+    const form = modal && ["saveMain", "verify", "loginIcloud"].includes(action) && dialog().querySelector(".dialog-main");
     let waiting;
     if (modal) {
       modal.busy = true;
@@ -2475,6 +2878,8 @@
             verify: "正在验证授权…",
             resetCursor: "正在核对新的收件起点…",
             preview: "请选择资料包，正在等待预览…",
+            loginIcloud: "正在验证 Apple 账户…",
+            confirmMailDelete: "正在删除本机邮件…",
             applyPreview: "正在保存本机资料…",
           };
           $("mailError").innerHTML = note(status[action] || "正在处理，请稍候…");
@@ -2492,7 +2897,7 @@
       if (current === ui && modal) {
         modal.busy = false;
         if (form) form.inert = false;
-        dialog().removeAttribute("aria-busy");
+        if (modal === ui.modal || !ui.modal?.busy) dialog().removeAttribute("aria-busy");
         if (modal === ui.modal && $("mailError").querySelector(".note:not(.bad,.warn,.good)"))
           $("mailError").replaceChildren();
       }
