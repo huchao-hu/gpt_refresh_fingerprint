@@ -467,9 +467,10 @@ fn large_mailbox() {
                 assert_eq!(row["id"], format!("m-{:06}", 50 - index));
             }
             for (index, sql) in [
-                ("alias_time","SELECT id FROM mail_message WHERE alias_id=? ORDER BY received_at DESC,id DESC LIMIT 50"),
-                ("alias_unread","SELECT count(*) FROM mail_message WHERE alias_id=? AND read_at=0"),
-                ("gpt_time","SELECT id FROM mail_message INDEXED BY gpt_time WHERE alias_id=? AND gpt_related=1 AND read_at=0 ORDER BY received_at DESC,id DESC LIMIT 50")
+                ("display_time","SELECT id FROM mail_message WHERE display_alias_id=? AND merged_into IS NULL ORDER BY received_at DESC,id DESC LIMIT 50"),
+                ("display_time","SELECT id,uid,has_attachment,merged_into IS NULL FROM mail_message WHERE display_alias_id=? ORDER BY received_at DESC,id DESC"),
+                ("display_unread","SELECT count(*) FROM mail_message WHERE display_alias_id=? AND merged_into IS NULL AND read_at=0"),
+                ("display_gpt","SELECT id FROM mail_message INDEXED BY display_gpt WHERE display_alias_id=? AND merged_into IS NULL AND gpt_related=1 AND read_at=0 ORDER BY received_at DESC,id DESC LIMIT 50")
             ] {
                 let plan:String=m.db().unwrap().query_row(&format!("EXPLAIN QUERY PLAN {sql}"),["box-00000001"],|r|r.get(3)).unwrap();
                 println!("query plan={plan}");

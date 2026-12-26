@@ -43,14 +43,14 @@
           <span class="nav-label">账号房卡柜</span>
           <span class="nav-badge" id="badgeAccounts">0</span>
         </button>
-        <button class="nav-item" data-tab="mail">
-          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3.8" width="16" height="12.4" rx="2.4"/><path d="m3 5.8 6 4.4q1 .7 2 0l6-4.4"/></svg>
-          <span class="nav-label">邮箱管理</span>
-        </button>
         <button class="nav-item" data-tab="retired">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M4.5 6H15.5M8 6V4.5C8 4 8.4 3.6 8.9 3.6H11.1C11.6 3.6 12 4 12 4.5V6M6 6L6.7 15.2C6.8 15.9 7.3 16.4 8 16.4H12C12.7 16.4 13.2 15.9 13.3 15.2L14 6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           <span class="nav-label">作废档案库</span>
           <span class="nav-badge muted" id="badgeRetired">0</span>
+        </button>
+        <button class="nav-item" data-tab="mail">
+          <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3.8" width="16" height="12.4" rx="2.4"/><path d="m3 5.8 6 4.4q1 .7 2 0l6-4.4"/></svg>
+          <span class="nav-label">邮箱管理</span>
         </button>
         <button class="nav-item" data-tab="logs">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none"><path d="M4 5.5H16M4 10H13M4 14.5H10.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
@@ -255,7 +255,6 @@
           <div class="accounts-container grid" id="accountsContainer"></div>
         </section>
 
-        <section class="tab-panel" id="panel-mail" aria-label="邮箱管理"></section>
         <!-- 3. 作废档案库 -->
         <section class="tab-panel" id="panel-retired">
           <div class="panel-toolbar">
@@ -273,7 +272,10 @@
           <div class="accounts-container grid" id="retiredContainer"></div>
         </section>
 
-        <!-- 4. 实时审计日志 -->
+        <!-- 4. 邮箱管理 -->
+        <section class="tab-panel" id="panel-mail" aria-label="邮箱管理"></section>
+
+        <!-- 5. 实时审计日志 -->
         <section class="tab-panel" id="panel-logs">
           <div class="surface-card log-card">
             <div class="card-header">

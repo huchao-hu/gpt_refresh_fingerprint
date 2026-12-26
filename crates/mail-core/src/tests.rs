@@ -6,6 +6,7 @@ use serde_json::json;
 pub struct NoFiles;
 mod icloud_direct;
 mod privacy;
+mod routing;
 
 #[test]
 fn local_delete_is_atomic_scoped_and_preserves_cursor_and_other_mail() {
@@ -445,7 +446,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        9
+        10
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -475,7 +476,7 @@ fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        9
+        10
     );
     assert_eq!(
         db.query_row(
@@ -507,7 +508,7 @@ fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        9
+        10
     );
     assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
@@ -632,9 +633,12 @@ fn no_cross_provider_remote_requests() {
 }
 
 fn preview_fixture(m: &Mailbox, account: &Value, data: &Value) -> crate::Result<Value> {
-    m.with_cloud(account.as_str().unwrap(), &id(), false, |target, key, _| {
-        m.cloud_preview(target, key, serde_json::to_vec(data).unwrap())
-    })
+    m.with_cloud(
+        account.as_str().unwrap(),
+        &id(),
+        crate::api::CloudRequest::Pull,
+        |target, key, _| m.cloud_preview(target, key, serde_json::to_vec(data).unwrap()),
+    )
 }
 
 #[test]
@@ -715,7 +719,7 @@ fn icloud_wait_can_cancel_without_holding_database_or_preview_lock() {
         .clone();
     let request = id();
     let before = snapshot(&m);
-    m.with_cloud(account.as_str().unwrap(), &request, false, |target,key,stopped| {
+    m.with_cloud(account.as_str().unwrap(), &request, crate::api::CloudRequest::Pull, |target,key,stopped| {
         assert!(m.db.try_lock().is_ok() && m.preview.try_lock().is_ok());
         for cmd in [
             json!({"action":"syncPreview","accountId":account,"requestId":id()}),
@@ -1365,7 +1369,7 @@ fn v4_upgrade_keeps_auth_and_direct_mail_then_deletes_only_the_selected_copy() {
 }
 
 #[test]
-fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
+fn icloud_upgrade_v5_preserves_session_region_and_imap() {
     let (dir, m, _, _) = setup();
     let a = call(
         &m,
@@ -1378,6 +1382,7 @@ fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
     ready(&m, &a, "IMAP");
     drop(m);
     let mut db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
+    routing::strip_routes(&db);
     db.execute_batch(
         "DROP TRIGGER qq_delivery_address;
         DROP TRIGGER icloud_delivery_address;
@@ -1394,11 +1399,12 @@ fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
         "SELECT protected_value FROM mail_auth WHERE account_id=? AND channel='SERVICE' AND verified_at=100",
         [&a], |r| r.get::<_,Vec<u8>>(0)).unwrap()
     };
-    assert!(!saved(&db).is_empty());
+    let protected = saved(&db);
+    assert!(!protected.is_empty());
     assert!(storage::init(&mut db, true).is_err());
     drop(db);
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
-    assert!(saved(&m.db().unwrap()).is_empty());
+    assert_eq!(saved(&m.db().unwrap()), protected);
     let data = snapshot(&m);
     let account = data["accounts"]
         .as_array()
@@ -1406,14 +1412,14 @@ fn icloud_upgrade_v5_requires_fresh_login_but_preserves_region_and_imap() {
         .iter()
         .find(|item| item["id"] == a)
         .unwrap();
-    assert_eq!(account["serviceStatus"], "REAUTH");
+    assert_eq!(account["serviceStatus"], "READY");
     assert_eq!(account["imapStatus"], "READY");
     assert_eq!(account["region"], "CN");
     assert_eq!(account["lastPullAt"], 0);
 }
 
 #[test]
-fn icloud_v7_upgrade_only_retires_legacy_login_and_preserves_750_aliases() {
+fn icloud_v7_upgrade_preserves_login_plan_and_750_aliases() {
     let (dir, m, duck, _) = setup();
     let cloud = call(
         &m,
@@ -1442,18 +1448,18 @@ fn icloud_v7_upgrade_only_retires_legacy_login_and_preserves_750_aliases() {
         &m,
         json!({"action":"saveSchedule","accountId":account,"cron":"0 0 9 * * *","zone":"Asia/Shanghai","enabled":true,"count":1,"revision":0}),
     );
-    let mut expected = snapshot(&m);
+    let expected = snapshot(&m);
     let card = expected["accounts"]
-        .as_array_mut()
+        .as_array()
         .unwrap()
-        .iter_mut()
+        .iter()
         .find(|m| m["id"] == cloud)
         .unwrap();
     assert!(card["lastPullAt"].as_i64().unwrap() > 0);
-    card["serviceStatus"] = json!("REAUTH");
-    card.as_object_mut().unwrap().remove("cloudExpiresAt");
+    assert_eq!(card["serviceStatus"], "READY");
     drop(m);
     let db = Connection::open(dir.path().join("mail.sqlite3")).unwrap();
+    routing::strip_routes(&db);
     db.execute_batch(
         "DROP TRIGGER icloud_delivery_address;
          DELETE FROM mail_alias WHERE id=account_id AND service='ICLOUD';
@@ -1465,12 +1471,19 @@ fn icloud_v7_upgrade_only_retires_legacy_login_and_preserves_750_aliases() {
     drop(db);
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
     assert_eq!(snapshot(&m), expected);
-    // 升级登录后再次启动，不得再清理一次。
-    ready(&m, account, "SERVICE");
-    let logged_in = snapshot(&m);
+    assert!(m
+        .db()
+        .unwrap()
+        .prepare(
+            "SELECT 1 FROM mail_auth WHERE account_id=? AND channel='SERVICE'
+             AND icloud_login_at=0 AND icloud_renew_at=0 AND length(protected_value)>0"
+        )
+        .unwrap()
+        .exists([account])
+        .unwrap());
     drop(m);
     let reopened = Mailbox::open(dir.path(), true, |_| {}).unwrap();
-    assert_eq!(snapshot(&reopened), logged_in);
+    assert_eq!(snapshot(&reopened), expected);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 
 mod archive;
 mod delivery;
+mod rearchive;
 use delivery::{Address, AddressBook, Delivery};
 #[cfg(all(test, windows))]
 mod bench;
@@ -43,6 +44,19 @@ impl Settings {
     fn icloud(&self) -> bool {
         self.host == "imap.mail.me.com"
     }
+}
+pub(crate) fn check_route_target(db: &Connection, account: &str) -> Result<()> {
+    let cfg = settings(db, account)?;
+    if cfg.icloud() {
+        storage::icloud_direct_key(db, account, &cfg.login)?;
+    }
+    if !db
+        .prepare_cached("SELECT 1 FROM mail_alias WHERE id=? AND id=account_id")?
+        .exists([account])?
+    {
+        return Err("该主邮箱没有可用的直收地址".into());
+    }
+    Ok(())
 }
 fn settings(db: &Connection, account: &str) -> Result<Settings> {
     let service = storage::active(db, account)?;
@@ -507,8 +521,7 @@ impl Mailbox {
         if missing.clone().next().is_some() {
             let db = self.db()?;
             let mut query = db.prepare_cached(
-                "SELECT d.id,d.state,d.deleted_at FROM mail_address d JOIN mail_alias a ON a.id=d.id
-                 WHERE d.email_key=? AND a.account_id=? AND a.id<>a.account_id",
+                "SELECT id,state,deleted_at FROM mail_route_members WHERE email_key=? AND target_id=? AND id<>account_id",
             )?;
             let mut updates = Vec::new();
             let mut unknown = false;
@@ -528,7 +541,8 @@ impl Mailbox {
             if unknown {
                 pending = db.prepare_cached(
                     "SELECT 1 FROM mail_job j JOIN mail_job_item i ON i.job_id=j.id
-                     WHERE j.account_id=? AND j.kind='CREATE_ALIAS' AND j.state='RUNNING' AND i.state IN ('SENDING','UNKNOWN') LIMIT 1")?
+                     JOIN mail_receive_route r ON r.source_id=j.account_id AND r.active=1
+                     WHERE r.target_id=? AND j.kind='CREATE_ALIAS' AND j.state='RUNNING' AND i.state IN ('SENDING','UNKNOWN') LIMIT 1")?
                     .exists([account])?;
             }
         }
@@ -614,12 +628,23 @@ impl Mailbox {
                     return Ok(());
                 }
                 if let Some(m) = mail {
+                    if let Ok(Delivery::Child(alias)) = &target {
+                        archive::index_legacy(self, alias, a, &m)?;
+                    }
                     let mut db = self.db()?;
                     if stopped() {
                         return Ok(());
                     }
                     let tx = db.transaction()?;
-                    let delivery = target?;
+                    let mut delivery = target?;
+                    if aliases.revision != crate::routing::epoch(&tx)? {
+                        *aliases = Arc::new(AddressBook::load(&tx, a, cfg)?);
+                        let fresh = aliases.destination(cfg, a, &m);
+                        if delivery.alias(a).is_none() && fresh.alias(a).is_some() {
+                            return Err("地址状态已更新，已保留进度，请继续收件".into());
+                        }
+                        delivery = fresh;
+                    }
                     let alias = delivery.alias(a);
                     let stored = if let Some(alias) = alias {
                         Archive {
@@ -693,30 +718,84 @@ impl Mailbox {
     }
 
     fn raw(&self, alias: &str, message: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let protected: Vec<u8> = self.read(|db| {
-            db.query_row(
+        let protected = self.read(|db| {
+            Ok(db.prepare_cached(
                 "SELECT c.protected_mime FROM mail_content c JOIN mail_message m ON m.id=c.message_id
-                 WHERE m.id=? AND m.alias_id=? AND c.format_version=1",
-                params![message,alias], |r| r.get(0),
-            ).optional()?.ok_or_else(|| "此邮件没有可用的本机原件，请在原邮箱查看".into())
+                 WHERE m.id=? AND m.display_alias_id=? AND m.merged_into IS NULL AND c.format_version=1")?
+                .query_row(params![message,alias], |r| r.get::<_,Vec<u8>>(0)).optional()?)
         })?;
-        vault::open(&protected, message)
+        if let Some(bytes) = protected {
+            if let Ok(raw) = vault::open(&bytes, message) {
+                return Ok(raw);
+            }
+        }
+        // 仅在主件不可用时逐份读取同组投递。每份都以自己的标识解密，再核对完整内容。
+        let mut after = 0i64;
+        loop {
+            let candidate = self.read(|db| {
+                Ok(db.prepare_cached(
+                    "SELECT d.rowid,d.id,d.delivery_digest,c.protected_mime
+                     FROM mail_message m JOIN mail_message d ON d.merged_into=m.id
+                     JOIN mail_content c ON c.message_id=d.id AND c.format_version=1
+                     WHERE m.id=?1 AND m.display_alias_id=?2 AND m.merged_into IS NULL
+                     AND d.display_alias_id=?2 AND m.delivery_digest=d.delivery_digest AND d.rowid>?3
+                     ORDER BY d.rowid LIMIT 1")?
+                    .query_row(params![message,alias,after],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,
+                        r.get::<_,Vec<u8>>(2)?,r.get::<_,Vec<u8>>(3)?))).optional()?)
+            })?;
+            let Some((row, id, digest, bytes)) = candidate else {
+                return Err("此邮件没有可用的本机原件，请在原邮箱查看".into());
+            };
+            after = row;
+            if let Ok(raw) = vault::open(&bytes, &id) {
+                if archive::delivery_digest(&raw).as_slice() == digest {
+                    return Ok(raw);
+                }
+            }
+        }
     }
     pub(crate) fn detail(&self, alias: &str, message: &str) -> Result<Value> {
         let (complete, unread, summary_date): (bool, bool, Option<String>) = self.read(|db| {
             Ok(db.query_row(
-                "SELECT content_state='COMPLETE',read_at=0,summary_date FROM mail_message WHERE id=?1 AND alias_id=?2",
+                "SELECT content_state='COMPLETE',read_at=0,summary_date FROM mail_message WHERE id=?1 AND display_alias_id=?2 AND merged_into IS NULL",
                 params![message, alias], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )?)
         })?;
-        let value = if complete {
+        let mut value = if complete {
             imap::detail(&self.raw(alias, message)?)?
         } else {
             json!({"body":"","attachments":[],"headers":{"date":summary_date}})
         };
-        if !self.read_only && unread {
-            self.db()?.execute("UPDATE mail_message SET read_at=?3,updated_at=?3 WHERE id=?1 AND alias_id=?2 AND read_at=0",params![message,alias,now()])?;
-        }
+        // 解析大原件时可能恰逢后台重新归档。提交已读和返回来源前在同一事务核对展示归属。
+        let finish = |db: &Connection| -> Result<Value> {
+            let tx = db.unchecked_transaction()?;
+            if !self.read_only && unread {
+                tx.prepare_cached("UPDATE mail_message SET read_at=?3,updated_at=?3 WHERE id=?1 AND display_alias_id=?2 AND merged_into IS NULL AND read_at=0")?
+                    .execute(params![message,alias,now()])?;
+            }
+            let mut q = tx.prepare_cached(
+                "SELECT account_id,received_at,receipt_login FROM mail_message
+                 WHERE ((id=?1 AND merged_into IS NULL) OR merged_into=?1) AND display_alias_id=?2
+                 ORDER BY id<>?1,received_at",
+            )?;
+            let rows = q
+                .query_map(params![message, alias], |r| {
+                    Ok(json!({"accountId":r.get::<_,String>(0)?,
+                "receivedAt":r.get::<_,i64>(1)?,"address":r.get::<_,Option<String>>(2)?}))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            drop(q);
+            if rows.is_empty() {
+                return Err("邮件已移动或删除，请刷新后重新打开".into());
+            }
+            tx.commit()?;
+            Ok(Value::Array(rows))
+        };
+        value["deliveries"] = if !self.read_only && unread {
+            finish(&*self.db()?)?
+        } else {
+            self.read(finish)?
+        };
         Ok(value)
     }
     pub(crate) fn save_part(
@@ -784,12 +863,12 @@ pub fn messages(
         return Err("搜索词过长".into());
     }
     let q = query.trim();
-    // With both partial indexes eligible, scanning alias_unread would recompute
+    // With both partial indexes eligible, scanning display_unread would recompute
     // the virtual classification for every unread row, including unrelated mail.
     let mut filter = if gpt_only {
-        String::from(" FROM mail_message INDEXED BY gpt_time WHERE alias_id=?1 AND gpt_related=1")
+        String::from(" FROM mail_message INDEXED BY display_gpt WHERE display_alias_id=?1 AND merged_into IS NULL AND gpt_related=1")
     } else {
-        String::from(" FROM mail_message WHERE alias_id=?1")
+        String::from(" FROM mail_message WHERE display_alias_id=?1 AND merged_into IS NULL")
     };
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&alias];
     if unread {

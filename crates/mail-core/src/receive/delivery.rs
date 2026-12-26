@@ -22,6 +22,9 @@ impl Address {
 #[derive(Default, Clone)]
 pub(super) struct AddressBook {
     pub entries: HashMap<String, Address>,
+    pub revision: i64,
+    has_duck: bool,
+    has_cloud: bool,
     pub direct_issue: Option<String>,
     registration: Option<String>,
     apple_login: Option<String>,
@@ -50,10 +53,20 @@ impl Delivery {
 
 impl AddressBook {
     pub(super) fn load(db: &Connection, owner: &str, cfg: &Settings) -> Result<Self> {
-        let mut book = Self::default();
+        let (has_duck, has_cloud) = db
+            .prepare_cached(
+                "SELECT coalesce(max(a.service<>'ICLOUD'),0),coalesce(max(a.service='ICLOUD'),0)
+            FROM mail_receive_route r JOIN mail_account a ON a.id=r.source_id WHERE r.target_id=?",
+            )?
+            .query_row([owner], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut book = Self {
+            revision: crate::routing::epoch(db)?,
+            has_duck,
+            has_cloud,
+            ..Default::default()
+        };
         let mut query = db.prepare_cached(
-            "SELECT d.id,d.state,d.deleted_at,d.email_key FROM mail_alias a
-             JOIN mail_address d ON d.id=a.id WHERE a.account_id=?",
+            "SELECT id,state,deleted_at,email_key FROM mail_route_members WHERE target_id=?",
         )?;
         let mut rows = query.query([owner])?;
         while let Some(row) = rows.next()? {
@@ -92,12 +105,8 @@ impl AddressBook {
     }
 
     pub(super) fn missing(&self, cfg: &Settings, address: &str) -> bool {
-        let domain = if cfg.icloud() {
-            "@icloud.com"
-        } else {
-            "@duck.com"
-        };
-        address.ends_with(domain)
+        (((cfg.icloud() || self.has_cloud) && address.ends_with("@icloud.com"))
+            || ((!cfg.icloud() || self.has_duck) && address.ends_with("@duck.com")))
             && !self.entries.contains_key(address)
             && self.registration.as_deref() != Some(address)
             && self.apple_login.as_deref() != Some(address)

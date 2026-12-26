@@ -221,6 +221,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     change: id => root.events.get("change")({ target: { ...el(id), hasAttribute: () => false } }),
     input: (id, value) => root.events.get("input")({ target: { id, value, checked: value } }),
     provider: value => root.events.get("change")({ target: { name: "mailProvider", value, hasAttribute: () => false } }),
+    route: value => root.events.get("change")({ target: { name: "mailRouteTarget", value, checked: true, hasAttribute: () => false } }),
     flushSearch: async () => {
       for (const [id, { fn, ms }] of timers) {
         if (ms > 180) continue;
@@ -1409,6 +1410,316 @@ function masterFixture(handle = {}) {
   }, handle });
 }
 
+test("邮箱管理紧接作废档案库，主卡短按钮保留完整收件范围及辅助说明", async () => {
+  const html = readFileSync(join(__dirname, "../ui/index.html"), "utf8");
+  const tabs = [...html.matchAll(/class="nav-item[^"]*" data-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.equal(tabs[tabs.indexOf("retired") + 1], "mail");
+  const view = masterFixture();
+  await view.api.open();
+  const receive = view.body().match(/<button [^>]*data-mail="receiveAll:cloud"[^>]*>/)[0];
+  assert.match(receive, /title="收取本邮箱和关联隐私地址的全部新邮件"/);
+  assert.match(receive, /aria-label="收取邮件 · iCloud/);
+  assert.match(receive, /aria-description=/);
+  assert.match(view.body(), /data-mail="route:cloud"[^>]*>.*转移收件/);
+  assert.doesNotMatch(view.body(), /data-mail="route:n163"/);
+  view.api.close();
+});
+
+function routingFixture(handle = {}) {
+  const view = masterFixture(handle);
+  view.store.accounts = structuredClone(view.store.accounts);
+  view.store.aliases = structuredClone(view.store.aliases);
+  view.store.routeVersion = 2;
+  view.store.rearchiveTasks = [];
+  for (const m of view.store.accounts) m.receiveAccountId = m.id === "n163" ? m.id : "n163";
+  return view;
+}
+const routeTask = { id: 14, sourceId: "cloud", targetId: "n163", state: "RUNNING", checked: 12,
+  moved: 7, merged: 2, kept: 4, ambiguous: 1, missing: 2, skipped: 1, createdAt: 1700000000000, updatedAt: 1700000001000, error: "" };
+function routePreview({ sourceId, targetId }) {
+  return { sourceId, previousId: "n163", targetId, count: 1, previousCount: 4, targetCount: 1, token: "token-" + targetId, blocked: "" };
+}
+
+test("两个来源共用一个主邮箱，直收不转移，查看与筛选按实际收件，新增和编辑仍属原服务", async () => {
+  const view = routingFixture();
+  view.store.aliases.push({ ...aliases[0], id: "removed", deletedAt: 1 });
+  view.store.aliases[0].state = "DISABLED";
+  await view.api.open();
+  assert.match(view.body(), /<strong>4 个<\/strong>.*data-mail="of:n163"/);
+  assert.match(view.body(), /直收 1.*来自 QQ 的 Duck 2.*来自 iCloud 1/s);
+  assert.match(view.body(), /2 个 Duck 隐私地址.*由 studio@163.com 收取.*更改收件/s);
+  await view.click("of:cloud");
+  assert.match(view.body(), /共 1 个地址/);
+  assert.doesNotMatch(view.body(), /hidden@icloud\.com/);
+  await view.click("of:n163");
+  assert.match(view.body(), /共 4 个地址/);
+  await view.click("filters");
+  assert.match(view.el("mailDialog").html, /收件主邮箱/);
+  view.el("mailService").value = "ICLOUD";
+  await view.click("applyFilters");
+  assert.match(view.body(), /共 1 个地址/);
+  assert.match(view.body(), /hidden@icloud\.com.*iCloud · 当前由 studio@163\.com 收件/s);
+  await view.click("editAlias");
+  assert.match(view.el("mailDialog").html, /direct@icloud\.com.*studio@163\.com/s);
+  await view.click("close");
+  await view.click("newAlias");
+  assert.equal(view.el("mailOwner").value, "cloud");
+  assert.equal(view.el("mailTarget").textContent, "studio@163.com");
+  await view.click("close");
+  view.store.accounts[1].receiveAccountId = "owner";
+  view.store.routeVersion++;
+  view.store.aliases.unshift({ ...aliases[0], id: "child-163", accountId: "n163", email: "extra@duck.com" });
+  await view.api.refresh();
+  await view.click("of:n163");
+  assert.match(view.body(), /共 4 个地址/);
+  assert.doesNotMatch(view.body(), /extra@duck\.com/);
+  await view.click("of:owner");
+  assert.match(view.body(), /共 2 个地址/);
+  assert.match(view.body(), /extra@duck\.com/);
+  view.api.close();
+});
+
+test("单地址收件和等待保留 aliasId，按实际主邮箱校验授权、防重、停止与读取结果", async () => {
+  const view = routingFixture({
+    receive({ aliasId }) {
+      view.store.jobs = [{ id: "received", kind: "RECEIVE", accountId: "n163", aliasId,
+        state: "SUCCEEDED", counts: { child: 1 } }];
+      return { jobId: "received" };
+    },
+    waitForMail({ aliasId }) {
+      view.store.jobs = [{ id: "wait-target", kind: "RECEIVE", accountId: "n163", aliasId,
+        state: "RUNNING", wait: { mode: "PUSH", deadline: Date.now() + 60000 } }];
+      return { jobId: "wait-target" };
+    },
+    cancel() { view.store.jobs[0].state = "CANCELLED"; },
+  });
+  const [, target, source] = view.store.accounts;
+  target.imapStatus = "REAUTH";
+  await view.api.open();
+  await view.click("of:n163");
+  await view.click("alias:3");
+  assert.match(view.body(), /收件授权失效/);
+  await view.click("receive");
+  await view.click("waitForMail");
+  assert.ok(!view.calls.some(c => ["receive", "waitForMail"].includes(c.action)));
+  await view.click("inboxAuth");
+  assert.match(view.el("mailDialog").html, /studio@163\.com/);
+  await view.click("close");
+  target.imapStatus = "READY";
+  source.imapStatus = "REAUTH";
+  source.state = "DISABLED";
+  await view.api.refresh();
+  await view.click("receive");
+  assert.ok(!view.calls.some(c => c.action === "receive"));
+  source.state = "ACTIVE";
+  await view.api.refresh();
+  await view.click("receive");
+  await tick();
+  assert.match(view.body(), /此地址新增 1 封/);
+  await view.click("dismiss");
+  assert.doesNotMatch(view.body(), /此地址新增/);
+  await view.click("waitForMail");
+  assert.match(view.body(), /停止等待.*正在等待新邮件/s);
+  await view.click("receiveAll:n163");
+  await view.click("stopReceive");
+  assert.deepEqual(view.calls.filter(c => ["waitForMail", "receive"].includes(c.action)).map(c => c.aliasId), ["child", "child"]);
+  assert.deepEqual(view.calls.find(c => c.action === "cancel"), { action: "cancel", jobId: "wait-target" });
+  assert.match(view.body(), /已停止等待/);
+  view.api.close();
+});
+
+test("转回只提交本组预览令牌和请求号，切换即生效，历史任务单独显示、可恢复", async () => {
+  const view = routingFixture({
+    previewReceiveRoute: routePreview,
+    applyReceiveRoute({ targetId }) {
+      const task = { ...routeTask, targetId };
+      Object.assign(view.store.accounts[2], { receiveAccountId: targetId, routeId: task.id });
+      view.store.routeVersion++;
+      view.store.rearchiveTasks = [task];
+      return task;
+    },
+    resumeRearchive() { return Object.assign(view.store.rearchiveTasks[0], { state: "RUNNING", error: "" }); },
+  });
+  await view.api.open();
+  await view.click("route:cloud");
+  assert.match(view.el("mailDialog").html, /全部 1 个.*转回 iCloud.*官方邮箱.*本机收件关系/s);
+  assert.doesNotMatch(view.el("mailDialog").html, /value="n163"/);
+  assert.match(view.el("mailRoutePreview").html, /4 → 3 个.*1 → 2 个/s);
+  assert.match(view.el("mailRouteConfirm").textContent, /确认转回 1 个/);
+  await view.click("applyRoute");
+  assert.deepEqual(view.calls.find(r => r.action === "applyReceiveRoute"), {
+    action: "applyReceiveRoute", sourceId: "cloud", targetId: "cloud", token: "token-cloud", requestId: "test-request-id",
+  });
+  assert.equal(view.el("mailDialog").open, false);
+  assert.match(view.body(), /当前由本邮箱收取.*正在整理历史邮件.*已检查 12 封/s);
+  assert.match(view.body(), /<strong>3 个<\/strong>.*data-mail="of:n163"/);
+  Object.assign(view.store.rearchiveTasks[0], { state: "FAILED", error: "中断 <retry>" });
+  await view.api.refresh(false, true);
+  assert.match(view.body(), /中断 &lt;retry&gt;.*继续整理/s);
+  await view.click("jobs");
+  assert.match(view.el("mailDialog").html, /整理历史邮件.*7 封归入.*2 封合并.*4 封保留.*多个隐私地址.*缺少可用原件.*继续整理/s);
+  await view.click("resumeRoute:14");
+  assert.deepEqual(view.calls.find(r => r.action === "resumeRearchive"), { action: "resumeRearchive", routeId: 14 });
+  assert.doesNotMatch(view.el("mailDialog").html, /继续整理/);
+  view.api.close();
+});
+
+test("更换目标后忽略迟到预览，阻塞时不允许确认，隐私打码后不展示来源或敏感错误", async () => {
+  let resolve;
+  const view = routingFixture({
+    previewReceiveRoute: r => r.targetId === "cloud" ? new Promise(done => { resolve = () => done(routePreview(r)); })
+      : { ...routePreview(r), blocked: "正在收件 <busy>" },
+  });
+  await view.api.open();
+  const first = view.click("route:cloud");
+  await tick();
+  assert.ok(view.el("mailRouteConfirm")?.disabled);
+  view.route("owner");
+  await tick();
+  resolve();
+  await first;
+  assert.match(view.el("mailRoutePreview").html, /正在收件 &lt;busy&gt;/);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  await view.click("applyRoute");
+  assert.ok(!view.calls.some(c => c.action === "applyReceiveRoute"));
+  view.store.rearchiveTasks = [{ ...routeTask, state: "FAILED", error: "detail@example.test" }];
+  await view.api.refresh();
+  view.api.context({ privacy: true });
+  assert.equal(view.el("mailDialog").open, false);
+  assert.doesNotMatch(view.body(), /studio@|hidden@|direct@|detail@|owner@|registered@/);
+  await view.click("route:cloud");
+  assert.match(view.el("mailDialog").html, /隐私打码已开启/);
+  view.api.close();
+});
+
+test("组内地址全被移除后仍能转回，当前任务不被旧的已替代任务覆盖", async () => {
+  const view = routingFixture({
+    previewReceiveRoute: r => ({ ...routePreview(r), count: 0, previousCount: 3 }),
+  });
+  view.store.accounts[2].routeId = 14;
+  view.store.accounts[2].imapStatus = "PENDING";
+  view.store.aliases.find(a => a.id === "child").deletedAt = 1;
+  view.store.rearchiveTasks = [routeTask, { ...routeTask, id: 13, state: "SUPERSEDED", targetId: "owner" }];
+  await view.api.open();
+  const cards = view.body().split('<article class="paper master">').slice(1);
+  assert.match(cards[2], /0 个 iCloud 隐私地址.*更改收件/s);
+  assert.match(cards[1], /iCloud.*registered@163.com.*正在整理历史邮件/s);
+  assert.doesNotMatch(cards[2], /正在整理历史邮件/);
+  await view.click("route:cloud");
+  assert.match(view.el("mailRouteConfirm").textContent, /确认转回/);
+  assert.equal(view.el("mailRouteConfirm").disabled, false);
+  await view.click("close");
+  await view.click("jobs");
+  assert.match(view.el("mailDialog").html, /已替代/);
+  view.api.close();
+});
+
+test("收件关系预览过时后刷新摘要再预览，重新确认前不写入", async () => {
+  const view = routingFixture({ previewReceiveRoute: routePreview });
+  await view.api.open();
+  await view.click("route:cloud");
+  view.store.routeVersion++;
+  await view.api.refresh(false, true);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  await view.click("applyRoute");
+  assert.ok(!view.calls.some(r => r.action === "applyReceiveRoute"));
+  view.calls.length = 0;
+  await view.click("retryRoute");
+  assert.deepEqual(view.calls.slice(-2).map(r => r.action), ["snapshot", "previewReceiveRoute"]);
+  assert.equal(view.el("mailRouteConfirm").disabled, false);
+  view.api.close();
+});
+
+test("历史进度按实际目标显示多个组，手动刷新只查当前任务编号", async () => {
+  const view = routingFixture({ receiveRouteStatus: () => routeTask });
+  view.store.rearchiveTasks = [routeTask, { ...routeTask, id: 15, sourceId: "owner", state: "DONE" }];
+  await view.api.open();
+  const cards = view.body().split('<article class="paper master">').slice(1);
+  assert.match(cards[1], /registered@163.com.*正在整理历史邮件.*owner@qq.com.*历史邮件已整理/s);
+  await view.click("routeStatus:14");
+  assert.deepEqual(view.calls.at(-2), { action: "receiveRouteStatus", routeId: 14 });
+  assert.equal(view.calls.at(-1).action, "snapshot");
+  view.api.close();
+});
+
+test("提交返回不确定时只按原请求号查询并重读快照，绝不重发", async () => {
+  const view = routingFixture({
+    previewReceiveRoute: routePreview,
+    applyReceiveRoute() {
+      view.store.accounts[2].receiveAccountId = "owner";
+      view.store.routeVersion++;
+      throw Error("连接中断");
+    },
+    receiveRouteStatus: () => ({ ...routeTask, targetId: "owner" }),
+  });
+  await view.api.open();
+  await view.click("route:cloud");
+  view.route("owner");
+  await tick();
+  await view.click("applyRoute");
+  assert.deepEqual(view.calls.filter(r => r.action === "receiveRouteStatus"),
+    [{ action: "receiveRouteStatus", requestId: "test-request-id" }]);
+  assert.equal(view.calls.filter(r => r.action === "applyReceiveRoute").length, 1);
+  assert.equal(view.calls.at(-1).action, "snapshot");
+  assert.match(view.body(), /由 owner@qq\.com 收取/);
+  view.api.close();
+});
+
+test("连续转移后中间邮箱的补收刷新当前隐私地址，归档入口显示真实任务明细", async () => {
+  const view = routingFixture();
+  view.store.accounts[2].previousReceiverIds = ["cloud", "owner"];
+  await view.api.open();
+  await view.click("of:n163");
+  await view.click("alias:3");
+  view.calls.length = 0;
+  view.store.jobs = [{ id: "late", accountId: "owner", kind: "RECEIVE", state: "SUCCEEDED",
+    progress: { checked: 1, added: 1 }, counts: { child: 1 } }];
+  view.notify("SUCCEEDED", "RECEIVE");
+  await tick();
+  assert.ok(view.calls.some(c => c.action === "messages" && c.aliasId === "child"));
+  await view.click("masters");
+  assert.match(view.body(), /data-mail="job:late"[^>]*>.*查看归档结果/);
+  view.api.close();
+});
+
+test("收件关系变化即使只有摘要也重算筛选，历史整理通知合并重读当前页", async () => {
+  const view = routingFixture();
+  await view.api.open();
+  await view.click("of:n163");
+  view.calls.length = 0;
+  view.store.accounts[2].receiveAccountId = "cloud";
+  view.store.routeVersion++;
+  view.notify("DONE", "RECEIVE_ROUTE");
+  for (let i = 0; i < 5; i++) view.notify("RUNNING", "REARCHIVE");
+  await view.flushSearch();
+  await tick();
+  assert.match(view.body(), /共 3 个地址/);
+  assert.doesNotMatch(view.body(), /hidden@icloud/);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "unreadCounts", "messages"]);
+  assert.ok(view.calls[0].summaryOnly);
+  view.api.close();
+});
+
+test("只读窗口不可更改关系或恢复任务，邮件详情显示合并后的各收件来源", async () => {
+  const view = routingFixture({ detail: () => ({ body: "内容", deliveries: [
+    { accountId: "cloud", address: "original@icloud.com", receivedAt: 1700000000000 }, { accountId: "n163", receivedAt: 1700000000100 },
+  ] }) });
+  view.store.readOnly = true;
+  view.store.rearchiveTasks = [{ ...routeTask, state: "FAILED", error: "需续跑" }];
+  await view.api.open();
+  assert.match(view.body(), /data-mail="route:cloud" disabled/);
+  await view.click("route:cloud");
+  await view.click("resumeRoute:14");
+  assert.deepEqual(view.calls, [{ action: "snapshot" }]);
+  await view.click("of:n163");
+  await view.click("alias:3");
+  await view.click("read:0");
+  assert.match(view.body(), /实际收件来源.*original@icloud\.com.*studio@163\.com.*当前地址/s);
+  view.api.context({ privacy: true });
+  assert.doesNotMatch(view.body(), /direct@|original@|studio@|实际收件来源/);
+  view.api.close();
+});
+
 test("三类主卡按各自 ID 收取，进度局部更新，重复和迟到事件不改终态", async () => {
   const view = masterFixture({ receive({ aliasId }) {
     const job = { id: "task-" + aliasId, aliasId, accountId: aliasId, kind: "RECEIVE", state: "RUNNING" };
@@ -1416,8 +1727,8 @@ test("三类主卡按各自 ID 收取，进度局部更新，重复和迟到事�
     return { jobId: job.id, joined: false };
   } });
   await view.api.open();
-  assert.equal(view.body().match(/收取全部新邮件/g)?.length, 3);
-  assert.match(view.body(), /1 个直收地址 · 1 个隐藏邮件地址/);
+  assert.equal(view.body().match(/>收取邮件<\/button>/g)?.length, 3);
+  assert.match(view.body(), /1 个 iCloud 隐私地址/);
   for (const id of ["cloud","owner","n163"]) await view.click("receiveAll:" + id);
   await view.click("receiveAll:cloud");
   assert.deepEqual(view.calls.filter(r => r.action === "receive").map(r => r.aliasId), ["cloud","owner","n163"]);
@@ -1461,7 +1772,7 @@ test("另一窗口抢先开启等待时，主卡转到已存在的任务且不�
   Object.assign(view.store.jobs[0],{state:"SUCCEEDED",progress:{checked:2,added:1,direct:1}});
   await view.click("reload");
   assert.doesNotMatch(view.body(),/停止等待|已更新收件进度/);
-  assert.match(view.body(),/收取全部新邮件/);
+  assert.match(view.body(),/>收取邮件<\/button>/);
   view.api.close();
 });
 
@@ -1804,10 +2115,12 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   const view = fixture({
     data:{ accounts:[cloud], aliases:[], capabilities:{sync:true} },
     handle:{
-      icloudLogin:r=>r.login.mode==="signIn" && !count
-        ? {status:"OTP_REQUIRED",challengeId:"otp-id",seconds:300}
-        : {status:"LOGGED_IN",region:"CN"},
-      syncPreview:()=>{ count++; return {status:"REAUTH"}; },
+      icloudLogin:r=>{
+        if (r.login.mode==="signIn" && !count) return {status:"OTP_REQUIRED",challengeId:"otp-id",seconds:300};
+        cloud.serviceStatus="READY";
+        return {status:"LOGGED_IN",region:"CN"};
+      },
+      syncPreview:()=>{ count++; cloud.serviceStatus="REAUTH"; return {status:"REAUTH"}; },
       cancelSync:()=>null,
     }
   });
@@ -1838,7 +2151,7 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   assert.ok(logins[0].login.china && !logins[1].login.password);
   await view.click("sync:owner");
   assert.equal(count,1);
-  assert.match(view.el("mailDialog").html,/登录已过期/);
+  assert.match(view.el("mailDialog").html,/需重新登录/);
   assert.doesNotMatch(view.el("mailDialog").html,/mailApplePassword/);
   await view.click("cloudLogin:owner");
   view.el("mailApplePassword").value="fixture-only";
@@ -1852,7 +2165,7 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
 
 test("iCloud 重新登录期间迟到的过期通知不能覆盖新会话或丢失其他任务状态", async () => {
   let release;
-  const cloud = { ...account, service: "ICLOUD", serviceStatus: "READY", cloudExpiresAt: Date.now() + 3600000 };
+  const cloud = { ...account, service: "ICLOUD", serviceStatus: "READY", cloudPending: true };
   const view = fixture({
     data: { accounts: [cloud], aliases: [], capabilities: { sync: true } },
     handle: {
@@ -1866,8 +2179,8 @@ test("iCloud 重新登录期间迟到的过期通知不能覆盖新会话或丢�
       },
       icloudLogin: () => {
         cloud.serviceStatus = "READY";
-        cloud.cloudExpiresAt = Date.now() + 86400000;
-        return { status: "LOGGED_IN", region: "CN", cloudExpiresAt: cloud.cloudExpiresAt };
+        cloud.cloudPending = false;
+        return { status: "LOGGED_IN", region: "CN" };
       },
     }
   });
@@ -1875,53 +2188,61 @@ test("iCloud 重新登录期间迟到的过期通知不能覆盖新会话或丢�
   await view.click("cloudLogin:owner");
   cloud.serviceStatus = "REAUTH";
   view.notify("REAUTH", "ICLOUD_SESSION");
+  view.advance(150);
   await tick();
   view.el("mailApplePassword").value = "fixture-password";
-  await view.click("loginIcloud");
-  assert.match(view.body(), /已登录/);
+  const login = view.click("loginIcloud");
+  await tick();
   release();
+  await login;
   await tick();
   assert.match(view.body(), /已登录/);
-  assert.doesNotMatch(view.body(), /登录已过期|剩余 60 分钟/);
+  assert.doesNotMatch(view.body(), /需重新登录|待验证|剩余 60 分钟/);
   assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "snapshot", "icloudLogin", "snapshot"]);
   view.api.close();
 });
 
-test("iCloud 睡眠唤醒时校正剩余时间，过期通知不会重复刷新或触发拉取", async () => {
+test("iCloud 不再使用本地截止时间，睡眠唤醒和旧时间戳都不会让会话失效", async () => {
   const cloud = { ...account, service: "ICLOUD", cloudExpiresAt: Date.now() + 86400000 };
   const view = fixture({ data: { accounts: [cloud], aliases: [], capabilities: { sync: true } } });
   await view.api.open();
   const writes = view.el("mailWork").writes;
   view.resumeAfter(86400000 - 15 * 60000);
-  assert.match(view.el("cloudStatus-owner").html, /剩余 15 分钟/);
-  view.resumeAfter(15 * 60000);
-  assert.match(view.el("cloudStatus-owner").html, /登录已过期/);
-  view.notify("REAUTH", "ICLOUD_SESSION");
-  await tick();
+  assert.doesNotMatch(view.el("cloudStatus-owner").html, /剩余 15 分钟/);
+  view.resumeAfter(48 * 3600000);
+  assert.match(view.body(), /更新登录/);
+  assert.doesNotMatch(view.body(), /登录已过期|重新登录|剩余|data-mail="sync:owner" disabled/);
+  assert.match(view.body(), /已登录/);
   assert.deepEqual(view.calls, [{ action: "snapshot" }]);
   assert.equal(view.el("mailWork").writes, writes);
   assert.equal(view.timers.size, 0);
   view.api.close();
 });
 
-test("iCloud 最后一小时只更新状态，倒计时和到期都不请求清单或重绘邮箱页", async () => {
-  const cloud = { ...account, service: "ICLOUD", cloudExpiresAt: Date.now() + 61 * 60000 };
+test("iCloud 待验证时允许使用服务，通知合并读取本地最新状态，需重新登录时才锁定", async () => {
+  const cloud = { ...account, service: "ICLOUD", cloudPending: true, cloudExpiresAt: 1 };
   const view = fixture({ data: { accounts: [cloud], aliases: [], capabilities: { icloud: true, sync: true } } });
   await view.api.open();
-  const writes = view.el("mailWork").writes, calls = view.calls.length;
-  assert.match(view.body(), /已登录/);
-  view.advance(60000);
-  const status = view.el("cloudStatus-owner");
-  assert.match(status.html, /剩余 60 分钟/);
-  view.advance(55 * 60000);
-  assert.match(status.html, /剩余 5 分钟/);
-  view.advance(270000);
-  assert.match(status.html, /不足 1 分钟/);
-  view.advance(30000);
-  assert.match(status.html, /登录已过期/);
+  assert.match(view.body(), /待验证/);
+  assert.doesNotMatch(view.body(), /data-mail="(?:sync|schedule):owner" disabled/);
+  await view.click("newAlias:owner");
+  assert.equal(view.el("create").disabled, false);
+  cloud.serviceStatus = "REAUTH";
+  for (let i = 0; i < 4; i++) view.notify("REAUTH", "ICLOUD_SESSION");
+  await view.flushSearch();
+  await tick();
+  assert.equal(view.el("create").disabled, true);
+  await view.click("close");
+  assert.match(view.body(), /需重新登录/);
+  assert.match(view.body(), /data-mail="sync:owner" disabled/);
   await view.click("sync:owner");
-  assert.equal(view.calls.length, calls);
-  assert.equal(view.el("mailWork").writes, writes);
+  cloud.serviceStatus = "READY";
+  cloud.cloudPending = false;
+  view.notify("READY", "ICLOUD_SESSION");
+  await view.flushSearch();
+  await tick();
+  assert.match(view.body(), /已登录/);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "snapshot", "snapshot"]);
   view.api.close();
   assert.equal(view.timers.size, 0);
 });
@@ -1930,7 +2251,7 @@ test("iCloud 多账户只在明确点击时拉取，切换、刷新、登录和�
   const cloud={...account,service:"ICLOUD",serviceStatus:"READY"};
   const other={...cloud,id:"another",email:"other@example.com",serviceStatus:"PENDING"};
   const view=fixture({data:{accounts:[cloud,other],capabilities:{sync:true}},handle:{
-    icloudLogin:()=>({status:"LOGGED_IN",region:"CN"}),
+    icloudLogin:()=>{ other.serviceStatus = "READY"; return {status:"LOGGED_IN",region:"CN"}; },
     syncPreview:()=>({previewId:"ok",rows:[],added:0}),
     importCancel:()=>null
   }});

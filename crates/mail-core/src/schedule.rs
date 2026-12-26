@@ -384,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_icloud_schedule_skips_once_without_replaying_after_login() {
+    fn rejected_icloud_schedule_skips_once_without_replaying_after_login() {
         let (_d, m, _, _) = setup();
         let a = call(
             &m,
@@ -403,8 +403,8 @@ mod tests {
         db.execute("UPDATE mail_schedule SET next_due_at=?", [t])
             .unwrap();
         db.execute(
-            "UPDATE mail_auth SET icloud_login_at=? WHERE account_id=? AND channel='SERVICE'",
-            params![t - 86400000, a],
+            "UPDATE mail_auth SET status='REAUTH' WHERE account_id=? AND channel='SERVICE'",
+            [&a],
         )
         .unwrap();
         let tasks = claim(&mut db, t, 0).unwrap();
@@ -413,8 +413,8 @@ mod tests {
         assert_eq!(item["state"], "SKIPPED");
         assert!(item.to_string().contains("登录已过期"));
         db.execute(
-            "UPDATE mail_auth SET icloud_login_at=? WHERE account_id=? AND channel='SERVICE'",
-            params![t, a],
+            "UPDATE mail_auth SET status='READY',icloud_login_at=? WHERE account_id=? AND channel='SERVICE'",
+            params![t-7*86_400_000, a],
         )
         .unwrap();
         assert!(claim(&mut db, t, 0).unwrap().is_empty());

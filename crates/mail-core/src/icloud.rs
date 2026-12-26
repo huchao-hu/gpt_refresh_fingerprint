@@ -12,24 +12,10 @@ mod protocol;
 mod renewal;
 pub(crate) use login::{Login, Outcome, Pending};
 
-const LIFETIME: i64 = 24 * 60 * 60 * 1000;
+pub(crate) const PENDING: &str = "ICLOUD_PENDING";
+const MAX_RENEW_MS: i64 = 20 * 60 * 1000;
 pub(crate) const LOGIN_EXPIRED: &str = "iCloud 登录已过期，请重新登录";
 pub(crate) const SKIP_EXPIRED: &str = "iCloud 登录已过期，本次跳过，请重新登录";
-
-/// 登录起点跨重启保存。校验成功不会延长 24 小时上限，也不接受未来的时间戳。
-pub(crate) fn deadline(login_at: i64, at: i64) -> Option<i64> {
-    let end = login_at.checked_add(LIFETIME)?;
-    (login_at > 0 && (login_at..end).contains(&at)).then_some(end)
-}
-
-pub(crate) fn expire(db: &Connection, account: &str, t: i64) -> Result<()> {
-    db.execute(
-        "UPDATE mail_auth SET protected_value=X'',status='REAUTH',updated_at=?2,icloud_login_at=0,icloud_renew_at=0
-         WHERE account_id=?1 AND channel='SERVICE' AND status='READY'",
-        params![account, t],
-    )?;
-    Ok(())
-}
 
 const CHANGED: &str = "邮箱资料已变化，请重新拉取并核对";
 const INVALID_LIST: &str = "未能识别 iCloud 隐私邮箱清单，请重新拉取";

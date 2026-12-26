@@ -21,10 +21,20 @@ pub(crate) struct PreviewSlot {
     pub(crate) renewing: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum CloudRequest {
+    Login,
+    Verify,
+    Pull,
+}
+
 impl PreviewSlot {
-    // 前台请求优先。正在返回的旧验证结果不能覆盖新登录或新的 Cookie。
-    fn begin_cloud(&mut self, account: &str) -> bool {
-        if self.renewing.as_deref() == Some(account) {
+    // 仅手动登录可替代旧会话。拉取与创建复用本轮正在更新的凭据。
+    fn begin_cloud(&mut self, account: &str, login: bool) -> bool {
+        if self.active_cloud.contains(account) {
+            return false;
+        }
+        if login && self.renewing.as_deref() == Some(account) {
             self.renewing = None;
         }
         self.active_cloud.insert(account.to_owned())
@@ -80,6 +90,23 @@ enum Command {
         summary_only: bool,
         #[serde(default)]
         known_aliases: Option<storage::KnownAliases>,
+    },
+    PreviewReceiveRoute {
+        source_id: String,
+        target_id: String,
+    },
+    ApplyReceiveRoute {
+        source_id: String,
+        target_id: String,
+        token: String,
+        request_id: String,
+    },
+    ReceiveRouteStatus {
+        request_id: Option<String>,
+        route_id: Option<i64>,
+    },
+    ResumeRearchive {
+        route_id: i64,
     },
     UnreadCounts {
         alias_ids: Vec<String>,
@@ -215,6 +242,8 @@ impl Mailbox {
             && !matches!(
                 cmd,
                 Snapshot { .. }
+                    | PreviewReceiveRoute { .. }
+                    | ReceiveRouteStatus { .. }
                     | UnreadCounts { .. }
                     | JobDetail { .. }
                     | ReleaseJobDetail { .. }
@@ -227,6 +256,21 @@ impl Mailbox {
             return Err("当前窗口只读，请在主窗口操作".into());
         }
         match cmd {
+            PreviewReceiveRoute {
+                source_id,
+                target_id,
+            } => self.read(|db| crate::routing::preview(db, &source_id, &target_id)),
+            ApplyReceiveRoute {
+                source_id,
+                target_id,
+                token,
+                request_id,
+            } => self.apply_receive_route(&source_id, &target_id, &token, &request_id),
+            ReceiveRouteStatus {
+                request_id,
+                route_id,
+            } => self.read(|db| crate::routing::status(db, request_id.as_deref(), route_id)),
+            ResumeRearchive { route_id } => self.resume_rearchive(route_id),
             Snapshot {
                 summary_only,
                 known_aliases,
@@ -431,8 +475,12 @@ impl Mailbox {
                 request_id,
                 login,
             } => {
-                let verify = matches!(&login, icloud::Login::Verify { .. });
-                self.with_cloud(&account_id, &request_id, verify, |target, key, stopped| {
+                let kind = if matches!(&login, icloud::Login::Verify { .. }) {
+                    CloudRequest::Verify
+                } else {
+                    CloudRequest::Login
+                };
+                self.with_cloud(&account_id, &request_id, kind, |target, key, stopped| {
                     self.cloud_login(&target, &key, login, stopped)
                 })
             }
@@ -442,7 +490,7 @@ impl Mailbox {
             }) => self.with_cloud(
                 &account_id,
                 &request_id,
-                false,
+                CloudRequest::Pull,
                 |target, key, stopped| match self.cloud_pull(&target, &request_id, stopped)? {
                     icloud::Outcome::Prompt(next) => Ok(next),
                     icloud::Outcome::List(data) => Ok(self
@@ -477,7 +525,7 @@ impl Mailbox {
     ) -> Result<T> {
         {
             let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
-            if !slot.begin_cloud(account) {
+            if !slot.begin_cloud(account, false) {
                 return Err("此账户正在登录、拉取或创建隐私邮箱，请稍后再试".into());
             }
         }
@@ -494,17 +542,17 @@ impl Mailbox {
         &self,
         account: &str,
         request: &str,
-        verify: bool,
+        kind: CloudRequest,
         action: impl FnOnce(icloud::Owner, String, &dyn Fn() -> bool) -> Result<Value>,
     ) -> Result<Value> {
         let key = sync_key(request)?;
         let target = self.read(|db| icloud::owner(db, account))?;
         {
             let mut slot = self.preview.lock().map_err(|_| SYNC_EXPIRED)?;
-            if !slot.begin_cloud(account) {
+            if !slot.begin_cloud(account, kind != CloudRequest::Pull) {
                 return Err("此账户正在登录或拉取隐私邮箱，请等待当前操作结束".into());
             }
-            if !verify {
+            if kind != CloudRequest::Verify {
                 slot.latest = key.clone();
                 slot.pending = None;
                 if matches!(&slot.current,

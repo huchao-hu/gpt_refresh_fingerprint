@@ -30,15 +30,6 @@ pub(crate) enum Failure {
     AppleExpiredBeforeSubmit,
 }
 impl Failure {
-    pub(crate) fn needs_apple_login(&self) -> bool {
-        matches!(
-            self,
-            Self::AppleReauth
-                | Self::AppleExpiredBeforeSubmit
-                | Self::Unconfirmed { expired: true, .. }
-        )
-    }
-
     fn reason(&self) -> &str {
         match self {
             Self::Reauth => "授权已失效，请重新配置 Duck 令牌",
@@ -216,9 +207,7 @@ impl Mailbox {
                         } => "NOT_SENT",
                         _ => "FAILED",
                     };
-                    if reason.needs_apple_login() {
-                        crate::icloud::expire(&tx, &job.account, t)?;
-                    } else if matches!(reason, Failure::Reauth) {
+                    if matches!(reason, Failure::Reauth) {
                         tx.execute("UPDATE mail_auth SET status='REAUTH',updated_at=?2 WHERE account_id=?1 AND channel='SERVICE'",params![job.account,t])?;
                     }
                     let candidate = match &reason {

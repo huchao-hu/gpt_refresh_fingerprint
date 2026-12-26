@@ -172,6 +172,7 @@ impl<'a> Watch<'a> {
         mail: &imap::Fetched,
         raw: Original,
     ) -> Result<Option<bool>> {
+        super::archive::index_legacy(self.mailbox, archive.alias, archive.account, mail)?;
         let mut db = self.mailbox.db()?;
         if self.stopped() {
             return Ok(None);
@@ -184,7 +185,13 @@ impl<'a> Watch<'a> {
         )?.exists(params![
             self.job.account, self.cfg.folder, self.validity, self.initialized, self.cfg.revision
         ])?;
-        if !active {
+        if !active
+            || self.aliases.revision != crate::routing::epoch(&tx)?
+                && AddressBook::load(&tx, &self.job.account, &self.cfg)?
+                    .destination(&self.cfg, &self.job.account, mail)
+                    .alias(&self.job.account)
+                    != Some(archive.alias)
+        {
             return Ok(None);
         }
         let stored = archive.store(&tx, Source::Pop(uidl), mail, raw)?;

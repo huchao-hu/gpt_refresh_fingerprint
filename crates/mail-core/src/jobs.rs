@@ -123,22 +123,17 @@ pub(crate) struct Report {
 
 pub fn ready(db: &Connection, account: &str, channel: &str) -> Result<()> {
     let service = storage::active(db, account)?;
-    let auth: Option<(String, i64)> = db
+    let status: Option<String> = db
         .query_row(
-            "SELECT status,icloud_login_at FROM mail_auth WHERE account_id=?1 AND channel=?2",
+            "SELECT status FROM mail_auth WHERE account_id=?1 AND channel=?2",
             params![account, channel],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    let (status, login_at) = auth.unwrap_or_default();
-    if channel == "SERVICE"
-        && service == "ICLOUD"
-        && (status == "REAUTH"
-            || status == "READY" && crate::icloud::deadline(login_at, now()).is_none())
-    {
+    if channel == "SERVICE" && service == "ICLOUD" && status.as_deref() == Some("REAUTH") {
         return Err(crate::icloud::LOGIN_EXPIRED.into());
     }
-    if status != "READY" {
+    if status.as_deref() != Some("READY") {
         return Err("请先在主邮箱管理中完成相应授权".into());
     }
     if channel=="IMAP"&&!db.query_row("SELECT EXISTS(SELECT 1 FROM mail_cursor c JOIN mail_account a ON c.account_id=a.id AND c.folder=a.folder WHERE a.id=?1 AND c.state='READY')",[account],|r|r.get::<_,bool>(0))?{
@@ -166,7 +161,7 @@ fn reserve_with(
 ) -> Result<Reservation> {
     let (account, alias, kind, label, count) = match work {
         Work::Receive { alias_id } | Work::Wait { alias_id, .. } => {
-            let account:String=db.query_row("SELECT account_id FROM mail_alias a JOIN mail_address d ON a.id=d.id WHERE a.id=? AND d.state='ACTIVE' AND d.deleted_at=0",[&alias_id],|r|r.get(0)).optional()?.ok_or("请先选择已启用的隐私邮箱")?;
+            let account = crate::routing::receiver(db, &alias_id)?;
             ready(db, &account, "IMAP")?;
             (account, alias_id, "RECEIVE", String::new(), 0)
         }
@@ -189,8 +184,14 @@ fn reserve_with(
             )
         }
     };
-    if let Some(value)=db.query_row("SELECT id FROM mail_job WHERE account_id=?1 AND kind=?2 AND state IN ('RUNNING','QUEUED')",params![account,kind],|r|r.get::<_,String>(0)).optional()?{
-        return if kind=="RECEIVE"{Ok(Reservation::Joined(value))}else{Err("该主邮箱正在创建地址，请等待完成".into())}
+    if let Some((key,other))=db.query_row("SELECT id,alias_id FROM mail_job WHERE account_id=?1 AND kind=?2 AND state IN ('RUNNING','QUEUED')",params![account,kind],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
+        if kind!="RECEIVE"{return Err("该主邮箱正在创建地址，请等待完成".into())}
+        let waiting=key.starts_with("wait-");
+        // 不同地址的等待不能共享命中结果。手动操作保留原有合并回执，界面展示已运行的任务类型。
+        if waiting && stop.window.is_some() && other!=alias {
+            return Err("该主邮箱已有其他收件或等待任务，请先停止或等待完成".into())
+        }
+        return Ok(Reservation::Joined(key));
     }
     let key = if stop.window.is_some() {
         format!("wait-{request_id}")

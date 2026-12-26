@@ -193,3 +193,148 @@ fn unified_inbox_benchmark() {
         assert!(data["body"].as_str().unwrap().contains("Offline message"));
     });
 }
+
+fn seed_direct_history(m: &Mailbox, source: &str, target: &str) {
+    let mut db = m.db().unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<750)
+        INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at)
+        SELECT 'addr'||i,'ALIAS','box'||i||'@icloud.com','box'||i||'@icloud.com','label'||i,i,i FROM n").unwrap();
+    tx.execute("INSERT INTO mail_alias(id,account_id,service,created_at,updated_at) SELECT id,?,'ICLOUD',created_at,updated_at FROM mail_address WHERE kind='ALIAS'", [source]).unwrap();
+    {
+        let mut insert=tx.prepare("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,received_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+            VALUES(?1,?2,?3,'INBOX',45,?4,?5,?6,?4,?7,0,?8,?4,?4)").unwrap();
+        let mut content=tx.prepare("INSERT INTO mail_content(message_id,protected_mime,created_at,updated_at) VALUES(?,?,1,1)").unwrap();
+        for i in 0..37500 {
+            let n = 1 + i % 750;
+            let to = match i % 100 {
+                0 => "work@163.com".to_owned(),
+                1 => format!("box{n}@icloud.com, box{}@icloud.com", 1 + n % 750),
+                _ => format!("box{n}@icloud.com"),
+            };
+            let raw=format!("To: {to}\r\nFrom: Demo <team@example.test>\r\nSubject: Test {i}\r\nMessage-ID: <{i}@example.test>\r\nDate: Sun, 20 Dec 2026 01:00:01 +0000\r\n\r\nDemo {i}\r\n");
+            let meta = imap::mime::metadata(raw.as_bytes(), None, raw.len() as u32);
+            let missing = i % 100 == 2;
+            let mut save = |key: String, account: &str, alias: &str| {
+                insert
+                    .execute(params![
+                        key,
+                        account,
+                        alias,
+                        54 + i,
+                        meta.sender,
+                        meta.subject,
+                        raw.len(),
+                        if missing { "UNREADABLE" } else { "COMPLETE" }
+                    ])
+                    .unwrap();
+                if !missing {
+                    content
+                        .execute(params![key, vault::seal(raw.as_bytes(), &key).unwrap()])
+                        .unwrap();
+                }
+            };
+            save(format!("m{i:05}"), target, target);
+            if i % 100 == 3 {
+                save(format!("old{i:05}"), source, &format!("addr{n}"));
+            }
+        }
+    }
+    tx.execute("UPDATE mail_cursor SET next_uid=37554", [])
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+#[test]
+#[ignore = "offline: protected 37,500 direct messages routed to 750 iCloud addresses"]
+fn route_history_benchmark() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = unified_tests::account(&m, "ICLOUD", "source@icloud.com");
+    let b = unified_tests::account(&m, storage::NETEASE, "work@163.com");
+    seed_direct_history(&m, &a, &b);
+    let preview = || {
+        call(
+            &m,
+            json!({"action":"previewReceiveRoute","sourceId":a,"targetId":b}),
+        )
+    };
+    timed("preview750", 21, |_| assert_eq!(preview()["count"], 750));
+    let token = preview()["token"].clone();
+    let start = Instant::now();
+    let task = call(
+        &m,
+        json!({"action":"applyReceiveRoute","sourceId":a,"targetId":b,"requestId":id(),"token":token}),
+    );
+    assert_eq!(
+        crate::routing::receiver(&m.db().unwrap(), "addr1").unwrap(),
+        b
+    );
+    println!("active_ms={:.3}", start.elapsed().as_secs_f64() * 1000.);
+    let status = || {
+        call(
+            &m,
+            json!({"action":"receiveRouteStatus","routeId":task["id"]}),
+        )
+    };
+    while status()["checked"] == 0 {
+        assert!(start.elapsed() < Duration::from_secs(30), "{}", status());
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    println!(
+        "first_batch_ms={:.3}",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    timed("open_during_archive", 100, |i| {
+        let page = call(
+            &m,
+            json!({"action":"messages","aliasId":format!("addr{}",1+i%750),"limit":50}),
+        );
+        std::hint::black_box(serde_json::to_vec(&page).unwrap());
+    });
+    let result = loop {
+        let t = status();
+        if t["state"] == "DONE" {
+            break t;
+        }
+        assert!(
+            t["state"] != "FAILED" && start.elapsed() < Duration::from_secs(240),
+            "{t}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    };
+    println!(
+        "total_ms={:.3} checked={} moved={} merged={} kept={}",
+        start.elapsed().as_secs_f64() * 1000.,
+        result["checked"],
+        result["moved"],
+        result["merged"],
+        result["kept"]
+    );
+    assert_eq!(result["checked"], 37500);
+    assert_eq!(result["moved"], 36375);
+    assert_eq!(result["merged"], 375);
+    assert_eq!(result["ambiguous"], 375);
+    assert_eq!(result["missing"], 375);
+    assert_eq!(
+        call(&m, json!({"action":"messages","aliasId":b}))["total"],
+        1125
+    );
+    for account in [&a, &b] {
+        assert_eq!(
+            cursor(&m.db().unwrap(), account, "INBOX")
+                .unwrap()
+                .unwrap()
+                .next,
+            37554
+        );
+    }
+    let items = (1..=500)
+        .map(|i| json!({"id":format!("addr{i}"),"revision":1}))
+        .collect::<Vec<_>>();
+    timed("removal_preview500", 7, |_| {
+        let v = call(&m, json!({"action":"aliasRemovalPreview","items":items}));
+        assert_eq!(v["items"].as_array().unwrap().len(), 500);
+    });
+}

@@ -1,7 +1,7 @@
 use super::{
     account_owner, parse, parse_alias,
     protocol::{self, Flow, Transport},
-    AddressKind,
+    AddressKind, Owner,
 };
 use crate::{
     email_key,
@@ -28,65 +28,96 @@ impl Mailbox {
         self.with_cloud_creation(&job.account, || {
             let target = self.read(|db| account_owner(db, &job.account))?;
             let stopped = || job.cancelled() || self.paused.load(Ordering::SeqCst);
-            let expired = || {
-                self.save_cloud_session(&target, None, &|| false)?;
-                Err(super::LOGIN_EXPIRED.into())
+            let Some(mut flow) = self.verified_cloud_flow(&target, &stopped, transport)? else {
+                return Err(super::LOGIN_EXPIRED.into());
             };
-            let Some(session) = self.restore_cloud_session(&target)? else {
-                return expired();
+            let key = match flow.account_key() {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    return Err(if self.check_cloud_session(&target, &mut flow)? {
+                        "Apple 未允许获取创建权限，请稍后重试"
+                    } else {
+                        super::LOGIN_EXPIRED
+                    }
+                    .into());
+                }
+                Err(error) => {
+                    self.defer_cloud_session(&target, &mut flow)?;
+                    return Err(error);
+                }
             };
-            let mut flow = Flow {
-                transport,
-                session,
-                stopped: &stopped,
-            };
-            if !flow.session_valid()? || flow.session.expired() {
-                return expired();
-            }
-            let Some(key) = flow.account_key()? else {
-                return expired();
-            };
-            // 申请前保存已验证的会话，清单拉取时间不变。
-            self.save_cloud_session(&target, Some(&flow.session), &stopped)?;
-            if flow.session.expired() {
-                return expired();
-            }
-            let mut reauth = false;
+            self.save_rotated_cloud_session(&target, &mut flow)?;
             let result = self.run_batch(job, report, |label| {
-                let outcome = create_one(self, &mut flow, &key, label);
-                reauth = outcome.as_ref().is_err_and(Failure::needs_apple_login);
+                // 上一项若未能持久化，先重试本地保存，不重发已确认的创建。
+                self.save_rotated_cloud_session(&target, &mut flow)
+                    .map_err(|e| Failure::Apple(e.to_string()))?;
+                let outcome = create_one(self, &target, &mut flow, &key, label);
+                if outcome.is_ok()
+                    && flow.session.rotated
+                    && self
+                        .save_cloud_session(
+                            &target,
+                            super::login::SessionUpdate::Verified(&flow.session),
+                            &|| false,
+                        )
+                        .is_ok()
+                {
+                    flow.session.rotated = false;
+                }
                 outcome
             });
-            if !reauth {
-                self.save_cloud_session(&target, Some(&flow.session), &|| false)?;
+            // 已发出的确认可能在用户停止后返回。保留其明确结果和凭据，不再发请求。
+            if flow.session.rotated {
+                let saved = self.save_cloud_session(
+                    &target,
+                    super::login::SessionUpdate::Verified(&flow.session),
+                    &|| false,
+                );
+                return result.and(saved);
             }
             result
         })
     }
 }
 
-fn rejected(status: u16) -> Failure {
+fn rejected(
+    mailbox: &Mailbox,
+    target: &Owner,
+    flow: &mut Flow<'_>,
+    status: u16,
+    submitted: bool,
+) -> Failure {
+    if status == 401 {
+        return match mailbox.check_cloud_session(target, flow) {
+            Ok(false) if submitted => Failure::AppleReauth,
+            Ok(false) => Failure::AppleExpiredBeforeSubmit,
+            Ok(true) => Failure::Apple("Apple 拒绝了创建请求，未重复提交".into()),
+            Err(e) => Failure::Apple(e.to_string()),
+        };
+    }
+    if let Err(e) = mailbox.defer_cloud_session(target, flow) {
+        return Failure::Apple(e.to_string());
+    }
     match status {
-        401 => Failure::AppleReauth,
         429 => Failure::Limited,
         403 => Failure::Apple("Apple 未允许创建，请检查隐藏邮件地址服务和账户权限".into()),
         _ => Failure::Apple(format!("Apple 未完成创建请求（HTTP {status}）")),
     }
 }
 
-fn create_one(mailbox: &Mailbox, flow: &mut Flow<'_>, key: &str, label: &str) -> Outcome {
-    if flow.session.expired() {
-        return Err(Failure::AppleExpiredBeforeSubmit);
-    }
+fn create_one(
+    mailbox: &Mailbox,
+    target: &Owner,
+    flow: &mut Flow<'_>,
+    key: &str,
+    label: &str,
+) -> Outcome {
     let response = flow.candidate(key).map_err(|e| {
-        if e.0 == super::LOGIN_EXPIRED {
-            Failure::AppleExpiredBeforeSubmit
-        } else {
-            Failure::Apple(e.to_string())
-        }
+        let _ = mailbox.defer_cloud_session(target, flow);
+        Failure::Apple(e.to_string())
     })?;
     if !(200..300).contains(&response.status) {
-        return Err(rejected(response.status));
+        return Err(rejected(mailbox, target, flow, response.status, false));
     }
     let data: Value = serde_json::from_slice(&response.data).map_err(|_| Failure::Rejected)?;
     let candidate = [&data["emailAddress"], &data["privateEmail"]["emailAddress"]]
@@ -99,6 +130,9 @@ fn create_one(mailbox: &Mailbox, flow: &mut Flow<'_>, key: &str, label: &str) ->
     if failed(&data) {
         return Err(Failure::Rejected);
     }
+    mailbox
+        .save_rotated_cloud_session(target, flow)
+        .map_err(|e| Failure::Apple(e.to_string()))?;
     // 申请候选地址还未提交创建。确认前核对本机主卡、直收和历史隐私地址，网络期间不持有锁。
     if mailbox
         .db()
@@ -113,17 +147,8 @@ fn create_one(mailbox: &Mailbox, flow: &mut Flow<'_>, key: &str, label: &str) ->
     if (flow.stopped)() {
         return Err(Failure::Apple("已停止，未提交创建".into()));
     }
-    if flow.session.expired() {
-        return Err(Failure::AppleExpiredBeforeSubmit);
-    }
     // 一旦确认请求已发出，取消只能阻止下一项。保留本次明确的响应，避免误判为未发送。
     let response = flow.confirm(key, &candidate, label);
-    if response
-        .as_ref()
-        .is_err_and(|e| e.0 == super::LOGIN_EXPIRED)
-    {
-        return Err(Failure::AppleExpiredBeforeSubmit);
-    }
     if let Ok(reply) = response {
         match reply.status {
             200..=299 => {
@@ -137,33 +162,28 @@ fn create_one(mailbox: &Mailbox, flow: &mut Flow<'_>, key: &str, label: &str) ->
                 }
             }
             408 | 500..=599 => {}
-            _ => return Err(rejected(reply.status)),
+            _ => return Err(rejected(mailbox, target, flow, reply.status, true)),
         }
     }
     // 仅确认结果不明确时允许一次只读核对。不得重发 PUT，不生成导入预览。
-    let list = flow.list_with_key(key);
-    let expired = matches!(list, Ok(None)) || flow.session.expired();
-    if let Ok(Some(bytes)) = list {
-        if let Some(created) = matching(&bytes, &candidate) {
-            return Ok(created);
+    let expired = match flow.list_with_key(key) {
+        Ok(None) => matches!(mailbox.check_cloud_session(target, flow), Ok(false)),
+        list => {
+            if let Ok(Some(bytes)) = list {
+                if let Some(created) = matching(&bytes, &candidate) {
+                    return Ok(created);
+                }
+            }
+            // 即使记录待验证状态失败，仍须保留待核对的候选地址。
+            let _ = mailbox.defer_cloud_session(target, flow);
+            false
         }
-    }
+    };
     Err(Failure::Unconfirmed { candidate, expired })
 }
 
 fn failed(data: &Value) -> bool {
-    [data, &data["privateEmail"]].into_iter().any(|entry| {
-        entry["success"] == false
-            || ["error", "errors", "serviceErrors"]
-                .iter()
-                .any(|key| match &entry[*key] {
-                    Value::Null | Value::Bool(false) => false,
-                    Value::String(s) => !s.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                    _ => true,
-                })
-    })
+    protocol::failed(data) || protocol::failed(&data["privateEmail"])
 }
 
 fn from_confirmation(mut data: Value, candidate: &str) -> Option<Created> {
@@ -217,7 +237,8 @@ fn matching(bytes: &[u8], candidate: &str) -> Option<Created> {
 
 #[cfg(all(test, windows))]
 #[test]
-fn icloud_expiry_at_first_candidate_preserves_unsent_job() {
+fn icloud_unreadable_session_after_claim_preserves_unsent_job() {
+    use super::login::SessionUpdate;
     use crate::{
         jobs::{reserve, Reservation, Work},
         tests::{call, setup},
@@ -226,7 +247,7 @@ fn icloud_expiry_at_first_candidate_preserves_unsent_job() {
     struct Offline;
     impl Transport for Offline {
         fn send(&self, _: reqwest::blocking::Request) -> Result<protocol::Reply> {
-            panic!("到期后不能发送候选地址或确认请求")
+            panic!("无可用凭据时不能发出请求")
         }
     }
     let (_dir, m, _, _) = setup();
@@ -238,7 +259,7 @@ fn icloud_expiry_at_first_candidate_preserves_unsent_job() {
     let target = account_owner(&m.db().unwrap(), &account_id).unwrap();
     let mut session = protocol::Session::default();
     session.login_at = crate::now();
-    m.save_cloud_session(&target, Some(&session), &|| false)
+    m.save_cloud_session(&target, SessionUpdate::Verified(&session), &|| false)
         .unwrap();
     let work = Work::Create {
         account_id,
@@ -249,17 +270,15 @@ fn icloud_expiry_at_first_candidate_preserves_unsent_job() {
     else {
         panic!("领取失败")
     };
-    // 模拟读取 Apple 账户信息后刚好到期。即使已登记发送意图，也不得把创建视为已提交。
-    session.login_at -= super::LIFETIME;
-    let mut flow = Flow {
-        transport: &Offline,
-        session,
-        stopped: &|| false,
-    };
+    m.db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_auth SET protected_value=X'00' WHERE account_id=? AND channel='SERVICE'",
+            [&target.id],
+        )
+        .unwrap();
     let mut report = Report::default();
-    let result = m.run_batch(&job, &mut report, |label| {
-        create_one(&m, &mut flow, "key", label)
-    });
+    let result = m.cloud_batch_with(&job, &mut report, &Offline);
     m.finish(&job, report, result).unwrap();
     let summary = call(&m, json!({"action":"snapshot"}));
     assert_eq!(summary["jobs"][0]["state"], "SKIPPED");

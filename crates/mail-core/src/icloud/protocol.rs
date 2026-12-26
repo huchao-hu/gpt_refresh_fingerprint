@@ -34,11 +34,47 @@ impl Reply {
             return Ok(());
         }
         Err(match self.status {
-            412 => "请先在 Apple 账户中确认最新条款，再重新登录".into(),
+            412 => "Apple 暂未允许此请求，请检查账户提示后重试".into(),
             429 => "Apple 请求过于频繁，请稍后再试".into(),
             403 => "Apple 未允许此操作，请检查账户和服务权限".into(),
             _ => format!("Apple 服务请求失败（HTTP {}）", self.status).into(),
         })
+    }
+    // HTTP 成功也可能返回业务错误，不能让错误响应删除本机上次验证过的凭据。
+    fn accepts_rotation(&self, path: &str) -> bool {
+        if !(200..300).contains(&self.status) {
+            return false;
+        }
+        let Ok(data) = self.json() else { return false };
+        if failed(&data) || failed(&data["privateEmail"]) {
+            return false;
+        }
+        let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+        match path {
+            "/account/manage" => present(&data["apiKey"]),
+            "/account/manage/email/private" => {
+                data["result"]["hmeEmails"].is_array()
+                    || (data["privateEmailList"].is_array()
+                        && data["inactivePrivateEmailList"].is_array())
+            }
+            "/account/manage/email/private/add" => {
+                present(&data["emailAddress"]) || present(&data["privateEmail"]["emailAddress"])
+            }
+            COMPLETE => [&data, &data["privateEmail"]].into_iter().any(|row| {
+                row["success"] == true
+                    || [
+                        "emailAddress",
+                        "email",
+                        "hme",
+                        "id",
+                        "privateEmailId",
+                        "anonymousId",
+                    ]
+                    .iter()
+                    .any(|key| present(&row[*key]))
+            }),
+            _ => false,
+        }
     }
     fn json(&self) -> Result<Value> {
         serde_json::from_slice(&self.data).map_err(|_| FORMAT.into())
@@ -97,9 +133,11 @@ impl Transport for Client {
 
 #[derive(Default)]
 pub(super) struct Session {
-    // 时间戳单独保存在 mail_auth。检查到期和安排续期时不需要解密会话。
+    // 登录时间只记录来源。调度只读 mail_auth 中的下次验证时间，不解密无关账户。
     pub login_at: i64,
     pub renew_at: i64,
+    // 已成功的业务请求可能轮换 Cookie 或 scnt，在下一次令牌复核前先持久化。
+    pub rotated: bool,
     cookies: CookieStore,
     scnt: String,
     auth_scnt: String,
@@ -118,10 +156,6 @@ struct Saved {
 }
 
 impl Session {
-    pub fn expired(&self) -> bool {
-        self.login_at != 0 && super::deadline(self.login_at, crate::now()).is_none()
-    }
-
     pub fn saved(&self, login: &str) -> Result<Zeroizing<Vec<u8>>> {
         let mut buf = Vec::new();
         cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.cookies, &mut buf)
@@ -186,9 +220,6 @@ impl Flow<'_> {
         body: Option<Value>,
         api_key: &str,
     ) -> Result<Reply> {
-        if self.session.expired() {
-            return Err(super::LOGIN_EXPIRED.into());
-        }
         let base = match site {
             Site::Portal | Site::Bootstrap => PORTAL,
             Site::Frame | Site::Login => ID,
@@ -271,14 +302,19 @@ impl Flow<'_> {
         if (self.stopped)() {
             return Err("拉取已取消".into());
         }
-        // 构造请求、等待前台操作释放锁或系统休眠时，可能恰好跨过截止时间。
-        if s.expired() {
-            return Err(super::LOGIN_EXPIRED.into());
-        }
         let reply = self.transport.send(req)?;
         // 已经发出的创建确认有明确结果时必须保存，取消只阻止后续请求。
         if path != COMPLETE && (self.stopped)() {
             return Err("拉取已取消".into());
+        }
+        // 业务接口拒绝请求时可能附带过期 Cookie。复核必须使用最后一次有效的会话。
+        if site == Site::Account && path != TOKEN {
+            if !(reply.headers.contains_key(SET_COOKIE) || reply.headers.contains_key("scnt"))
+                || !reply.accepts_rotation(path)
+            {
+                return Ok(reply);
+            }
+            s.rotated = true;
         }
         if site != Site::Bootstrap {
             for v in reply.headers.get_all(SET_COOKIE) {
@@ -387,17 +423,35 @@ impl Flow<'_> {
         if response.status == 401 {
             return Ok(false);
         }
+        // 单独的 403、409 等不能判定凭据失效。只有明确要求交互验证时才提示重新登录。
+        if !matches!(response.status, 200 | 409 | 412) {
+            response.require(200)?;
+        }
+        let token = response.json()?;
+        if token["hsa2Required"] == true
+            || token["hsaChallengeRequired"] == true
+            || token["twoFactorAuthenticationRequired"] == true
+            || token["isSessionValid"] == false
+        {
+            return Ok(false);
+        }
         response.require(200)?;
-        // Apple 的 timeOutInterval 以毫秒表示。旧响应不一定提供这个字段。
-        let idle = serde_json::from_slice::<Value>(&response.data)
-            .ok()
-            .and_then(|v| {
-                let n = &v["timeOutInterval"];
-                n.as_i64().or_else(|| n.as_str()?.parse().ok())
-            })
-            .filter(|ms| *ms > 0)
-            .unwrap_or(30 * 60 * 1000);
-        self.session.renew_at = crate::now().saturating_add(idle.saturating_mul(2) / 3);
+        if !token.is_object() || failed(&token) {
+            return Err(FORMAT.into());
+        }
+        // 按 Apple 空闲时间的三分之二安排下次检查。旧响应省略该字段时使用 20 分钟。
+        let interval = match token.get("timeOutInterval") {
+            Some(n) => {
+                let ms = n
+                    .as_i64()
+                    .or_else(|| n.as_str()?.parse().ok())
+                    .filter(|n| *n > 0)
+                    .ok_or(FORMAT)?;
+                (ms.saturating_mul(2) / 3).clamp(30_000, super::MAX_RENEW_MS)
+            }
+            None => super::MAX_RENEW_MS,
+        };
+        self.session.renew_at = crate::now().saturating_add(interval);
         Ok(true)
     }
 
@@ -408,6 +462,9 @@ impl Flow<'_> {
         }
         account.require(200)?;
         let info = account.json()?;
+        if failed(&info) {
+            return Err(FORMAT.into());
+        }
         let key = info["apiKey"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -449,6 +506,19 @@ impl Flow<'_> {
         response.require(200)?;
         Ok(Some(response.data))
     }
+}
+
+pub(super) fn failed(entry: &Value) -> bool {
+    entry["success"] == false
+        || ["error", "errors", "serviceErrors"]
+            .iter()
+            .any(|key| match &entry[*key] {
+                Value::Null | Value::Bool(false) => false,
+                Value::String(s) => !s.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                _ => true,
+            })
 }
 
 #[test]

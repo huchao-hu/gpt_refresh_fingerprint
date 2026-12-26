@@ -1,3 +1,4 @@
+use super::login::SessionUpdate;
 use super::protocol::{Reply, Session, Transport};
 use super::*;
 use crate::{
@@ -10,6 +11,11 @@ use std::cell::RefCell;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Confirmation {
     Http(u16),
+    RejectSession,
+    RejectKey,
+    RetryToken,
+    RejectCandidate,
+    LostThenUnauthorized,
     Disconnected,
     Empty,
     Errors,
@@ -37,10 +43,30 @@ impl Transport for Mock {
             || serde_json::from_slice::<Value>(req.body().unwrap().as_bytes().unwrap()).unwrap();
         let mut status = 200;
         let data = match path {
-            "/account/manage/gs/ws/token" => json!({}),
-            "/account/manage" => json!({"apiKey":"fixture"}),
+            "/account/manage/gs/ws/token" => {
+                if self.paths.borrow().len() > 1
+                    && matches!(
+                        self.confirmation,
+                        RejectSession | RejectCandidate | LostThenUnauthorized
+                    )
+                {
+                    status = 401;
+                } else if self.paths.borrow().len() > 1 && self.confirmation == RetryToken {
+                    status = 503;
+                }
+                json!({})
+            }
+            "/account/manage" => {
+                if self.confirmation == RejectKey {
+                    status = 401;
+                }
+                json!({"apiKey":"fixture"})
+            }
             "/account/manage/email/private/add" => {
                 assert_eq!(body(), json!({}));
+                if self.confirmation == RejectCandidate {
+                    status = 401;
+                }
                 json!({"privateEmail":{"emailAddress":"New@iCloud.com"}})
             }
             "/account/manage/email/private/add/complete" => {
@@ -49,7 +75,12 @@ impl Transport for Mock {
                     json!({"emailAddress":"new@icloud.com","label":"测试 1","note":""})
                 );
                 match self.confirmation {
-                    Disconnected => return Err("模拟提交后断线".into()),
+                    Disconnected | LostThenUnauthorized => return Err("模拟提交后断线".into()),
+                    RejectKey | RejectCandidate => panic!("申请被拒绝时禁止提交"),
+                    RejectSession | RetryToken => {
+                        status = 401;
+                        json!({})
+                    }
                     Empty => json!({}),
                     Errors => json!({"errors":["invalid"]}),
                     NestedFailure => json!({"privateEmail":{"success":false}}),
@@ -61,6 +92,9 @@ impl Transport for Mock {
                 }
             }
             "/account/manage/email/private" => {
+                if self.confirmation == LostThenUnauthorized {
+                    status = 401;
+                }
                 let mut rows = vec![json!({"emailAddress":"unrelated@icloud.com"})];
                 if self.found {
                     rows.push(json!({"emailAddress":"NEW@icloud.com","id":"new-id"}))
@@ -78,7 +112,7 @@ impl Transport for Mock {
 }
 
 #[test]
-fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
+fn manual_and_scheduled_icloud_creation_only_reconcile_uncertain_confirmation() {
     for (confirmation, found, expected) in [
         (Http(200), false, "SUCCEEDED"),
         (Disconnected, true, "SUCCEEDED"),
@@ -90,6 +124,11 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
         (NestedFailure, false, "FAILED"),
         (Http(503), false, "UNKNOWN"),
         (Http(401), false, "FAILED"),
+        (RetryToken, false, "FAILED"),
+        (RejectKey, false, "FAILED"),
+        (RejectSession, false, "FAILED"),
+        (RejectCandidate, true, "SKIPPED"),
+        (LostThenUnauthorized, false, "UNKNOWN"),
         (Http(429), false, "FAILED"),
     ] {
         let (_dir, m, _, _) = setup();
@@ -102,8 +141,8 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
             .to_owned();
         let target = owner(&m.db().unwrap(), &a).unwrap();
         let mut session = Session::default();
-        session.login_at = now();
-        m.save_cloud_session(&target, Some(&session), &|| false)
+        session.login_at = now() - 7 * 86_400_000;
+        m.save_cloud_session(&target, SessionUpdate::Verified(&session), &|| false)
             .unwrap();
         let successful = expected == "SUCCEEDED";
         let work = Work::Create {
@@ -139,12 +178,44 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
             "POST /account/manage/email/private/add",
             "PUT /account/manage/email/private/add/complete",
         ];
-        if matches!(confirmation, Disconnected | Empty | Mismatch | Http(503)) {
+        if confirmation == RejectCandidate {
+            paths.pop();
+        } else if confirmation == RejectKey {
+            paths.truncate(2);
+        }
+        if matches!(
+            confirmation,
+            Disconnected | Empty | Mismatch | Http(503) | LostThenUnauthorized
+        ) {
             paths.push("GET /account/manage/email/private");
+        }
+        if matches!(
+            confirmation,
+            Http(401)
+                | RejectKey
+                | RetryToken
+                | RejectSession
+                | RejectCandidate
+                | LostThenUnauthorized
+        ) {
+            paths.push("GET /account/manage/gs/ws/token");
         }
         assert_eq!(*mock.paths.borrow(), paths);
         let state = call(&m, json!({"action":"snapshot"}));
         assert_eq!(state["jobs"][0]["state"], expected);
+        let card = state["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == a)
+            .unwrap();
+        if matches!(confirmation, RetryToken | Http(429 | 503)) {
+            assert_eq!(card["serviceStatus"], "READY");
+            assert_eq!(card["cloudPending"], true);
+        } else if matches!(confirmation, RejectKey | Http(401)) {
+            assert_eq!(card["serviceStatus"], "READY");
+            assert_eq!(card["cloudPending"], false);
+        }
         if !successful {
             let detail = call(&m, json!({"action":"jobDetail","jobId":job.id}));
             assert_eq!(detail["items"][1]["state"], "NOT_SENT");
@@ -176,9 +247,13 @@ fn manual_and_scheduled_cloud_creation_only_reconcile_uncertain_confirmation() {
         if successful {
             assert!(db.prepare("SELECT 1 FROM mail_address d JOIN mail_alias a ON a.id=d.id WHERE a.account_id=? AND d.label='测试 1' AND a.remote_id='new-id' AND d.email='new@icloud.com'").unwrap().exists([&a]).unwrap());
         }
-        if confirmation == Http(401) {
-            assert!(jobs_reauth(&db, &a));
-        }
+        assert_eq!(
+            jobs_reauth(&db, &a),
+            matches!(
+                confirmation,
+                RejectSession | RejectCandidate | LostThenUnauthorized
+            )
+        );
     }
 }
 
@@ -205,7 +280,7 @@ fn icloud_direct_collision_rejects_candidate_before_confirmation() {
     let target = owner(&m.db().unwrap(), &account_id).unwrap();
     let mut session = Session::default();
     session.login_at = now();
-    m.save_cloud_session(&target, Some(&session), &|| false)
+    m.save_cloud_session(&target, SessionUpdate::Verified(&session), &|| false)
         .unwrap();
     let work = Work::Create {
         account_id,

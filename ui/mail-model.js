@@ -33,12 +33,37 @@
   const isDirect = a => !!a && (a.direct === true || (!!a.accountId && a.id === a.accountId));
   const addressService = a => isDirect(a) && a.service === "DUCK" ? "QQ" : a.service;
 
-  function filterAddresses(rows, filters, matched) {
+  // 只查管理主邮箱自己设置的收件目标。直收不转移，其他来源的整组也不跟随二次转移。
+  function receiveId(a, accounts) {
+    if (!a || isDirect(a)) return a?.accountId;
+    return accounts.get(a.accountId)?.receiveAccountId || a.accountId;
+  }
+
+  // 复用地址索引中的归属数，摘要刷新只遍历主邮箱，不遍历全部隐私地址。
+  function receiveGroups(accounts, aliases, aliasCounts) {
+    const groups = new Map();
+    for (const { id } of accounts) {
+      const direct = aliases.get(id);
+      const count = isDirect(direct) && !direct.deletedAt ? 1 : 0;
+      groups.set(id, { direct: count, owned: (aliasCounts.get(id) || 0) - count, count, sources: [] });
+    }
+    for (const { id, receiveAccountId } of accounts) {
+      const { owned } = groups.get(id);
+      const target = groups.get(receiveAccountId || id);
+      if (owned && target) {
+        target.count += owned;
+        target.sources.push({ id, count: owned });
+      }
+    }
+    return groups;
+  }
+
+  function filterAddresses(rows, filters, matched, accounts) {
     const { owner, service, status, term, match } = filters;
     const query = term.trim().toLowerCase();
     return rows.filter(a =>
       (status === "removed" ? !!a.deletedAt : !a.deletedAt && (status === "normal" || a.state === status)) &&
-      (!owner || a.accountId === owner) &&
+      (!owner || receiveId(a, accounts) === owner) &&
       (!service || addressService(a) === service) &&
       (!match || matched(a) === (match === "linked")) &&
       (!query || a.email.toLowerCase().includes(query) || (a.label || "").toLowerCase().includes(query) ||
@@ -72,5 +97,7 @@
     };
   }
 
-  window.MailModel = Object.freeze({ addressKey, uniqueKeys, indexAddresses, isDirect, addressService, filterAddresses, refreshQueue });
+  window.MailModel = Object.freeze({
+    addressKey, uniqueKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
+  });
 })();

@@ -5,7 +5,7 @@ use crate::{
 };
 use std::sync::Mutex;
 
-fn account(m: &Arc<Mailbox>, service: &str, login: &str) -> String {
+pub(super) fn account(m: &Arc<Mailbox>, service: &str, login: &str) -> String {
     let owner = if service == storage::NETEASE {
         m.add_163_with(
             login,
@@ -45,6 +45,104 @@ fn reserve(m: &Mailbox, work: Work) -> Job {
         panic!("job joined unexpectedly")
     };
     job
+}
+
+fn route(m: &Arc<Mailbox>, source: &str, target: &str) -> Value {
+    let preview = call(
+        m,
+        json!({"action":"previewReceiveRoute","sourceId":source,"targetId":target}),
+    );
+    assert_eq!(preview["blocked"], "");
+    let result = call(
+        m,
+        json!({"action":"applyReceiveRoute","sourceId":source,"targetId":target,"token":preview["token"],"requestId":id()}),
+    );
+    let start = std::time::Instant::now();
+    loop {
+        let state = call(
+            m,
+            json!({"action":"receiveRouteStatus","routeId":result["id"]}),
+        );
+        if state["state"] == "DONE" {
+            return state;
+        }
+        assert!(
+            state["state"] != "FAILED" && start.elapsed().as_secs() < 10,
+            "{state}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+fn receive_raw(m: &Arc<Mailbox>, alias: &str, account: &str, uid: u32, to: &str) -> u32 {
+    let job = reserve(
+        m,
+        Work::Receive {
+            alias_id: alias.into(),
+        },
+    );
+    assert_eq!(job.account, account);
+    let (session, _) = imap::tests::open_at(uid + 1, &bench::transcript(uid, &[(to.into(), true)]));
+    let mut report = Report::default();
+    m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+        .unwrap();
+    let result = report.added;
+    m.finish(&job, report, Ok(())).unwrap();
+    result
+}
+#[test]
+fn cross_route_history_late_delivery_and_local_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = account(&m, "ICLOUD", "studio@icloud.com");
+    let b = account(&m, storage::NETEASE, "target@163.com");
+    let child = alias(&m, &a, "note@icloud.com");
+    let to = "note@icloud.com, target@163.com";
+    let page = |alias: &str| call(&m, json!({"action":"messages","aliasId":alias}));
+    assert_eq!(receive_raw(&m, &b, &b, 54, to), 1);
+    let item = page(&b)["items"][0]["id"].clone();
+    let detail = |alias: &str| {
+        call(
+            &m,
+            json!({"action":"detail","aliasId":alias,"messageId":item}),
+        )
+    };
+    assert!(detail(&b)["body"]
+        .as_str()
+        .unwrap()
+        .contains("Offline message"));
+    let task = route(&m, &a, &b);
+    assert_eq!(task["moved"], 1);
+    assert_eq!(page(&b)["total"], 0);
+    assert_eq!(page(&child)["unread"], 0);
+    assert_eq!(page(&child)["items"][0]["id"], item);
+    assert!(m
+        .handle(
+            json!({"action":"deleteMessages","aliasId":b,"messageIds":[item]}),
+            &crate::tests::NoFiles
+        )
+        .is_err());
+    assert_eq!(receive_raw(&m, &a, &a, 54, to), 0);
+    assert_eq!(detail(&child)["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(page(&child)["total"], 1);
+    assert_eq!(page(&child)["unread"], 0);
+    assert_eq!(receive_raw(&m, &child, &b, 55, to), 1);
+    assert_eq!(page(&child)["total"], 2);
+    assert_eq!(page(&child)["unread"], 1);
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"deleteMessages","aliasId":child,"messageIds":[item]})
+        )["deleted"],
+        1
+    );
+    assert_eq!(
+        m.db()
+            .unwrap()
+            .query_row("SELECT count(*) FROM mail_content", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -763,4 +861,216 @@ fn pop_first_removed_child_is_never_fetched_or_restored_as_qq_direct() {
         call(&m, json!({"action":"messages","aliasId":a}))["total"],
         0
     );
+}
+
+#[test]
+fn cross_protocol_pair_survives_trailing_crlf_and_damaged_first_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = account(&m, "ICLOUD", "cloud@icloud.com");
+    let b = account(&m, "DUCK", "work@qq.com");
+    let x = alias(&m, &a, "x@icloud.com");
+    route(&m, &a, &b);
+    let mut db = m.db().unwrap();
+    let tx = db.transaction().unwrap();
+    let save = |account: &str, source: Source, body: &str| {
+        let mut raw=format!("Received: by {account}\r\nMessage-ID: <id@test>\r\nTo: x@icloud.com\r\nFrom: Sender <sender@example.test>\r\nDate: Thu, 24 Dec 2026 23:04:38 +0800\r\nSubject: Test\r\n\r\n{body}\r\n");
+        if matches!(source, Source::Pop(_)) {
+            raw.push_str("\r\n");
+        }
+        let mut meta = imap::mime::metadata(raw.as_bytes(), None, raw.len() as u32);
+        meta.content_state = "COMPLETE".into();
+        let mut original = Original::new();
+        let qq = account == b;
+        original.protect(raw.as_bytes(), qq).unwrap();
+        Archive {
+            account,
+            alias: &x,
+            folder: "INBOX",
+            validity: 45,
+            qq,
+        }
+        .store(&tx, source, &meta, original)
+        .unwrap()
+    };
+    assert!(save(&a, Source::Imap(54), "Same").is_some());
+    assert!(save(&b, Source::Pop([9; 32]), "Same").is_none());
+    assert!(save(&b, Source::Imap(54), "Same").is_none());
+    assert!(save(&b, Source::Imap(55), "Distinct").is_some());
+    tx.commit().unwrap();
+    let first: String = db
+        .query_row(
+            "SELECT id FROM mail_message WHERE account_id=?",
+            [&a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE mail_content SET protected_mime=X'01' WHERE message_id=?",
+        [&first],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE mail_account SET imap_login='changed@icloud.com' WHERE id=?",
+        [&a],
+    )
+    .unwrap();
+    drop(db);
+    let detail = m.detail(&x, &first).unwrap();
+    assert!(detail["body"].as_str().unwrap().contains("Same"));
+    assert_eq!(detail["deliveries"][0]["address"], "cloud@icloud.com");
+    assert_eq!(detail["deliveries"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        call(&m, json!({"action":"messages","aliasId":x}))["total"],
+        2
+    );
+}
+
+#[test]
+fn routed_wait_matches_only_current_child_and_legacy_copy_is_not_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = account(&m, "ICLOUD", "cloud@icloud.com");
+    let b = account(&m, storage::NETEASE, "target@163.com");
+    let x = alias(&m, &a, "x@icloud.com");
+    let y = alias(&m, &a, "y@icloud.com");
+    let to = "x@icloud.com";
+    assert_eq!(receive_raw(&m, &x, &a, 54, to), 1);
+    m.db()
+        .unwrap()
+        .execute("UPDATE mail_message SET delivery_digest=NULL", [])
+        .unwrap();
+    route(&m, &a, &b);
+    let wait = |key: &str| Work::Wait {
+        alias_id: key.into(),
+        started_at: now(),
+    };
+    let job = reserve(&m, wait(&x));
+    assert_eq!(job.account, b);
+    assert!(jobs::reserve(&m.db().unwrap(), wait(&y), &id(), 0).is_err());
+    let batch = [
+        (to.into(), true),
+        ("y@icloud.com".into(), true),
+        (to.into(), true),
+    ];
+    let (session, _) = imap::tests::open_at(57, &bench::transcript(54, &batch));
+    let mut report = Report::default();
+    m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+        .unwrap();
+    assert_eq!(report.added, 2);
+    assert_eq!(report.counts[&y], 1);
+    assert_eq!(report.wait.as_ref().unwrap().matched, 1);
+    assert_eq!(
+        cursor(&m.db().unwrap(), &b, "INBOX").unwrap().unwrap().next,
+        57
+    );
+    assert_eq!(
+        cursor(&m.db().unwrap(), &a, "INBOX").unwrap().unwrap().next,
+        55
+    );
+}
+
+#[test]
+fn historical_batches_resume_after_failure_and_reopen_without_cursor_changes() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = account(&m, "ICLOUD", "cloud@icloud.com");
+    let b = account(&m, storage::NETEASE, "target@163.com");
+    let x = alias(&m, &a, "x@icloud.com");
+    let job = reserve(
+        &m,
+        Work::Receive {
+            alias_id: b.clone(),
+        },
+    );
+    let batch = vec![("x@icloud.com".to_owned(), true); 51];
+    let (session, _) = imap::tests::open_at(105, &bench::transcript(54, &batch));
+    let mut report = Report::default();
+    m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+        .unwrap();
+    m.finish(&job, report, Ok(())).unwrap();
+    m.db().unwrap().execute_batch("CREATE TRIGGER fail_last BEFORE UPDATE OF archive_alias_id ON mail_message
+        WHEN OLD.id=(SELECT max(id) FROM mail_message) BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    let preview = call(
+        &m,
+        json!({"action":"previewReceiveRoute","sourceId":a,"targetId":b}),
+    );
+    let task = call(
+        &m,
+        json!({"action":"applyReceiveRoute","sourceId":a,"targetId":b,"token":preview["token"],"requestId":id()}),
+    );
+    let wait_for = |m: &Arc<Mailbox>, expected: &str| {
+        let start = Instant::now();
+        loop {
+            let r = call(
+                m,
+                json!({"action":"receiveRouteStatus","routeId":task["id"]}),
+            );
+            if r["state"] == expected {
+                return r;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "{r}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    assert_eq!(wait_for(&m, "FAILED")["moved"], 50);
+    assert_eq!(crate::routing::receiver(&m.db().unwrap(), &x).unwrap(), b);
+    call(&m, json!({"action":"resumeRearchive","routeId":task["id"]}));
+    assert_eq!(wait_for(&m, "FAILED")["checked"], 50);
+    assert!(m.pause(Duration::from_secs(3)));
+    // 模拟已经请求继续、最后一批提交之前退出。
+    m.db()
+        .unwrap()
+        .execute_batch(
+            "DROP TRIGGER fail_last;UPDATE mail_rearchive_task SET state='RUNNING',error=''",
+        )
+        .unwrap();
+    drop(m);
+    let reopened = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let done = wait_for(&reopened, "DONE");
+    assert_eq!(done["moved"], 51);
+    assert_eq!(done["checked"], 51);
+    assert_eq!(
+        call(&reopened, json!({"action":"messages","aliasId":x}))["total"],
+        51
+    );
+    assert_eq!(
+        cursor(&reopened.db().unwrap(), &b, "INBOX")
+            .unwrap()
+            .unwrap()
+            .next,
+        105
+    );
+}
+
+#[test]
+fn two_sources_share_target_and_only_prior_addresses_follow_late_delivery() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let a = account(&m, "ICLOUD", "cloud@icloud.com");
+    let b = account(&m, storage::NETEASE, "target@163.com");
+    let c = account(&m, "DUCK", "work@qq.com");
+    let x = alias(&m, &a, "x@icloud.com");
+    let y = alias(&m, &c, "y@duck.com");
+    let z = alias(&m, &b, "z@duck.com");
+    route(&m, &a, &b);
+    route(&m, &c, &b);
+    route(&m, &b, &c);
+    {
+        let db = m.db().unwrap();
+        for (child, expected) in [(&x, &b), (&y, &b), (&z, &c), (&a, &a), (&b, &b), (&c, &c)] {
+            assert_eq!(crate::routing::receiver(&db, child).unwrap(), *expected);
+        }
+    }
+    let later = alias(&m, &a, "later@icloud.com");
+    route(&m, &c, &c);
+    let db = m.db().unwrap();
+    let book = |key: &str| AddressBook::load(&db, key, &settings(&db, key).unwrap()).unwrap();
+    assert!(!book(&a).entries.contains_key("later@icloud.com"));
+    assert!(book(&b).entries.contains_key("later@icloud.com"));
+    assert!(book(&b).entries.contains_key("y@duck.com"));
+    assert!(book(&a).entries.contains_key("x@icloud.com"));
+    assert_eq!(crate::routing::receiver(&db, &later).unwrap(), b);
+    assert_eq!(crate::routing::receiver(&db, &y).unwrap(), c);
 }

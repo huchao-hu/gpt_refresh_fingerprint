@@ -12,10 +12,14 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        9 => return Ok(()),
-        1..=8 if read_only => return Err("请先在主窗口升级邮箱库".into()),
-        2..=8 => return migrate_message_metadata(db, version),
-        1 => (),
+        10 => return Ok(()),
+        1..=9 if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        1..=9 => {
+            crate::routing::backup(db, version)?;
+            if version >= 2 {
+                return migrate_message_metadata(db, version);
+            }
+        }
         0 if !read_only => {
             let tx = db.transaction()?;
             let tables: i64 = tx.query_row(
@@ -60,7 +64,16 @@ fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
     if version < 8 {
         tx.execute_batch(include_str!("migrate_v8.sql"))?;
     }
-    tx.execute_batch(include_str!("migrate_v9.sql"))?;
+    if version < 9 {
+        tx.execute_batch(include_str!("migrate_v9.sql"))?;
+    }
+    tx.execute_batch(include_str!("migrate_v10.sql"))?;
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? || tx.prepare(
+        "SELECT 1 FROM mail_account a WHERE NOT EXISTS (SELECT 1 FROM mail_receive_route WHERE source_id=a.id AND active=1)
+         OR NOT EXISTS(SELECT 1 FROM mail_alias WHERE id=a.id AND account_id=a.id)"
+    )?.exists([])? {
+        return Err("邮箱关联数据异常，升级已回滚".into());
+    }
     tx.commit()?;
     Ok(())
 }
@@ -221,13 +234,9 @@ fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         v["region"] = Value::String(r.get(23)?);
         v["appleLogin"] = Value::String(r.get(24)?);
         v["lastPullAt"] = Value::from(r.get::<_, i64>(25)?);
-        if v["serviceStatus"] == "READY" {
-            if let Some(expires) = crate::icloud::deadline(r.get(26)?, now()) {
-                v["cloudExpiresAt"] = Value::from(expires);
-            } else {
-                v["serviceStatus"] = Value::from("REAUTH");
-            }
-        }
+        v["cloudPending"] = Value::Bool(
+            v["serviceStatus"] == "READY" && r.get_ref(26)?.as_str()? == crate::icloud::PENDING,
+        );
     }
     v["schedule"] = if let Some(enabled) = r.get::<_, Option<bool>>(13)? {
         json!({
@@ -246,6 +255,7 @@ fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
 pub struct KnownAliases {
     count: i64,
     first: String,
+    revision: Option<i64>,
 }
 
 pub fn snapshot(
@@ -273,7 +283,7 @@ fn read_snapshot(
         ifnull(c.initialized_at,0),ifnull(c.last_checked_at,0),s.enabled,s.cron_expr,s.zone_id,s.create_count,
         s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993),
         coalesce(nullif(sv.login_region,''),a.region),
-        coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0),coalesce(sv.icloud_login_at,0)
+        coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0),coalesce(sv.error_code,'')
         FROM mail_address d JOIN mail_account a ON d.id=a.id
         LEFT JOIN mail_auth im ON im.account_id=a.id AND im.channel='IMAP'
         LEFT JOIN mail_auth sv ON sv.account_id=a.id AND sv.channel='SERVICE'
@@ -285,9 +295,18 @@ fn read_snapshot(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut data = json!({"readOnly":read_only,"capabilities":{"duck":true,"icloud":cfg!(windows),"sync":cfg!(windows),"directSync":cfg!(windows)}});
     data["accounts"] = Value::Array(accounts);
+    crate::routing::snapshot(db, &mut data)?;
     data["jobs"] = Value::Array(crate::jobs::history(db)?);
+    let revision: i64 = db
+        .prepare_cached("SELECT address_revision FROM mail_route_epoch WHERE id=1")?
+        .query_row([], |r| r.get(0))?;
+    data["addressVersion"] = revision.into();
     if summary_only {
         let Some(known) = known else { return Ok(data) };
+        if known.revision.is_some_and(|v| v != revision) {
+            data["aliases"] = Value::Array(address_index(db, None)?);
+            return Ok(data);
+        }
         let count: i64 = db
             .prepare_cached("SELECT count(*) FROM mail_alias")?
             .query_row([], |row| row.get(0))?;
@@ -356,7 +375,7 @@ pub fn unread_counts(db: &Connection, ids: &[String]) -> Result<Value> {
     if !ids.is_empty() {
         let marks = vec!["?"; ids.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
-            "SELECT alias_id,count(*) FROM mail_message WHERE read_at=0 AND alias_id IN ({marks}) GROUP BY alias_id"
+            "SELECT display_alias_id,count(*) FROM mail_message WHERE read_at=0 AND merged_into IS NULL AND display_alias_id IN ({marks}) GROUP BY display_alias_id"
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(ids))?;
         while let Some(row) = rows.next()? {
@@ -598,6 +617,12 @@ fn change_one(db: &mut Connection, edit: &Edit, operation: &str) -> Result<bool>
     }
     if main&&removed!=0&&tx.query_row("SELECT EXISTS(SELECT 1 FROM mail_alias a JOIN mail_address d ON d.id=a.id WHERE a.account_id=? AND a.id<>a.account_id AND d.deleted_at=0)",[&owner],|r|r.get::<_,bool>(0))? {
         return Err("请先处理仍关联的隐私地址".into())
+    }
+    if main && removed!=0 && tx.prepare_cached("SELECT 1 FROM mail_receive_route WHERE target_id=?1 AND source_id<>?1 AND active=1")?.exists([&owner])? {
+        return Err("该主邮箱仍在为其他账户收件，请先转移关联的隐私地址组".into());
+    }
+    if main && removed!=0 && tx.prepare_cached("SELECT 1 FROM mail_receive_route WHERE source_id=?1 AND target_id<>?1 AND active=1")?.exists([&owner])? {
+        return Err("该账户仍关联其他收件邮箱，请先将本组收件转回本邮箱".into());
     }
     if main && (new == "DISABLED" || removed != 0) {
         tx.execute("UPDATE mail_schedule SET enabled=0,next_due_at=0,revision=revision+1,updated_at=?2 WHERE account_id=?1",params![owner,t])?;

@@ -8,6 +8,7 @@ mod jobs;
 mod perf_tests;
 mod provider;
 mod receive;
+mod routing;
 mod schedule;
 mod storage;
 #[cfg(test)]
@@ -112,6 +113,8 @@ pub struct Mailbox {
     clock: Mutex<schedule::Clock>,
     cloud_scan_at: AtomicI64,
     cloud_worker: AtomicBool,
+    cloud_renewed: std::sync::Condvar,
+    rearchiving: AtomicBool,
     scheduler_wake: std::sync::Condvar,
 }
 struct Permit(Arc<Mailbox>);
@@ -156,7 +159,7 @@ impl Mailbox {
         if !read_only {
             jobs::recover(&mut db)?;
         }
-        Ok(Arc::new(Self {
+        let mailbox = Arc::new(Self {
             db: Mutex::new(db),
             import_reads: Mutex::default(),
             _writer: writer,
@@ -169,8 +172,14 @@ impl Mailbox {
             clock: Mutex::default(),
             cloud_scan_at: AtomicI64::new(now() + 5_000),
             cloud_worker: AtomicBool::new(false),
+            cloud_renewed: std::sync::Condvar::new(),
+            rearchiving: AtomicBool::new(false),
             scheduler_wake: std::sync::Condvar::new(),
-        }))
+        });
+        if !read_only {
+            mailbox.recover_rearchive()?;
+        }
+        Ok(mailbox)
     }
     pub fn read_only(&self) -> bool {
         self.read_only
@@ -220,10 +229,13 @@ impl Mailbox {
             std::thread::sleep(Duration::from_millis(25))
         }
     }
-    pub fn resume(&self) {
+    pub fn resume(self: &Arc<Self>) {
         if let Ok(mut clock) = self.clock.lock() {
             *clock = schedule::Clock::default()
         }
         self.paused.store(false, Ordering::SeqCst);
+        if !self.read_only {
+            let _ = self.recover_rearchive();
+        }
     }
 }

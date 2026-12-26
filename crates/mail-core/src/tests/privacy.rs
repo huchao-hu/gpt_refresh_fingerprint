@@ -5,6 +5,7 @@ fn existing_qq_upgrades_once_without_changing_disabled_alias_cursor_or_read_stat
     let (dir, m, owner, child) = setup();
     ready(&m, &owner, "IMAP");
     let db = m.db().unwrap();
+    routing::strip_routes(&db);
     db.execute_batch("DROP TRIGGER qq_delivery_address;
         DROP TRIGGER icloud_delivery_address;
         ALTER TABLE mail_auth DROP COLUMN icloud_login_at;

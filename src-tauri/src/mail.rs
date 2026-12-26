@@ -70,12 +70,25 @@ pub(super) fn start(app: &AppHandle, state: Arc<AppRuntimeState>) {
             let Ok(dir) = directory(&app) else { return };
             let path = dir.join("mail.sqlite3");
             let mut writer = None;
+            let mut open_failed = false;
             while !state.shutdown_flag.load(Ordering::SeqCst) {
                 if !state.singleton_conflict.load(Ordering::SeqCst)
                     && !state.mail.paused.load(Ordering::SeqCst)
                 {
                     if writer.is_none() && path.is_file() {
-                        writer = state.mail.get(&app, true).ok().filter(|m| !m.read_only());
+                        // 升级失败时不在每个调度周期重跑迁移。用户打开邮箱重试成功后复用新实例。
+                        let opened = if open_failed {
+                            state.mail.slot.lock().ok().and_then(|slot| slot.clone())
+                        } else {
+                            match state.mail.get(&app, true) {
+                                Ok(mail) => Some(mail),
+                                Err(_) => {
+                                    open_failed = true;
+                                    None
+                                }
+                            }
+                        };
+                        writer = opened.filter(|m| !m.read_only());
                     }
                     if let Some(m) = &writer {
                         let _ = m.tick();

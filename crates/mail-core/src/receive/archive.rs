@@ -5,6 +5,7 @@ pub(super) struct Original {
     id: String,
     protected: Option<Vec<u8>>,
     key: Option<pop::Key>,
+    digest: Option<pop::Key>,
 }
 
 impl Original {
@@ -13,14 +14,138 @@ impl Original {
             id: id(),
             protected: None,
             key: None,
+            digest: None,
         }
     }
 
     pub fn protect(&mut self, raw: &[u8], qq: bool) -> Result<()> {
         self.key = qq.then(|| pop::fingerprint(raw));
+        self.digest = Some(delivery_digest(raw));
         self.protected = Some(vault::seal(raw, &self.id)?);
         Ok(())
     }
+}
+
+// 只忽略明确属于传输路径的头字段。缺少任一原始身份字段时，必须整个原件相同。
+pub(super) fn delivery_digest(raw: &[u8]) -> pop::Key {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    let mut seen = 0u8;
+    let mut skip = false;
+    let mut remaining = raw;
+    while let Some(end) = remaining.iter().position(|b| *b == b'\n') {
+        let (line, rest) = remaining.split_at(end + 1);
+        remaining = rest;
+        if line == b"\r\n" || line == b"\n" {
+            if seen != 15 {
+                break;
+            }
+            hash.update(line);
+            // QQ 的 POP3 可能补行尾。只有四个身份字段齐全时才兼容此差异。
+            let end = remaining
+                .iter()
+                .rposition(|b| !matches!(b, b'\n' | b'\r'))
+                .map_or(0, |i| i + 1);
+            hash.update(&remaining[..end]);
+            return hash.finalize().into();
+        }
+        if !line[0].is_ascii_whitespace() {
+            let Some(colon) = line.iter().position(|b| *b == b':') else {
+                break;
+            };
+            let name = &line[..colon];
+            skip = [
+                b"received".as_slice(),
+                b"return-path",
+                b"delivered-to",
+                b"x-original-to",
+                b"x-envelope-to",
+                b"envelope-to",
+            ]
+            .iter()
+            .any(|field| name.eq_ignore_ascii_case(field));
+            for (i, field) in [b"message-id".as_slice(), b"from", b"date", b"subject"]
+                .iter()
+                .enumerate()
+            {
+                if name.eq_ignore_ascii_case(field) && !line[colon + 1..].trim_ascii().is_empty() {
+                    if seen & (1 << i) != 0 {
+                        return Sha256::digest(raw).into();
+                    }
+                    seen |= 1 << i;
+                }
+            }
+        }
+        if !skip {
+            hash.update(line)
+        }
+    }
+    Sha256::digest(raw).into()
+}
+
+// v9 的原件没有跨账户摘要。只为同地址、同发件人和主题的旧投递补算。
+// 逐封取出并在锁外解密，损坏的原件不作合并依据，也不阻塞新邮件。
+pub(super) fn index_legacy(
+    mailbox: &crate::Mailbox,
+    alias: &str,
+    account: &str,
+    mail: &imap::Fetched,
+) -> Result<()> {
+    if alias == account {
+        return Ok(());
+    }
+    let mut after = 0i64;
+    loop {
+        let candidate = mailbox.read(|db| {
+            Ok(db.prepare_cached(
+                "SELECT m.rowid,m.id,c.protected_mime FROM mail_message m INDEXED BY archive_identity
+                 JOIN mail_content c ON c.message_id=m.id AND c.format_version=1
+                 WHERE m.display_alias_id=? AND m.delivery_digest IS NULL AND m.merged_into IS NULL
+                 AND m.rowid>? AND m.account_id<>? AND m.sender=? AND m.subject=?
+                 AND m.content_state='COMPLETE' ORDER BY m.rowid LIMIT 1",
+            )?.query_row(params![alias, after, account, mail.sender, mail.subject], |r| {
+                Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,Vec<u8>>(2)?))
+            }).optional()?)
+        })?;
+        let Some((row, id, protected)) = candidate else {
+            break;
+        };
+        after = row;
+        if let Ok(raw) = vault::open(&protected, &id) {
+            let digest = delivery_digest(&raw);
+            mailbox.db()?.prepare_cached("UPDATE mail_message SET delivery_digest=?
+                WHERE id=? AND display_alias_id=? AND delivery_digest IS NULL AND merged_into IS NULL")?
+                .execute(params![digest,id,alias])?;
+        }
+    }
+    Ok(())
+}
+
+// 同地址、跨实际账户、完整内容摘要相同，且候选唯一。第二份真实投递仍独立保存。
+pub(super) fn counterpart(
+    db: &Connection,
+    alias: &str,
+    account: &str,
+    key: &pop::Key,
+) -> Result<Option<String>> {
+    let mut q = db.prepare_cached(
+        "SELECT id,account_id FROM mail_message WHERE display_alias_id=?1
+        AND delivery_digest=?2 AND merged_into IS NULL LIMIT 2",
+    )?;
+    let mut rows = q.query(params![alias, key])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let id = row.get::<_, String>(0)?;
+    if row.get_ref(1)?.as_str().ok() == Some(account)
+        || rows.next()?.is_some()
+        || db
+            .prepare_cached("SELECT 1 FROM mail_message WHERE merged_into=? AND account_id=?")?
+            .exists(params![id, account])?
+    {
+        return Ok(None);
+    }
+    Ok(Some(id))
 }
 
 #[derive(Clone, Copy)]
@@ -113,9 +238,9 @@ impl Archive<'_> {
     ) -> Result<bool> {
         const WINDOW_MS: i64 = 300_000;
         let mut find = tx.prepare_cached(
-            "SELECT m.id,c.protected_mime FROM mail_message m INDEXED BY alias_time
+            "SELECT m.id,c.protected_mime FROM mail_message m INDEXED BY display_time
             JOIN mail_content c ON c.message_id=m.id
-            WHERE m.alias_id=?1 AND m.account_id=?2 AND m.folder=?3 AND m.uid_validity=?4
+            WHERE m.display_alias_id=?1 AND m.account_id=?2 AND m.folder=?3 AND m.uid_validity=?4
             AND m.received_at BETWEEN ?5-?9 AND ?5+?9 AND m.qq_key IS NULL
             AND m.size_bytes BETWEEN ?6-4 AND ?6+4 AND m.subject=?7 AND m.sender=?8
             ORDER BY m.received_at DESC,m.id DESC LIMIT 4",
@@ -193,10 +318,22 @@ impl Archive<'_> {
             .sent_date
             .filter(|_| self.qq && m.content_state != "COMPLETE")
             .map(|d| d.to_rfc822());
+        let cross = self.account != self.alias
+            && !tx
+                .prepare_cached("SELECT 1 FROM mail_alias WHERE account_id=? AND id=?")?
+                .exists(params![self.account, self.alias])?;
+        let duplicate = match &original.digest {
+            Some(key) if self.account != self.alias => {
+                counterpart(tx, self.alias, self.account, key)?
+            }
+            _ => None,
+        };
         let mut insert = tx.prepare_cached(
             "INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
-            received_at,size_bytes,has_attachment,content_state,created_at,updated_at,qq_key,qq_uidl,summary_date)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16)
+            received_at,size_bytes,has_attachment,content_state,created_at,updated_at,qq_key,qq_uidl,summary_date,
+            archive_alias_id,merged_into,delivery_digest,ingest_route_id,receipt_login)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19,
+              (SELECT max(route_id) FROM mail_receive_route),(SELECT trim(imap_login) FROM mail_account WHERE id=?2))
             ON CONFLICT(account_id,folder,uid_validity,uid) DO NOTHING RETURNING gpt_related",
         )?;
         let stored = insert
@@ -204,7 +341,7 @@ impl Archive<'_> {
                 params![
                     original.id,
                     self.account,
-                    self.alias,
+                    if cross { self.account } else { self.alias },
                     self.folder,
                     self.validity,
                     uid,
@@ -217,7 +354,10 @@ impl Archive<'_> {
                     now(),
                     original.key,
                     uidl,
-                    summary_date
+                    summary_date,
+                    cross.then_some(self.alias),
+                    duplicate,
+                    original.digest
                 ],
                 |r| r.get::<_, bool>(0),
             )
@@ -231,7 +371,7 @@ impl Archive<'_> {
                 .execute(params![original.id, raw, now()])?;
             }
         }
-        Ok(stored)
+        Ok(stored.filter(|_| duplicate.is_none()))
     }
 }
 
