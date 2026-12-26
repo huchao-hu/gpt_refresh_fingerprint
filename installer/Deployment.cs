@@ -2,8 +2,10 @@ using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Threading;
 
 internal static class Deployment
@@ -102,6 +104,38 @@ internal static class Deployment
         throw new IOException("请先从系统托盘彻底退出 Codex Aegis（含便携版），再重试。");
     }
 
+    // 先将两个文件解压到暂存目录并核对原文件摘要，全部通过后才允许替换旧版本。
+    internal static void Extract(string name, Stream target, Action<int,string> progress)
+    {
+        var source = Assembly.GetExecutingAssembly();
+        using (var packed = source.GetManifestResourceStream(name))
+        using (var checksum = source.GetManifestResourceStream(name + ".sha256"))
+        {
+            if (packed == null || packed.Length == 0 || checksum == null || checksum.Length != 64)
+                throw new InvalidDataException("安装包缺少必要文件，请重新下载。");
+            using (var expected = new StreamReader(checksum))
+            using (var gzip = new GZipStream(packed, CompressionMode.Decompress))
+            using (var hash = SHA256.Create())
+            {
+                var buffer = new byte[65536];
+                int count, last = -1;
+                while ((count = gzip.Read(buffer, 0, buffer.Length)) > 0)
+                {
+                    target.Write(buffer, 0, count);
+                    hash.TransformBlock(buffer, 0, count, null, 0);
+                    if (name != App) continue;
+                    int percent = (int)(packed.Position * 70 / packed.Length);
+                    if (percent == last) continue;
+                    progress(percent, "正在写入应用文件");
+                    last = percent;
+                }
+                hash.TransformFinalBlock(new byte[0], 0, 0);
+                if (!String.Equals(BitConverter.ToString(hash.Hash).Replace("-", ""), expected.ReadToEnd(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("安装包文件校验失败，请重新下载。");
+            }
+        }
+    }
+
     internal static void Install(string path, bool desktop, Action<int,string> progress, bool updating = false)
     {
         if (updating && Installed == null)
@@ -124,17 +158,8 @@ internal static class Deployment
             {
                 foreach (string name in Files)
                 {
-                    using (var src = Assembly.GetExecutingAssembly().GetManifestResourceStream(name))
                     using (var dst = new FileStream(Path.Combine(stage, name), FileMode.CreateNew))
-                    {
-                        var buffer = new byte[262144];
-                        int count;
-                        while ((count = src.Read(buffer, 0, buffer.Length)) > 0)
-                        {
-                            dst.Write(buffer, 0, count);
-                            if (name == App) progress((int)(src.Position*70/src.Length), "正在写入应用文件");
-                        }
-                    }
+                        Extract(name, dst, progress);
                 }
                 progress(75, updating ? "正在替换旧版本" : "正在安装 Codex Aegis");
                 foreach (string name in Files)

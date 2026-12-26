@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Windows;
 using System.Reflection;
 using System.Windows.Media;
@@ -9,6 +10,33 @@ using System.Windows.Media.Imaging;
 
 public static class InstallerChecks
 {
+    static void CheckPayloads(string root)
+    {
+        int last = -1;
+        using (var output = new MemoryStream())
+        {
+            Deployment.Extract(Deployment.App, output, (percent, message) => {
+                if (percent <= last || percent > 70) throw new Exception("Invalid extraction progress");
+                last = percent;
+            });
+            if (last != 70 || !output.ToArray().SequenceEqual(File.ReadAllBytes(Path.Combine(root, "app.bin"))))
+                throw new Exception("Application extraction failed");
+        }
+        using (var output = new MemoryStream())
+        {
+            Deployment.Extract(Deployment.Uninstaller, output, (percent, message) => {
+                throw new Exception("Unexpected uninstaller progress");
+            });
+            if (!output.ToArray().SequenceEqual(File.ReadAllBytes(Path.Combine(root, "remove.bin"))))
+                throw new Exception("Uninstaller extraction failed");
+        }
+        foreach (string name in new[] { "mismatch", "missing", "partial" })
+        {
+            try { Deployment.Extract(name, Stream.Null, null); throw new Exception("Accepted invalid resource: " + name); }
+            catch (InvalidDataException) {}
+        }
+    }
+
     static void CheckLayout(Window window, int minHeight, int maxHeight, string filename)
     {
         var panel = (FrameworkElement)window.Content;
@@ -27,6 +55,7 @@ public static class InstallerChecks
 
     public static void Run(string root)
     {
+        CheckPayloads(root);
         if (!Deployment.IsUpgrade("0.1.9", "0.1.10") || Deployment.IsUpgrade(null, "0.1.10")
             || Deployment.IsUpgrade("0.1.10", "0.1.10") || Deployment.IsUpgrade("0.1.10", "0.1.9"))
             throw new Exception("Unexpected upgrade notification");

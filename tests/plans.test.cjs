@@ -82,6 +82,24 @@ test("两页共用账号的套餐，切号后只更新确认升级的 A，保留
   assert.doesNotMatch([...saved.values()].join(), /@|unrelated|earlier/);
 });
 
+test("切换后新卡片从未知更新为 BUSINESS，旧的同步结果不会覆盖新卡片", async () => {
+  const page = open();
+  page.setCards([account]);
+  await flush();
+  page.report({ A: "PLUS" }, 1800000000);
+  const a = page.mount("A");
+  page.setCards([other, account]);
+  await flush();
+  const b = page.mount("B");
+  assert.equal(b.textContent, "—");
+  page.report({ A: "PLUS", B: "BUSINESS" }, 1800000005);
+  page.report({ B: "PRO 100" }, 1800000000, page.calls[0].revision);
+  assert.equal(a.textContent, "PLUS");
+  assert.equal(b.textContent, "BUSINESS");
+  assert.equal(b.dataset.plan, "BUSINESS");
+  assert.equal(page.mount("B").textContent, "BUSINESS");
+});
+
 test("不可用、未确认、未知档位和重启都不会丢失最后一次可靠结果", async () => {
   const saved = new Map();
   const first = open(saved);

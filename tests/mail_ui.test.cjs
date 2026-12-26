@@ -378,6 +378,63 @@ test("账号联动只认唯一的完整地址，打码不泄露地址、标签�
   view.api.close();
 });
 
+test("联动只保留双方唯一的地址，增量同名、移除、打码和账号变更后重新核对", async () => {
+  const view = fixture({ data: { aliases: [...aliases] } });
+  const first = { email: aliases[0].email.toUpperCase() };
+  const other = { email: "unused@example.test" };
+  await view.openInbox({ accounts: [first, other] });
+  assert.match(view.body(), /已匹配账号/);
+  view.store.aliases.unshift({ ...aliases[0], id: "copy", state: "DISABLED" });
+  await view.api.refresh(false, true);
+  assert.doesNotMatch(view.body(), /已匹配账号/);
+  view.store.aliases[0].deletedAt = 123;
+  await view.api.refresh(false);
+  assert.match(view.body(), /已匹配账号/);
+  view.api.context({ privacy: true, accounts: [first, other] });
+  assert.doesNotMatch(view.body(), /已匹配账号/);
+  view.api.context({ privacy: false, accounts: [other, first] });
+  assert.match(view.body(), /已匹配账号/);
+  view.api.context({ accounts: [other, first, first] });
+  assert.doesNotMatch(view.body(), /已匹配账号/);
+  view.api.close();
+});
+
+test("复用未筛选地址时，关闭打码仍重新绘制左侧地址和选择控件", async () => {
+  const view = fixture();
+  await view.openInbox({ privacy: true });
+  const work = view.el("mailWork");
+  const list = view.el("aliasList");
+  // 模拟双栏仍挂载，避免测试只走清空整个页面的路径。
+  const inbox = {};
+  work.querySelector = selector => selector === ".split" ? work : selector === ".inbox" ? inbox : null;
+  list.parentElement = {};
+  view.api.context({ privacy: false });
+  await tick();
+  assert.match(list.parentElement.outerHTML, /first@example\.test/);
+  assert.match(list.parentElement.outerHTML, /mailAliasSelection/);
+  view.api.close();
+});
+
+test("邮件列表和批量删除预览使用相同的本地日历日期", async () => {
+  const noon = new Date();
+  noon.setHours(12, 0, 0, 0);
+  const today = noon.getTime();
+  const yesterday = noon.setDate(noon.getDate() - 1);
+  const lastYear = new Date(new Date(today).getFullYear() - 1, 5, 9).getTime();
+  const items = [today, yesterday, lastYear].map((receivedAt, i) => ({ ...message, id: "date" + i, receivedAt }));
+  const view = fixture({ handle: { messages: () => ({ total: items.length, items }) } });
+  await view.openInbox();
+  const dates = [...view.letters().matchAll(/<time>([^<]+)<\/time>/g)].map(m => m[1]);
+  assert.equal(dates[0], "12:00");
+  assert.equal(dates[1], "昨天");
+  assert.ok(dates[2].includes(String(new Date(lastYear).getFullYear())));
+  view.el("mailPickAll").checked = true;
+  view.change("mailPickAll");
+  await view.click("deletePicked");
+  for (const date of dates) assert.ok(view.el("mailDialog").html.includes(date));
+  view.api.close();
+});
+
 test("按 GPT 账号筛选随本地快照更新，打码时清除关联条件，不主动收件", async () => {
   const view = fixture();
   await view.openInbox({ accounts: [{ email: aliases[0].email }] });
@@ -1700,6 +1757,29 @@ test("收件关系变化即使只有摘要也重算筛选，历史整理通知�
   view.api.close();
 });
 
+test("历史整理只刷新受影响的邮件列表，合并通知时不丢失其他收件目标", async () => {
+  const view = masterFixture();
+  await view.api.open();
+  await view.click("of:n163");
+  const notice = accountId => {
+    for (const fn of view.listeners) fn({ payload: { kind: "REARCHIVE", accountId } });
+  };
+  view.calls.length = 0;
+  notice("cloud");
+  await view.flushSearch();
+  await tick();
+  assert.deepEqual(view.calls.map(c => c.action), ["snapshot"]);
+  view.calls.length = 0;
+  notice("cloud");
+  notice("n163");
+  notice("owner");
+  await view.flushSearch();
+  await tick();
+  assert.deepEqual(view.calls.map(c => c.action), ["snapshot", "unreadCounts", "messages"]);
+  assert.equal(view.calls.at(-1).aliasId, "n163");
+  view.api.close();
+});
+
 test("只读窗口不可更改关系或恢复任务，邮件详情显示合并后的各收件来源", async () => {
   const view = routingFixture({ detail: () => ({ body: "内容", deliveries: [
     { accountId: "cloud", address: "original@icloud.com", receivedAt: 1700000000000 }, { accountId: "n163", receivedAt: 1700000000100 },
@@ -2247,7 +2327,30 @@ test("iCloud 待验证时允许使用服务，通知合并读取本地最新状�
   assert.equal(view.timers.size, 0);
 });
 
-test("iCloud 多账户只在明确点击时拉取，切换、刷新、登录和关闭不会发送清单请求",async()=>{
+test("隐私邮箱工具栏不显示 iCloud 登录和拉取，主邮箱卡片仍保留两个操作", async () => {
+  for (const serviceStatus of ["REAUTH", "READY", "PENDING"]) {
+    const cloud = { ...account, service: "ICLOUD", serviceStatus };
+    const privacy = { ...aliases[0], service: "ICLOUD" };
+    const view = fixture({ data: {
+      accounts: [netease, cloud], aliases: [ownAddress, privacy], capabilities: { icloud: true, sync: true },
+    } });
+    await view.openInbox();
+    for (const action of ["alias:0", "alias:1", "removed"]) {
+      await view.click(action);
+      if (action === "alias:1") assert.equal(view.calls.at(-1).aliasId, privacy.id);
+      assert.doesNotMatch(view.body(), /data-mail="(?:cloudLogin:|sync:|quickPull")/);
+      assert.match(view.body(), /data-mail="jobs"/);
+      assert.match(view.body(), /data-mail="newAlias"/);
+    }
+    await view.click("masters");
+    assert.match(view.body(), /data-mail="cloudLogin:owner"/);
+    assert.match(view.body(), /data-mail="sync:owner"/);
+    assert.ok(!view.calls.some(c => ["icloudLogin", "syncPreview"].includes(c.action)));
+    view.api.close();
+  }
+});
+
+test("多个 iCloud 账户从各自主邮箱卡片登录和拉取，切换和刷新不会发送清单请求",async()=>{
   const cloud={...account,service:"ICLOUD",serviceStatus:"READY"};
   const other={...cloud,id:"another",email:"other@example.com",serviceStatus:"PENDING"};
   const view=fixture({data:{accounts:[cloud,other],capabilities:{sync:true}},handle:{
@@ -2259,18 +2362,14 @@ test("iCloud 多账户只在明确点击时拉取，切换、刷新、登录和�
   await view.api.refresh();
   await view.click("masters");
   await view.click("inbox");
-  await view.click("quickPull");
-  view.el("mailCloudOwner").value="another";
-  view.change("mailCloudOwner");
-  assert.match(view.el("mailDialog").html,/data-mail="sync:another" disabled/);
+  assert.doesNotMatch(view.body(),/quickPull|拉取隐私邮箱|cloudLogin:/);
+  await view.click("masters");
+  assert.match(view.body(),/data-mail="sync:another" disabled/);
   await view.click("cloudLogin:another");
   view.el("mailApplePassword").value="fixture";
   await view.click("loginIcloud");
   assert.equal(view.el("mailDialog").open,false);
-  assert.match(view.body(),/quickPull/);
-  await view.click("quickPull");
-  view.el("mailCloudOwner").value="another";
-  view.change("mailCloudOwner");
+  assert.match(view.body(),/data-mail="sync:another"(?! disabled)/);
   assert.equal(view.calls.filter(c=>c.action==="syncPreview").length,0);
   await view.click("sync:another");
   assert.deepEqual(view.calls.filter(c=>c.action==="syncPreview").map(c=>c.accountId),["another"]);

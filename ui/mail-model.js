@@ -18,15 +18,29 @@
     return found;
   }
 
-  function indexAddresses(rows) {
-    const aliases = new Map(), aliasCounts = new Map(), keys = [];
+  // 账号一侧已经校验过完整邮箱。只保留能匹配的键，避免为每个隐私地址常驻一份小写副本。
+  function linkedKeys(rows, accountKeys) {
+    const keys = [];
+    if (accountKeys.size) {
+      for (const row of rows) {
+        if (row.deletedAt) continue;
+        const key = (row.email || "").trim().toLowerCase();
+        if (accountKeys.has(key)) keys.push(key);
+      }
+    }
+    return uniqueKeys(keys);
+  }
+
+  function indexAddresses(rows, accountKeys) {
+    const aliases = new Map(), aliasCounts = new Map();
+    let aliasCount = 0;
     for (const row of rows) {
       aliases.set(row.id, row);
       if (row.deletedAt) continue;
       aliasCounts.set(row.accountId, (aliasCounts.get(row.accountId) || 0) + 1);
-      keys.push(addressKey(row.email));
+      aliasCount++;
     }
-    return { aliases, aliasCounts, aliasCount: keys.length, aliasKeys: uniqueKeys(keys) };
+    return { aliases, aliasCounts, aliasCount, aliasKeys: linkedKeys(rows, accountKeys) };
   }
 
   // 直收地址与主邮箱共用同一个 ID。QQ 的服务标识与其 Duck 子地址相同。
@@ -58,9 +72,11 @@
     return groups;
   }
 
-  function filterAddresses(rows, filters, matched, accounts) {
+  function filterAddresses(rows, filters, matched, accounts, activeCount) {
     const { owner, service, status, term, match } = filters;
     const query = term.trim().toLowerCase();
+    // 无过滤且没有已移除地址时，分页只读原顺序即可。
+    if (activeCount === rows.length && status === "normal" && !owner && !service && !match && !query) return rows;
     return rows.filter(a =>
       (status === "removed" ? !!a.deletedAt : !a.deletedAt && (status === "normal" || a.state === status)) &&
       (!owner || receiveId(a, accounts) === owner) &&
@@ -98,6 +114,6 @@
   }
 
   window.MailModel = Object.freeze({
-    addressKey, uniqueKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
+    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
   });
 })();

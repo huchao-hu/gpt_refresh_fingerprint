@@ -53,7 +53,7 @@
   // 只有进入邮箱页才获取本机数据。手动收件和后台创建计划相互独立。
   const pageSize = 50;
   const {
-    addressKey, uniqueKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
+    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
   } = window.MailModel;
   const $ = id => document.getElementById(id);
   const panel = () => $("panel-mail");
@@ -75,18 +75,31 @@
   const localTime = new Intl.DateTimeFormat("zh-CN", time);
   const localDay = new Intl.DateTimeFormat("zh-CN", monthDay);
   const localDate = new Intl.DateTimeFormat("zh-CN", { ...monthDay, year: "numeric" });
-  const fullDate = (ts, zone) => ts
-    ? (zone ? new Intl.DateTimeFormat("zh-CN", { ...dateOptions, timeZone: zone }) : localDateTime).format(ts)
-    : "—";
-  function shortDate(ts) {
+  const zonedDates = new Map();
+  function fullDate(ts, zone) {
     if (!ts) return "—";
-    const d = new Date(ts),
-      today = new Date();
-    if (today.toDateString() === d.toDateString()) return localTime.format(d);
-    const sameYear = d.getFullYear() === today.getFullYear();
-    today.setDate(today.getDate() - 1);
-    if (today.toDateString() === d.toDateString()) return "昨天";
-    return (sameYear ? localDay : localDate).format(d);
+    if (!zone) return localDateTime.format(ts);
+    let formatter = zonedDates.get(zone);
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("zh-CN", { ...dateOptions, timeZone: zone });
+      if (zonedDates.size >= 8) zonedDates.delete(zonedDates.keys().next().value);
+      zonedDates.set(zone, formatter);
+    }
+    return formatter.format(ts);
+  }
+  // 每次绘制用同一组本地日期边界。跨年或夏令时切换时仍按日历判断昨天。
+  function messageDates() {
+    const date = new Date();
+    const year = date.getFullYear();
+    const today = date.setHours(0, 0, 0, 0);
+    const tomorrow = date.setDate(date.getDate() + 1);
+    const yesterday = date.setDate(date.getDate() - 2);
+    return ts => {
+      if (!ts) return "—";
+      if (ts >= today && ts < tomorrow) return localTime.format(ts);
+      if (ts >= yesterday && ts < today) return "昨天";
+      return (new Date(ts).getFullYear() === year ? localDay : localDate).format(ts);
+    };
   }
   const bytes = n =>
     n >= 1048576 ? (n / 1048576).toFixed(1) + " MiB" : n >= 1024 ? Math.ceil(n / 1024) + " KB" : (n || 0) + " B";
@@ -196,8 +209,7 @@
   // 只核对双方唯一、未打码的收件地址。直收地址也参与匹配。
   function matched(a) {
     if (ui.mask || !enabled(a) || a.directIssue) return false;
-    const key = addressKey(a.email);
-    return ui.accountKeys.has(key) && ui.aliasKeys.has(key);
+    return ui.aliasKeys.has(addressKey(a.email));
   }
   function resetQuery() {
     ui.query = "";
@@ -220,7 +232,9 @@
     ui.detailVersion++;
   }
   function reconcile() {
-    ui.visible = filterAddresses(ui.data.aliases, ui.filters, matched, ui.accounts);
+    ui.visible = filterAddresses(ui.data.aliases, ui.filters, matched, ui.accounts, ui.aliasCount);
+    // 无过滤时复用原数组，不能靠数组引用判断打码、勾选或筛选条件是否已重置。
+    if (ui.panes) ui.panes.resetList = true;
     let index = ui.visible.findIndex(a => a.id === ui.selected);
     if (index < 0) {
       index = Math.min(ui.nextAliasIndex ?? 0, ui.visible.length - 1);
@@ -313,7 +327,7 @@
         delete data.newAliases;
       }
       const hasAddresses = Array.isArray(data.aliases);
-      if (hasAddresses) Object.assign(ui, indexAddresses(data.aliases));
+      if (hasAddresses) Object.assign(ui, indexAddresses(data.aliases, ui.accountKeys));
       else data.aliases = ui.data.aliases;
       const finished = reconcileRunning(current, data.jobs);
       if (finished.length) {
@@ -410,10 +424,12 @@
   }
   function context({ privacy, accounts = [] }) {
     if (!ui) return;
-    const keys = accounts.map(a => addressKey(a.email)).filter(Boolean);
-    const changed = ui.keys.join("\n") !== keys.join("\n");
-    ui.keys = keys;
-    if (changed) ui.accountKeys = uniqueKeys(keys);
+    const keys = privacy ? new Set() : uniqueKeys(accounts.map(a => addressKey(a.email)));
+    const changed = keys.size !== ui.accountKeys.size || [...keys].some(key => !ui.accountKeys.has(key));
+    if (changed) {
+      ui.accountKeys = keys;
+      if (ui.data) ui.aliasKeys = linkedKeys(ui.data.aliases, keys);
+    }
     if (ui.mask === !!privacy) {
       if (changed && ui.data) {
         if (ui.filters.match) setFilters(ui.filters);
@@ -452,7 +468,6 @@
       cloudVersion: 0,
       single: panel().clientWidth < 800,
       mask: !!privacy,
-      keys: [],
       accountKeys: new Set(),
       filters: filterDefaults(),
       masterPage: 0,
@@ -511,12 +526,18 @@
           if (payload?.kind === "RECEIVE_PROGRESS") return receiveProgress(payload);
           if (["ICLOUD_SESSION", "RECEIVE_ROUTE", "REARCHIVE"].includes(payload?.kind)) {
             // 合并同批通知。历史整理会改动直收与隐私地址的本地邮件，会话更新只重读摘要。
-            current.reloadMail ||= payload.kind !== "ICLOUD_SESSION";
+            // 整理只影响对应的收件目标。路由切换或缺少目标时仍刷新整个可见范围。
+            if (payload.kind === "RECEIVE_ROUTE" || (payload.kind === "REARCHIVE" && !payload.accountId)) {
+              current.noticeAccounts = null;
+            } else if (payload.kind === "REARCHIVE" && current.noticeAccounts !== null) {
+              (current.noticeAccounts ??= new Set()).add(payload.accountId);
+            }
             current.noticeTimer ??= setTimeout(() => {
               if (current !== ui) return;
               current.noticeTimer = null;
-              refresh(current.reloadMail, true);
-              current.reloadMail = false;
+              const accounts = current.noticeAccounts;
+              current.noticeAccounts = undefined;
+              refresh(accounts !== undefined, true, accounts);
             }, 150);
             return;
           }
@@ -573,7 +594,6 @@
     ui.groups?.clear();
     ui.routeTasks?.clear();
     ui.accountKeys.clear();
-    ui.keys = [];
     ui = null;
   }
 
@@ -592,8 +612,8 @@
     // 缓存的只是空列表外框。正文、图片和邮件行不在此处留副本。
     const shell = showInbox && !reading ? inbox() : "";
     const ownerEmail = owner(filters.owner)?.email;
-    ui.panes = { single, visible, aliasId, aliasPage, filters, showList, showInbox, toolbar, shell, ownerEmail };
-    const newList = !sameLayout || before.visible !== visible || before.aliasPage !== aliasPage ||
+    ui.panes = { single, aliasId, aliasPage, filters, showList, showInbox, toolbar, shell, ownerEmail };
+    const newList = !sameLayout || before.resetList || before.aliasPage !== aliasPage ||
       before.ownerEmail !== ownerEmail;
     const newInbox = showInbox && !keepReader && (!sameLayout || reading ||
       before.aliasId !== aliasId || before.shell !== shell);
@@ -686,7 +706,6 @@
       ? add
       : btn("任务记录", "jobs", "history", "secondary task") +
         (removedView() ? btn("返回地址列表", "inbox", "back") : btn("已移除 " + (aliases.length - ui.aliasCount), "removed", "history")) +
-        cloudShortcut(active) +
         btn("新增隐私邮箱", "newAlias", "plus", "primary", readOnly);
     const toolbar = `<div class="toolbar">
       <div class="tabs">${tab("masters", "layers", "主邮箱", active.length)}${tab("inbox", "tray", "隐私邮箱", ui.aliasCount)}</div>
@@ -1054,6 +1073,7 @@
   function deleteDialog(items) {
     if (!items.length || !canDeleteMail() || !selected()) return;
     const n = items.length, attachments = items.filter(m => m.hasAttachment).length;
+    const shortDate = messageDates();
     const rows = items.map(m => {
       const from = senderInfo(m.sender).name;
       return `<div class="line deletion-row">${face(from)}<div class="grow"><strong>${esc(m.subject || "（无主题）")}</strong>
@@ -1102,6 +1122,7 @@
         mini("prev", "prevPage", "上一页", !ui.offset) +
         `${1 + ui.offset / pageSize} / ${Math.ceil(list.total / pageSize)}` +
         mini("next", "nextPage", "下一页", ui.offset + pageSize >= list.total);
+    const shortDate = messageDates();
     el.innerHTML = list.items.length
       ? list.items
           .map((m, i) => {
@@ -2463,20 +2484,6 @@
       btn(cloudLoginLabel(m), "cloudLogin:" + m.id, "shield", ready ? "secondary compact" : "primary compact", blocked)
     }${btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary compact", blocked || !ready || !canPull(m))}</div>`;
   }
-  function cloudShortcut(accounts) {
-    const options = accounts.filter(m => canPull(m) && enabled(m));
-    if (!options.length) return "";
-    if (options.length === 1) return cloudActions(options[0]);
-    return btn("拉取隐私邮箱", "quickPull", "pull", "secondary cloud-quick", !writable());
-  }
-  function chooseCloud(accountId) {
-    const options = ui.data.accounts.filter(m => canPull(m) && enabled(m));
-    if (!options.length || !writable()) return;
-    const m = options.find(m => m.id === accountId) || options[0];
-    present({ kind: "chooseCloud" }, "选择 iCloud 主邮箱", "cloud",
-      select("目标主邮箱", "mailCloudOwner", options.map(item => [item.id, item.email]), m.id) + cloudTarget(m),
-      cancel + cloudActions(m));
-  }
   function cloudLogin(m) {
     if (!canLogin(m) || !enabled(m) || !writable()) return;
     const cn = m.region === "CN" || m.region === "CHINA";
@@ -3182,7 +3189,6 @@
     if (id === "mailSelectAll") updateBulk(checked);
     if (e.target.hasAttribute("data-bulk")) updateBulk();
     if (id === "mailOwner" && ui.modal.kind === "newAlias") updateAliasForm();
-    if (id === "mailCloudOwner" && ui.modal?.kind === "chooseCloud") chooseCloud(value);
     if (id === "mailActive" && ui.modal.kind === "editAlias")
       e.target.previousElementSibling.textContent = checked ? "已启用" : "已停用";
     if (id === "mailConfirm") {
@@ -3510,8 +3516,6 @@
         return previewPage(modal, Number(param), modal.filter);
       case "sync":
         return pullDialog(owner(param));
-      case "quickPull":
-        return chooseCloud(selected()?.accountId);
       case "cloudLogin":
         return cloudLogin(owner(param));
       case "cloudFilter":

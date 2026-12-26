@@ -445,9 +445,7 @@
 
 /* iCloud 登录和清单核对 */
 #panel-mail .toolbar-actions { flex-wrap: wrap; }
-#panel-mail .btn.cloud-quick { color: #c3e4ff; border-color: #4a7399; background: #1b3752; }
-#panel-mail .btn.cloud-quick:hover { background: #264c72; }
-#panel-mail .cloud-foot, #panel-mail .toolbar-actions:has(.cloud-actions), #panel-mail .pair:has(.cloud-actions) { flex-wrap: wrap; }
+#panel-mail .cloud-foot, #panel-mail .pair:has(.cloud-actions) { flex-wrap: wrap; }
 #panel-mail .line.cloud-actions { gap: 8px; flex-wrap: wrap; }
 #panel-mail .cloud-actions .btn { white-space: nowrap; }
 #panel-mail .cloud-actions .btn:disabled { background: #1c2a3e; color: #9aacc4; border-color: #344560; box-shadow: none; }

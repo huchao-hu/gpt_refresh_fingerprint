@@ -17,7 +17,16 @@
 
   const validMinutes = n => Number.isInteger(n) && n >= 1 && n <= 4294967295;
   const validTime = t => Number.isSafeInteger(t) && t > 0 && t <= 8640000000000;
-  const formatTime = t => new Date(t * 1000).toLocaleString("zh-CN", { hour12: false });
+  // 同一份摘要中的卡片共用同步时间，滚动复用节点时只格式化一次。
+  const clock = new Intl.DateTimeFormat("zh-CN", { hour12: false, dateStyle: "short", timeStyle: "medium" });
+  let lastTime, lastText;
+  function formatTime(time) {
+    if (lastTime !== time) {
+      lastText = clock.format(time * 1000);
+      lastTime = time;
+    }
+    return lastText;
+  }
   try {
     const saved = Number(localStorage.getItem(intervalKey));
     if (validMinutes(saved)) minutes = saved;
@@ -45,7 +54,9 @@
     }
     let changed = false;
     let matched = 0;
-    for (const [key, plan] of Object.entries(badges)) {
+    for (const key in badges) {
+      if (!Object.hasOwn(badges, key)) continue;
+      const plan = badges[key];
       if (!labels.has(plan)) continue;
       matched++;
       const previous = cache.get(key);

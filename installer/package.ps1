@@ -1,5 +1,6 @@
 param([Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\payload.ps1"
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $framework = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
 $compiler = "$framework\csc.exe"
@@ -22,9 +23,22 @@ $sources = @('installer\Window.cs','installer\Deployment.cs','installer\Data.cs'
 & $compiler @options "/out:$stage\Uninstall.exe" @sources
 if ($LASTEXITCODE) { throw 'Uninstaller compilation failed' }
 $setup = "dist\CodexAegis-Setup-v$Version.exe"
-& $compiler @options "/out:$setup" "/resource:$app,CodexAegis.exe" "/resource:$stage\Uninstall.exe,Uninstall.exe" @sources
+$payloads = [ordered]@{ 'CodexAegis.exe' = $app; 'Uninstall.exe' = "$stage\Uninstall.exe" }
+$resources = foreach ($name in $payloads.Keys) {
+    New-AegisPayload -Source $payloads[$name] -Stage $stage -Name $name
+}
+& $compiler @options "/out:$setup" @resources @sources
 if ($LASTEXITCODE -or (Get-Item $setup).VersionInfo.ProductVersion -ne $Version) { throw 'Setup verification failed' }
-$resources = [Reflection.Assembly]::LoadFile((Resolve-Path $setup).Path).GetManifestResourceNames()
-foreach ($name in 'Window.xaml','brand.png','CodexAegis.exe','Uninstall.exe') {
-    if ($name -notin $resources) { throw "Missing resource $name" }
+$assembly = [Reflection.Assembly]::LoadFile((Resolve-Path $setup).Path)
+foreach ($name in 'Window.xaml','brand.png') {
+    if ($name -notin $assembly.GetManifestResourceNames()) { throw "Missing resource $name" }
+}
+foreach ($name in $payloads.Keys) {
+    Assert-AegisPayload -Assembly $assembly -Name $name -Source $payloads[$name]
+}
+$size = (Get-Item -LiteralPath $setup).Length
+Write-Host "Verified Setup size: $size bytes"
+if ($env:GITHUB_STEP_SUMMARY) {
+    "Codex Aegis Setup v$Version · $([math]::Round($size / 1MB, 2)) MiB ($size bytes)" |
+        Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
 }

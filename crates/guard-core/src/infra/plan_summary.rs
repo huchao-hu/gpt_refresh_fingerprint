@@ -2,7 +2,8 @@
 use chrono::DateTime;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -35,8 +36,15 @@ pub struct CardIdentity {
 }
 
 pub struct PlanIndex {
-    rows: Vec<Summary>,
+    rows: Vec<IndexedPlan>,
+    by_email: Vec<usize>,
     pub read_at: i64,
+}
+
+struct IndexedPlan {
+    id: Box<str>,
+    email: Option<Box<str>>,
+    badge: Option<&'static str>,
 }
 
 fn root() -> Option<PathBuf> {
@@ -112,13 +120,17 @@ fn read_index(dir: &Path) -> Option<Vec<Summary>> {
     Some(index.accounts)
 }
 
-fn email_key(email: &str) -> Option<String> {
+fn email_key(email: &str) -> Option<Cow<'_, str>> {
     let value = email.trim();
     let (name, domain) = value.split_once('@')?;
     if name.is_empty() || domain.is_empty() || domain.contains('@') || value.contains('*') {
         return None;
     }
-    Some(value.to_ascii_lowercase())
+    Some(if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(value)
+    })
 }
 
 fn expiry_seconds(value: &str) -> Option<i64> {
@@ -134,28 +146,44 @@ fn expiry_seconds(value: &str) -> Option<i64> {
         })
 }
 
-fn label(row: &Summary, now: i64) -> Option<&'static str> {
-    let value = row.plan_type.as_deref()?.trim().to_ascii_lowercase();
-    let normalized = value
-        .split([' ', '_', '-'])
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-");
-    let plan = match normalized.strip_prefix("chatgpt-").unwrap_or(&normalized) {
-        "free" => "FREE",
-        "go" => "GO",
-        "plus" => "PLUS",
-        "prolite" | "pro-lite" | "pro-5x" | "codex-pro-5x" | "pro-100" | "chatgptprolite" => {
-            "PRO 100"
+fn subscription_label(raw: &str) -> Option<&'static str> {
+    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '_' | '-');
+    let normalized = raw.trim_matches(separator).to_ascii_lowercase();
+    // 摘要可能是 chatgptplusplan，也可能是 ChatGPT Plus Plan。
+    let name = normalized.strip_prefix("chatgpt").unwrap_or(&normalized);
+    let name = name.strip_suffix("plan").unwrap_or(name);
+    let parts: Vec<_> = name.split(separator).filter(|s| !s.is_empty()).collect();
+    if parts.contains(&"api") || parts.contains(&"apikey") {
+        return None;
+    }
+    // 沿用 Cockpit Tools 的套餐优先级，避免把 self_serve_business_prolite 显示为个人 Pro。
+    for (part, badge) in [
+        ("enterprise", "ENTERPRISE"),
+        ("business", "BUSINESS"),
+        ("team", "TEAM"),
+        ("edu", "EDU"),
+        ("go", "GO"),
+        ("plus", "PLUS"),
+    ] {
+        if parts.contains(&part) {
+            return Some(badge);
         }
-        "pro" | "pro-20x" | "codex-pro-20x" | "pro-200" | "chatgptpro" => "PRO 200",
-        "promax" | "pro-max" | "pro-500" | "chatgptpromax" => "PRO 500",
-        "team" => "TEAM",
-        "business" => "BUSINESS",
-        "enterprise" => "ENTERPRISE",
-        "edu" => "EDU",
+    }
+    // Pro 只显示可确认的档位，未知档位保留上一次可靠结果。
+    Some(match parts.as_slice() {
+        ["free"] => "FREE",
+        ["prolite"] | ["pro", "lite" | "5x" | "100"] | ["codex", "pro", "5x"] => "PRO 100",
+        ["pro"] | ["pro", "20x" | "200"] | ["codex", "pro", "20x"] => "PRO 200",
+        ["promax"] | ["pro", "max" | "500"] => "PRO 500",
         _ => return None,
-    };
+    })
+}
+
+fn label(row: &Summary, now: i64) -> Option<&'static str> {
+    let plan = subscription_label(row.plan_type.as_deref()?)?;
+    if plan == "FREE" {
+        return Some(plan);
+    }
     // 与 Cockpit Tools 普通订阅的到期显示规则一致，缺少套餐不推断成免费。
     if row
         .subscription_active_until
@@ -168,86 +196,120 @@ fn label(row: &Summary, now: i64) -> Option<&'static str> {
     Some(plan)
 }
 
-// 同一个邮箱出现两个不同标识后，始终标记为不唯一。
-fn unique<K: Eq + std::hash::Hash, V: Eq>(map: &mut HashMap<K, Option<V>>, key: K, value: V) {
-    map.entry(key)
-        .and_modify(|current| {
-            if current.as_ref() != Some(&value) {
-                *current = None;
-            }
-        })
-        .or_insert(Some(value));
+// 同一个账号可能同时出现在房卡柜和档案库。缺失邮箱允许精确 ID 匹配，冲突则不能猜测。
+enum CardEmail<'a> {
+    Missing,
+    Known(Cow<'a, str>),
+    Conflict,
+}
+
+impl<'a> CardEmail<'a> {
+    fn record(&mut self, email: Cow<'a, str>) {
+        match self {
+            Self::Missing => *self = Self::Known(email),
+            Self::Known(previous) if *previous != email => *self = Self::Conflict,
+            _ => {}
+        }
+    }
 }
 
 impl PlanIndex {
     pub fn load() -> Option<Self> {
         let rows = read_index(&root()?)?;
-        Some(Self {
+        Some(Self::new(rows, chrono::Utc::now().timestamp()))
+    }
+
+    // 同步间隔内只保留匹配所需的字段。卡片切换和托盘恢复复用同一份索引。
+    fn new(rows: Vec<Summary>, read_at: i64) -> Self {
+        let mut rows: Vec<_> = rows
+            .into_iter()
+            .map(|row| IndexedPlan {
+                badge: label(&row, read_at),
+                email: email_key(&row.email).map(Box::from),
+                id: row.id.into_boxed_str(),
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        // 重复 ID 不能确认归属，但仍需参与邮箱判重，不能让同名记录绕过检查。
+        for i in 1..rows.len() {
+            if rows[i - 1].id == rows[i].id {
+                rows[i - 1].badge = None;
+                rows[i].badge = None;
+            }
+        }
+        let mut by_email: Vec<_> = (0..rows.len())
+            .filter(|&i| rows[i].email.is_some())
+            .collect();
+        by_email.sort_unstable_by_key(|&i| rows[i].email.as_deref());
+        Self {
             rows,
-            read_at: chrono::Utc::now().timestamp(),
-        })
+            by_email,
+            read_at,
+        }
+    }
+
+    fn unique_email(&self, email: &str) -> Option<&IndexedPlan> {
+        let key = |&i: &usize| self.rows[i].email.as_deref();
+        let pos = self.by_email.partition_point(|i| key(i) < Some(email));
+        let row = &self.rows[*self.by_email.get(pos)?];
+        if row.email.as_deref() != Some(email)
+            || self.by_email.get(pos + 1).and_then(key) == Some(email)
+        {
+            return None;
+        }
+        Some(row)
     }
 
     /// 精确 ID 优先。邮箱只在索引和两页卡片中均唯一时用于匹配。
     pub fn badges(&self, cards: &[CardIdentity]) -> HashMap<String, &'static str> {
-        let mut by_id = HashMap::new();
-        let mut by_email = HashMap::new();
-        for (i, row) in self.rows.iter().enumerate() {
-            unique(&mut by_id, row.id.as_str(), i);
-            if let Some(email) = email_key(&row.email) {
-                unique(&mut by_email, email, i);
-            }
+        if self.rows.is_empty() {
+            return HashMap::new();
         }
-        let mut local_ids = HashMap::new();
-        let mut local_emails = HashMap::new();
-        let mut keys = HashSet::new();
+        let mut owners = HashMap::with_capacity(cards.len());
+        let mut emails = HashMap::with_capacity(cards.len());
         for card in cards {
             let key = card.account_key.as_str();
             if key.trim().is_empty() {
                 continue;
             }
-            keys.insert(key);
+            let known = emails.entry(key).or_insert(CardEmail::Missing);
             if let Some(email) = email_key(&card.email) {
-                unique(&mut local_ids, email.clone(), key);
-                unique(&mut local_emails, key, email);
+                let owner = owners.entry(email.clone()).or_insert(Some(key));
+                if *owner != Some(key) {
+                    *owner = None;
+                }
+                known.record(email);
             }
         }
-        let mut result = HashMap::new();
-        for &key in &keys {
-            let row = match by_id.get(key) {
-                Some(Some(i)) => {
-                    let row = &self.rows[*i];
-                    if let (Some(known), Some(source)) =
-                        (local_emails.get(key), email_key(&row.email))
-                    {
-                        if known.as_ref() != Some(&source) {
-                            continue;
-                        }
+        let mut result = HashMap::with_capacity(emails.len().min(self.rows.len()));
+        for (&key, known) in &emails {
+            let row = match self.rows.binary_search_by(|r| r.id.as_ref().cmp(key)) {
+                Ok(i) => {
+                    let row = &self.rows[i];
+                    match (known, row.email.as_deref()) {
+                        (CardEmail::Conflict, Some(_)) => continue,
+                        (CardEmail::Known(email), Some(source)) if email != source => continue,
+                        _ => row,
                     }
-                    row
                 }
-                Some(None) => continue,
-                None => {
-                    let Some(Some(email)) = local_emails.get(key) else {
+                Err(_) => {
+                    let CardEmail::Known(email) = known else {
                         continue;
                     };
-                    if local_ids.get(email) != Some(&Some(key)) {
+                    if owners.get(email) != Some(&Some(key)) {
                         continue;
                     }
-                    let Some(Some(i)) = by_email.get(email) else {
+                    let Some(candidate) = self.unique_email(email) else {
                         continue;
                     };
-                    let candidate = &self.rows[*i];
-                    if candidate.id.trim().is_empty()
-                        || keys.contains(candidate.id.as_str())
-                        || by_id.get(candidate.id.as_str()) != Some(&Some(*i))
+                    if candidate.id.trim().is_empty() || emails.contains_key(candidate.id.as_ref())
                     {
                         continue;
                     }
                     candidate
                 }
             };
-            if let Some(name) = label(row, self.read_at) {
+            if let Some(name) = row.badge {
                 result.insert(key.to_owned(), name);
             }
         }
@@ -276,6 +338,56 @@ mod tests {
             plan_type: Some(plan.into()),
             subscription_active_until: None,
         }
+    }
+
+    #[test]
+    fn cockpit_composite_plans_prefer_workspace_over_personal_tier() {
+        for (raw, shown) in [
+            ("self_serve_business_prolite", "BUSINESS"),
+            ("Self-Serve-Business-Pro", "BUSINESS"),
+            ("team_business_pro", "BUSINESS"),
+            ("enterprise_team_plus", "ENTERPRISE"),
+            ("team_prolite", "TEAM"),
+            ("chatgpteduplan", "EDU"),
+            ("ChatGPT Go Plan", "GO"),
+            ("chatgptplusplan", "PLUS"),
+            ("chatgpt_pro_lite", "PRO 100"),
+            ("chatgptproplan", "PRO 200"),
+            ("chatgptpromaxplan", "PRO 500"),
+            ("chatgptfreeplan", "FREE"),
+        ] {
+            assert_eq!(label(&row("A", "", raw), NOW), Some(shown), "{raw}");
+        }
+        for raw in [
+            "api_key_business",
+            "unknown",
+            "profile",
+            "pro-999",
+            "google",
+        ] {
+            assert_eq!(label(&row("A", "", raw), NOW), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn composite_plans_match_unique_emails_and_honor_expiry() {
+        let cards = [
+            card("A", "a@example.org"),
+            card("B", "b@example.org"),
+            card("A", "A@example.org"),
+        ];
+        let index = |time| {
+            let mut a = row("source-a", "a@example.org", "self_serve_business_prolite");
+            a.subscription_active_until = Some((NOW + 1).to_string());
+            PlanIndex::new(
+                vec![a, row("source-b", "b@example.org", "chatgptplusplan")],
+                time,
+            )
+        };
+        let badges = index(NOW).badges(&cards);
+        assert_eq!(badges.get("A"), Some(&"BUSINESS"));
+        assert_eq!(badges.get("B"), Some(&"PLUS"));
+        assert_eq!(index(NOW + 1).badges(&cards).get("A"), Some(&"FREE"));
     }
 
     #[test]
@@ -326,19 +438,20 @@ mod tests {
             card("A", "A@EXAMPLE.ORG"),
             card("A", ""),
         ];
-        let mut index = PlanIndex {
-            rows: vec![
-                row("source-a", "a@example.org", "plus"),
-                row("source-b", "b@example.org", "team"),
-            ],
-            read_at: NOW,
+        let index = |plan| {
+            PlanIndex::new(
+                vec![
+                    row("source-a", "a@example.org", plan),
+                    row("source-b", "b@example.org", "team"),
+                ],
+                NOW,
+            )
         };
-        let first = index.badges(&cards);
+        let first = index("plus").badges(&cards);
         assert_eq!(first.len(), 2);
         assert_eq!(first["A"], "PLUS");
         assert_eq!(first["B"], "TEAM");
-        index.rows[0].plan_type = Some("pro-lite".into());
-        let second = index.badges(&cards);
+        let second = index("pro-lite").badges(&cards);
         assert_eq!(second["A"], "PRO 100");
         assert_eq!(second["B"], "TEAM");
     }
@@ -346,15 +459,12 @@ mod tests {
     #[test]
     fn ambiguous_email_never_crosses_accounts() {
         let email = "same@example.org";
-        let mut index = PlanIndex {
-            rows: vec![row("A", email, "plus"), row("B", email, "team")],
-            read_at: NOW,
-        };
+        let index = PlanIndex::new(vec![row("A", email, "plus"), row("B", email, "team")], NOW);
         let exact = index.badges(&[card("A", email), card("B", email)]);
         assert_eq!(exact["A"], "PLUS");
         assert_eq!(exact["B"], "TEAM");
         assert!(index.badges(&[card("X", email)]).is_empty());
-        index.rows.pop();
+        let index = PlanIndex::new(vec![row("A", email, "plus")], NOW);
         assert!(index
             .badges(&[card("X", email), card("Y", email), card("X", email)])
             .is_empty());
@@ -363,6 +473,34 @@ mod tests {
         assert!(index
             .badges(&[card("X", email), card("X", "other@example.org")])
             .is_empty());
+    }
+
+    #[test]
+    fn repeated_source_ids_and_claimed_addresses_never_fall_back_to_another_card() {
+        let index = PlanIndex::new(
+            vec![
+                row("B", "other@example.org", "enterprise"),
+                row("A", "third@example.org", "plus"),
+                row("A", "one@example.org", "business"),
+                row("A", "two@example.org", "free"),
+                row("C", "c@example.org", "team"),
+            ],
+            NOW,
+        );
+        let cards = [
+            card("A", "one@example.org"),
+            card("X", "two@example.org"),
+            card("Y", "third@example.org"),
+            card("B", ""),
+            card("Z", "other@example.org"),
+            card("E", "C@EXAMPLE.ORG"),
+        ];
+        for _ in 0..2 {
+            let result = index.badges(&cards);
+            assert_eq!(result.len(), 2);
+            assert_eq!(result["B"], "ENTERPRISE");
+            assert_eq!(result["E"], "TEAM");
+        }
     }
 
     #[test]
