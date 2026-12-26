@@ -113,7 +113,53 @@
     };
   }
 
+  // 两个方向共享一次连续翻页。点击从不丢弃，只合并还未发起的本地读取。
+  function pageReads() {
+    const lanes = new Map();
+    let timer, delayed = false, origin;
+    function reset() {
+      clearTimeout(timer);
+      timer = origin = undefined;
+      delayed = false;
+      for (const lane of lanes.values()) lane.latest = null;
+    }
+    function turn(previous, load) {
+      if (timer === undefined) origin = previous;
+      delayed = timer !== undefined;
+      clearTimeout(timer);
+      for (const lane of lanes.values()) lane.latest = null;
+      timer = setTimeout(() => {
+        const final = delayed;
+        timer = origin = undefined;
+        delayed = false;
+        if (final) load();
+      }, 120);
+      return origin;
+    }
+    // 已交给桌面端的请求不能撤销。每类最多两个在途，空出位置时只取最新目标。
+    async function run(read) {
+      let lane = lanes.get(read);
+      if (!lane) lanes.set(read, lane = { running: 0, latest: null });
+      if (lane.running >= 2) {
+        lane.latest = read;
+        return;
+      }
+      lane.running++;
+      try {
+        await read();
+      } finally {
+        lane.running--;
+        if (lane.latest) {
+          const next = lane.latest;
+          lane.latest = null;
+          await run(next);
+        }
+      }
+    }
+    return { turn, run, reset, get delayed() { return delayed; } };
+  }
+
   window.MailModel = Object.freeze({
-    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue,
+    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
   });
 })();

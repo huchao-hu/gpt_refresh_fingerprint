@@ -162,6 +162,30 @@ fn set_baseline(
 }
 
 impl Mailbox {
+    pub(crate) fn add_account(
+        &self,
+        mut account: storage::Account,
+        verification: Option<(String, Zeroizing<String>)>,
+    ) -> Result<Value> {
+        if account.service == storage::NETEASE {
+            account.address.email = storage::validate_163(&account.address.email)?;
+            account.imap_login.make_ascii_lowercase();
+        }
+        if let Some((request_id, secret)) = verification {
+            self.add_verified(&account, secret, |host, login, token, folder| {
+                self.probe_account(&request_id, false, |progress| {
+                    Ok(imap::connect_reporting(host, login, token, folder, progress)?.range())
+                })
+            })
+        } else {
+            let mut db = self.db()?;
+            let tx = db.transaction()?;
+            let id = storage::insert_account(&tx, &account)?;
+            tx.commit()?;
+            Ok(json!({"id":id,"imapStatus":"PENDING"}))
+        }
+    }
+
     pub(crate) fn add_163(
         &self,
         request_id: &str,
@@ -170,21 +194,27 @@ impl Mailbox {
         secret: Zeroizing<String>,
     ) -> Result<Value> {
         self.add_163_with(email, label, secret, |host, login, token, folder| {
-            self.probe_163(request_id, |progress| {
+            self.probe_account(request_id, true, |progress| {
                 Ok(imap::connect_reporting(host, login, token, folder, progress)?.range())
             })
         })
     }
 
     // 验证阶段只在内存登记停止标志，未验证的地址和授权不进入任务表。
-    fn probe_163(
+    fn probe_account(
         &self,
         request_id: &str,
+        legacy: bool,
         probe: impl FnOnce(&imap::Progress<'_>) -> std::result::Result<(u32, u32), String>,
     ) -> std::result::Result<(u32, u32), String> {
         const CANCELLED: &str = "已取消验证，未保存邮箱。";
         let request_id = uuid::Uuid::parse_str(request_id).map_err(|_| "验证任务编号无效")?;
-        let job = format!("verify163:{request_id}");
+        let (prefix, kind) = if legacy {
+            ("verify163", "VERIFY_163")
+        } else {
+            ("verifyAccount", "VERIFY_ACCOUNT")
+        };
+        let job = format!("{prefix}:{request_id}");
         let stop = Arc::new(Control::default());
         {
             let mut jobs = self.jobs.lock().map_err(|_| "无法开始验证")?;
@@ -197,7 +227,7 @@ impl Mailbox {
             if stop.stopped() {
                 return Err(CANCELLED.to_owned());
             }
-            (self.notify)(json!({"kind":"VERIFY_163","jobId":job,"stage":step}));
+            (self.notify)(json!({"kind":kind,"jobId":job,"stage":step}));
             Ok(())
         };
         let result = progress("CONNECT").and_then(|()| probe(&progress));
@@ -205,6 +235,9 @@ impl Mailbox {
         self.jobs.lock().map_err(|_| "无法结束验证")?.remove(&job);
         if stop.stopped() {
             return Err(CANCELLED.into());
+        }
+        if !legacy && result.is_ok() {
+            (self.notify)(json!({"kind":kind,"jobId":job,"stage":"SAVE"}));
         }
         result
     }
@@ -216,30 +249,42 @@ impl Mailbox {
         secret: Zeroizing<String>,
         examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<(u32, u32), String>,
     ) -> Result<Value> {
-        let email = storage::validate_163(email)?;
-        storage::label_ok(&label)?;
+        let a = storage::Account {
+            address: storage::Address {
+                id: String::new(),
+                email: storage::validate_163(email)?,
+                label,
+                revision: 0,
+                state: None,
+            },
+            service: storage::NETEASE.into(),
+            folder: "INBOX".into(),
+            imap_login: String::new(),
+        };
+        self.add_verified(&a, secret, examine)
+    }
+
+    fn add_verified(
+        &self,
+        a: &storage::Account,
+        secret: Zeroizing<String>,
+        examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<(u32, u32), String>,
+    ) -> Result<Value> {
         if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
-            return Err("请填写网易 163 客户端授权码".into());
+            return Err("请填写有效的 IMAP 收件授权".into());
         }
-        if self.db()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM mail_address WHERE email_key=?)",
-            [&email],
-            |r| r.get::<_, bool>(0),
-        )? {
-            return Err("该地址已存在，请在主邮箱中管理，或在批量管理中恢复已移除的邮箱".into());
-        }
-        storage::ensure_not_icloud_login(&*self.db()?, &email)?;
-        // 不持有数据库锁等待网络。验证失败不留下占用地址的半成品。
-        let bounds = examine(storage::NETEASE_HOST, &email, &secret, "INBOX")?;
+        let (host, login, folder) = storage::check_new(&*self.db()?, a)?;
+        // 网络检查不占用数据库锁。资料、直收关系、授权和新起点必须一起提交。
+        let bounds = examine(host, login, &secret, folder)?;
         let t = now();
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let account = storage::insert_163(&tx, email, label)?;
+        let account = storage::insert_account(&tx, a)?;
         let protected = vault::seal(secret.as_bytes(), &format!("{account}:IMAP"))?;
         save_auth(&tx, &account, "IMAP", &protected, t)?;
-        set_baseline(&tx, &account, "INBOX", bounds, t)?;
+        set_baseline(&tx, &account, folder, bounds, t)?;
         tx.commit()?;
-        Ok(json!({"id":account,"initializedAt":t}))
+        Ok(json!({"id":account,"imapStatus":"READY","initializedAt":t}))
     }
 
     pub(crate) fn authorize(
@@ -248,8 +293,16 @@ impl Mailbox {
         channel: &str,
         secret: Zeroizing<String>,
         confirm: Option<(u32, u32)>,
+        expected_revision: Option<i64>,
     ) -> Result<Value> {
-        self.authorize_with(account, channel, secret, confirm, verify_imap)
+        self.authorize_with(
+            account,
+            channel,
+            secret,
+            confirm,
+            expected_revision,
+            verify_imap,
+        )
     }
 
     fn authorize_with(
@@ -258,6 +311,7 @@ impl Mailbox {
         channel: &str,
         mut secret: Zeroizing<String>,
         confirm: Option<(u32, u32)>,
+        expected_revision: Option<i64>,
         examine: impl FnOnce(&str, &str, &str, &str) -> std::result::Result<imap::Bounds, String>,
     ) -> Result<Value> {
         let reusing = secret.is_empty();
@@ -270,6 +324,9 @@ impl Mailbox {
                 [account],
                 |r| r.get(0),
             )?;
+            if expected_revision.is_some_and(|r| r != revision) {
+                return Err("主邮箱资料已变化，请刷新后再验证".into());
+            }
             let config = match channel {
                 "IMAP" => Some(settings(&db, account)?),
                 "SERVICE" if matches!(service.as_str(), "DUCK" | storage::NETEASE) => None,
@@ -338,6 +395,7 @@ impl Mailbox {
             }
         }
         tx.commit()?;
+        reply["revision"] = json!(revision + 1);
         Ok(reply)
     }
 
@@ -1026,6 +1084,251 @@ pub(super) mod tests {
         (dir, m, alias["id"].as_str().unwrap().to_owned())
     }
 
+    fn sample_account(service: &str) -> storage::Account {
+        let (email, login, folder) = match service {
+            "DUCK" => ("work@qq.com", "work@qq.com", "Project"),
+            "ICLOUD" => ("contact@example.test", "inbox@icloud.com", "INBOX"),
+            _ => ("work@163.com", "work@163.com", "INBOX"),
+        };
+        serde_json::from_value(
+            json!({"service":service, "email":email, "imapLogin":login, "folder":folder}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn add_later_has_one_direct_address_and_no_credentials_or_cursor() {
+        use crate::tests::{call, NoFiles};
+        let dir = tempfile::tempdir().unwrap();
+        let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        for service in ["DUCK", "ICLOUD", "NETEASE163"] {
+            let a = sample_account(service);
+            let mut request = json!({"action":"addAccount","service":service,"email":a.address.email,
+                "imapLogin":a.imap_login,"folder":a.folder,"mode":"later"});
+            let result = call(&m, request.clone());
+            let key = result["id"].as_str().unwrap();
+            assert!(m.handle(request.clone(), &NoFiles).is_err());
+            let snapshot = call(&m, json!({"action":"snapshot"}));
+            let rows: Vec<_> = snapshot["aliases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["accountId"] == key)
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], key);
+            assert_eq!(rows[0]["email"], a.imap_login);
+            let db = m.db().unwrap();
+            assert!(cursor(&db, key, &a.folder).unwrap().is_none());
+            let count: i64 = db.query_row(
+                "SELECT COUNT(*) FROM mail_auth WHERE account_id=? AND status='PENDING' AND length(protected_value)=0",
+                [key], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(count, 2);
+            drop(db);
+            request["email"] = json!("another@163.com");
+            request["imapLogin"] = request["email"].clone();
+            request["secret"] = json!("not-allowed");
+            assert!(m.handle(request.clone(), &NoFiles).is_err());
+            request["mode"] = json!("verify");
+            assert!(m.handle(request, &NoFiles).is_err());
+            for (operation, secret) in [("update", ""), ("test", "unwanted")] {
+                let request = json!({"action":"authorize","accountId":key,"channel":"IMAP",
+                    "operation":operation,"revision":1,"secret":secret});
+                assert!(m.handle(request, &NoFiles).is_err());
+            }
+        }
+        assert_eq!(
+            call(&m, json!({"action":"snapshot"}))["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn new_account_validates_before_connect_and_rechecks_before_commit() {
+        let (_dir, m, _, _) = crate::tests::setup();
+        let mut a = sample_account("ICLOUD");
+        a.imap_login = "short".into();
+        assert!(m
+            .add_verified(&a, Zeroizing::new("fixture".into()), |_, _, _, _| panic!(
+                "invalid login"
+            ))
+            .is_err());
+        a.imap_login = "owner@qq.com".into();
+        assert!(m
+            .add_verified(&a, Zeroizing::new("fixture".into()), |_, _, _, _| panic!(
+                "duplicate login"
+            ))
+            .is_err());
+        let a = sample_account("DUCK");
+        let before = crate::tests::call(&m, json!({"action":"snapshot"}));
+        assert!(m
+            .add_verified(&a, Zeroizing::new("fixture".into()), |_, _, _, _| Err(
+                "offline".into()
+            ))
+            .is_err());
+        assert_eq!(before, crate::tests::call(&m, json!({"action":"snapshot"})));
+        let result = m.add_verified(&a, Zeroizing::new("fixture".into()), |_, _, _, _| {
+            m.add_account(sample_account("DUCK"), None).unwrap();
+            Ok((8, 100))
+        });
+        assert!(result.is_err());
+        let db = m.db().unwrap();
+        let remaining: i64 = db
+            .query_row(
+                "SELECT count(*) FROM mail_address WHERE email_key='work@qq.com'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 1);
+        assert!(!db
+            .prepare("SELECT 1 FROM mail_cursor")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    #[test]
+    fn cancel_shared_verification_before_commit() {
+        let (_dir, m, _, _) = crate::tests::setup();
+        let request = id();
+        let key = format!("verifyAccount:{request}");
+        let result = m.probe_account(&request, false, |progress| {
+            progress("AUTH")?;
+            m.cancel(&key).unwrap();
+            Ok((3, 20))
+        });
+        assert!(result.unwrap_err().contains("取消验证"));
+        assert!(m.cancel(&key).is_err());
+    }
+
+    #[cfg(windows)]
+    #[cfg(windows)]
+    #[test]
+    fn pending_mailboxes_start_at_verification_and_ignore_obsolete_failures() {
+        use crate::tests::call;
+        for service in ["DUCK", "ICLOUD", "NETEASE163"] {
+            let dir = tempfile::tempdir().unwrap();
+            let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+            let row = m.add_account(sample_account(service), None).unwrap();
+            assert_eq!(row["imapStatus"], "PENDING");
+            let key = row["id"].as_str().unwrap();
+            let snapshot = || call(&m, json!({"action":"snapshot"}));
+            let revision = snapshot()["accounts"][0]["revision"].as_i64().unwrap();
+            let update = |rev, value: &str| {
+                m.authorize_with(
+                    key,
+                    "IMAP",
+                    Zeroizing::new(value.to_owned()),
+                    None,
+                    Some(rev),
+                    |_, _, _, _| Ok((17, 500).into()),
+                )
+                .unwrap()["revision"]
+                    .as_i64()
+                    .unwrap()
+            };
+            let rev = update(revision, "first");
+            let test = |reject: bool| {
+                m.authorize_with(
+                    key,
+                    "IMAP",
+                    Zeroizing::new(String::new()),
+                    None,
+                    Some(rev),
+                    |_, _, _, _| {
+                        if reject {
+                            // 复测返回前另一窗口已成功换码，原凭据的失败不能覆盖新状态。
+                            update(rev, "replacement");
+                            Err(imap::AUTH_ERROR.into())
+                        } else {
+                            Err("offline".into())
+                        }
+                    },
+                )
+            };
+            assert!(test(false).is_err());
+            assert_eq!(snapshot()["accounts"][0]["imapStatus"], "READY");
+            assert!(test(true).is_err());
+            let data = snapshot();
+            assert_eq!(data["accounts"][0]["imapStatus"], "READY");
+            assert_eq!(data["accounts"][0]["serviceStatus"], "PENDING");
+            assert_eq!(data["jobs"], json!([]));
+            let db = m.db().unwrap();
+            let folder = sample_account(service).folder;
+            assert_eq!(cursor(&db, key, &folder).unwrap().unwrap().next, 500);
+            assert_eq!(
+                provider::secret(&db, key, "IMAP").unwrap().as_str(),
+                "replacement"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_add_and_rotate_preserve_position_and_reject_stale_updates() {
+        use crate::tests::call;
+        for service in ["DUCK", "ICLOUD", "NETEASE163"] {
+            let dir = tempfile::tempdir().unwrap();
+            let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+            let a = sample_account(service);
+            let row = m
+                .add_verified(
+                    &a,
+                    Zeroizing::new("fixture".into()),
+                    |host, login, _, folder| {
+                        assert_eq!(host, storage::host(service).unwrap());
+                        assert_eq!(login, a.imap_login);
+                        assert_eq!(folder, a.folder);
+                        Ok((7, 43))
+                    },
+                )
+                .unwrap();
+            let key = row["id"].as_str().unwrap();
+            let snap = call(&m, json!({"action":"snapshot"}));
+            assert_eq!(snap["aliases"].as_array().unwrap().len(), 1);
+            assert_eq!(snap["accounts"][0]["imapStatus"], "READY");
+            let revision = snap["accounts"][0]["revision"].as_i64().unwrap();
+            let rotate = |value: &str, rev: i64, valid: bool| {
+                m.authorize_with(
+                    key,
+                    "IMAP",
+                    Zeroizing::new(value.to_owned()),
+                    None,
+                    Some(rev),
+                    |_, _, _, _| {
+                        if valid {
+                            Ok((7, 100).into())
+                        } else {
+                            Err(imap::AUTH_ERROR.into())
+                        }
+                    },
+                )
+            };
+            assert!(rotate("wrong", revision, false).is_err());
+            assert_eq!(
+                provider::secret(&m.db().unwrap(), key, "IMAP")
+                    .unwrap()
+                    .as_str(),
+                "fixture"
+            );
+            assert_eq!(
+                rotate("new", revision, true).unwrap()["revision"],
+                revision + 1
+            );
+            assert!(rotate("stale", revision, true).is_err());
+            drop(m);
+            let reopened = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+            let db = reopened.db().unwrap();
+            assert_eq!(provider::secret(&db, key, "IMAP").unwrap().as_str(), "new");
+            assert_eq!(cursor(&db, key, &a.folder).unwrap().unwrap().next, 43);
+        }
+    }
+
     #[test]
     fn cancelling_163_during_examine_discards_the_successful_probe() {
         let (_dir, m, _, _) = crate::tests::setup();
@@ -1037,7 +1340,7 @@ pub(super) mod tests {
             String::new(),
             Zeroizing::new("dummy".into()),
             |_, _, _, _| {
-                m.probe_163(&request, |progress| {
+                m.probe_account(&request, true, |progress| {
                     progress("AUTH")?;
                     progress("INBOX")?;
                     assert!(m.cancel(&task).is_ok());
@@ -1102,6 +1405,7 @@ pub(super) mod tests {
                 "IMAP",
                 Zeroizing::new(String::new()),
                 confirm,
+                None,
                 |_, _, _, _| Ok(session.bounds()),
             )
             .unwrap()
@@ -1125,6 +1429,7 @@ pub(super) mod tests {
                 &alias,
                 "IMAP",
                 Zeroizing::new(String::new()),
+                None,
                 None,
                 |_, _, _, _| Ok(session.bounds()),
             )
@@ -1251,6 +1556,7 @@ pub(super) mod tests {
             "IMAP",
             Zeroizing::new("updated".into()),
             None,
+            None,
             |_, _, _, _| Ok((45, 80).into()),
         )
         .unwrap();
@@ -1369,6 +1675,7 @@ pub(super) mod tests {
                 "IMAP",
                 Zeroizing::new(token.to_owned()),
                 confirm,
+                None,
                 |host, login, _, folder| {
                     assert_eq!(
                         (host, login, folder),

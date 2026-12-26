@@ -79,6 +79,20 @@ impl Preview {
     }
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AddMode {
+    Later,
+    Verify,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum AuthOperation {
+    Test,
+    Update,
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "action",
     rename_all = "camelCase",
@@ -122,6 +136,13 @@ enum Command {
         job_id: String,
     },
     SaveAccount(storage::Account),
+    AddAccount {
+        mode: AddMode,
+        request_id: Option<String>,
+        secret: Option<String>,
+        #[serde(flatten)]
+        account: storage::Account,
+    },
     Add163 {
         #[serde(default = "id")]
         request_id: String,
@@ -143,12 +164,15 @@ enum Command {
     },
     Authorize {
         account_id: String,
+        revision: Option<i64>,
+        operation: Option<AuthOperation>,
         channel: String,
         #[serde(default)]
         secret: String,
     },
     ResetCursor {
         account_id: String,
+        revision: Option<i64>,
         uid_validity: u32,
         next_uid: u32,
     },
@@ -290,6 +314,20 @@ impl Mailbox {
             // 临时读连接随导入结束释放。主连接上的索引也必须清理。
             ReleaseJobDetail { job_id } => jobs::release_detail(&*self.db()?, &job_id),
             SaveAccount(a) => storage::save_account(&mut *self.db()?, a),
+            AddAccount {
+                account,
+                mode,
+                request_id,
+                secret,
+            } => {
+                let secret = secret.map(Zeroizing::new);
+                let verification = match (mode, request_id, secret) {
+                    (AddMode::Later, None, None) => None,
+                    (AddMode::Verify, Some(id), Some(secret)) => Some((id, secret)),
+                    _ => return Err("请确认邮箱添加方式和验证参数".into()),
+                };
+                self.add_account(account, verification)
+            }
             Add163 {
                 request_id,
                 email,
@@ -304,9 +342,29 @@ impl Mailbox {
                 account_id,
                 channel,
                 secret,
-            } => self.authorize(&account_id, &channel, Zeroizing::new(secret), None),
+                revision,
+                operation,
+            } => {
+                let secret = Zeroizing::new(secret);
+                if let Some(op) = operation {
+                    if channel != "IMAP" || revision.is_none() {
+                        return Err("请刷新后再操作收件授权".into());
+                    }
+                    match op {
+                        AuthOperation::Update if secret.trim().is_empty() => {
+                            return Err("请填写新的收件授权".into())
+                        }
+                        AuthOperation::Test if !secret.is_empty() => {
+                            return Err("测试仅使用已保存的授权".into())
+                        }
+                        _ => (),
+                    }
+                }
+                self.authorize(&account_id, &channel, secret, None, revision)
+            }
             ResetCursor {
                 account_id,
+                revision,
                 uid_validity,
                 next_uid,
             } => self.authorize(
@@ -314,6 +372,7 @@ impl Mailbox {
                 "IMAP",
                 Zeroizing::new(String::new()),
                 Some((uid_validity, next_uid)),
+                revision,
             ),
             Messages {
                 alias_id,

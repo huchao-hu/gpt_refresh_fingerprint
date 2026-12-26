@@ -56,6 +56,9 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       this.writes = (this.writes || 0) + 1;
       this.html = markup;
       for (const [, id] of markup.matchAll(/\bid="([\w-]+)"/g)) dom.set(id, new Element(id));
+      for (const [, id, value] of markup.matchAll(/<input id="(mailLogin|mailFolder|mailLabel|mailEmail)" value="([^"]*)"/g))
+        dom.get(id).value = value;
+      if (markup.includes('id="mailActive"')) dom.get("mailActive").checked = /id="mailActive" checked/.test(markup);
       for (const [, id, options] of markup.matchAll(/<select id="([\w-]+)"[^>]*>(.*?)<\/select>/gs)) {
         const option = options.match(/value="([^"]*)" selected/) || options.match(/value="([^"]*)"/);
         if (option) dom.get(id).value = option[1];
@@ -802,6 +805,117 @@ test("只读状态允许查看本地历史，拒绝收件和启用操作", async
   view.api.close();
 });
 
+const pageAddresses = n => Array.from({ length: n }, (_, i) => ({
+  ...aliases[0], id: "p" + i, email: "address" + i + "@example.test",
+}));
+const history = (view, action) => view.calls.filter(r => r.action === action);
+
+test("754 个地址连续前进 15 页立即返回，页码逐次变化，未读、摘要和回执只查首尾", async () => {
+  const view = fixture({ data: { aliases: pageAddresses(754) } });
+  await view.openInbox();
+  view.store.jobs = [{ kind: "RECEIVE", state: "SUCCEEDED", id: "recent", accountId: "owner", counts: { p0: 1 } }];
+  await view.api.refresh();
+  await tick();
+  view.calls.length = 0;
+  for (const step of [1, -1]) {
+    for (let i = 1; i <= 15; ++i) {
+      const page = step > 0 ? i : 15 - i;
+      await view.click("aliasPage:" + page);
+      assert.ok(view.body().includes("address" + page * 50 + "@example.test"));
+      assert.equal(view.body().match(/class="alias-row/g).length, page === 15 ? 4 : 50);
+      if (page === 15) await view.click("aliasPage:16");
+    }
+  }
+  await view.click("aliasPage:-1");
+  assert.equal(history(view, "messages").length, 1);
+  await view.flushSearch();
+  await tick();
+  for (const op of ["messages", "jobDetail", "unreadCounts"]) {
+    assert.deepEqual(history(view, op).map(r => r.aliasId ?? r.aliasIds[0]), ["p50", "p0"]);
+  }
+  assert.equal(view.calls.length, 6);
+  view.api.close();
+  assert.equal(view.timers.size, 0);
+});
+
+test("跨页后手动选择优先于自动首行，空白旧页和迟到错误都不能覆盖最终地址", async () => {
+  for (const idx of [0, 2]) {
+    let finish, failOld;
+    const view = fixture({ data: { aliases: pageAddresses(754) }, handle: {
+      messages: ({ aliasId: id }) => id === "p50" ? new Promise((_, reject) => { failOld = reject; })
+        : { total: 1, items: [{ ...message, subject: "mail-" + id }] },
+      unreadCounts: ({ aliasIds: ids }) => ids[0] === "p50" ? new Promise(resolve => { finish = resolve; }) : { [ids[0]]: 7 },
+    } });
+    await view.openInbox();
+    const old = view.click("aliasPage:1");
+    await view.click("aliasPage:2");
+    await view.click("aliasPage:3");
+    await view.click("aliasPage:2");
+    await view.click("alias:" + idx);
+    await view.flushSearch();
+    failOld(Error("过期响应"));
+    finish({ p50: 99 });
+    await old;
+    await tick();
+    assert.ok(view.letters().includes("mail-p" + (100 + idx)));
+    assert.deepEqual(history(view, "messages").map(r => r.aliasId),["p0", "p50", "p" + (100 + idx)]);
+    assert.doesNotMatch(view.el("mailTip").html + view.letters(), /过期响应/);
+    assert.doesNotMatch(view.el("mailBadge0").html, /99/);
+    view.api.close();
+  }
+});
+
+test("连续翻页后立即切换、打码、搜索或清除筛选，计时器不得恢复旧页", async () => {
+  for (const action of ["masters", "mask", "search", "clearFilters", "close"]) {
+    const view = fixture({ data: { aliases: pageAddresses(154) } });
+    await view.openInbox();
+    await view.click("aliasPage:1");
+    await view.click("aliasPage:2");
+    if (action === "close") view.api.close();
+    else if (action === "mask") view.api.context({ privacy: true });
+    else if (action === "search") view.input("aliasQuery", "address7@");
+    else await view.click(action);
+    if (action === "search") {
+      // 模拟地址搜索先于另一次反向点击开始，搜索先到期。
+      await view.click("aliasPage:3");
+    }
+    await tick();
+    const before = history(view, "messages").length;
+    await view.flushSearch();
+    await tick();
+    if (action === "search") assert.equal(history(view, "messages").at(-1).aliasId, "p7");
+    else assert.equal(history(view, "messages").length, before);
+    if (action === "clearFilters") assert.equal(history(view, "messages").at(-1).aliasId, "p0");
+    view.api.close();
+  }
+});
+
+test("慢读取持续积压时每类最多两个在途，只保留最新页，结束后不再回到旧页", async () => {
+  const pending = [];
+  const view = fixture({ data: { aliases: pageAddresses(351) }, handle: {
+    messages: ({ aliasId }) => aliasId === "p0" ? { total: 0, items: [] } : new Promise(resolve => pending.push(
+      () => resolve({ total: 1, items: [{ ...message, subject: aliasId }] }))),
+  } });
+  await view.openInbox();
+  const first = view.click("aliasPage:1");
+  await view.flushSearch();
+  const second = view.click("aliasPage:2");
+  await view.flushSearch();
+  for (const i of [3, 4, 5, 6]) {
+    await view.click("aliasPage:" + i);
+    await view.flushSearch();
+  }
+  assert.equal(pending.length, 2);
+  pending[1]();
+  await tick();
+  assert.deepEqual(history(view, "messages").map(r => r.aliasId),["p0", "p50", "p100", "p300"]);
+  pending[2]();
+  pending[0]();
+  await Promise.all([first, second]);
+  assert.match(view.letters(), /p300/);
+  view.api.close();
+});
+
 test("窄窗口先选地址，折叠侧栏回到双栏，长列表只挂载当前页", async () => {
   const many = Array.from({ length: 110 }, (_, i) => ({
     ...aliases[0],
@@ -1384,6 +1498,177 @@ test("已经导入的批次直接给出结果，不显示确认提交", async ()
   view.api.close();
 });
 
+const providers = [
+  ["DUCK", "demo@qq.com", "demo@qq.com", "QQ 邮箱 IMAP 授权码"],
+  ["ICLOUD", "main@example.test", "receipt@icloud.com", "App 专用密码"],
+  ["NETEASE163", "demo@163.com", "demo@163.com", "客户端授权码"],
+];
+for (const [service, email, imapLogin, prompt] of providers) {
+  test(service + " 添加可独立选择验证或稍后配置，切换服务商清除凭据", async () => {
+    for (const later of [true, false]) {
+      const view = fixture({
+        data: { accounts: [], aliases: [] },
+        handle: {
+          addAccount(request) {
+            view.store.accounts = [{ ...account, email, service, imapLogin, imapStatus: later ? "PENDING" : "READY" }];
+            view.store.aliases = [{ ...aliases[0], email: imapLogin, id: account.id, service }];
+            return { id: account.id, initializedAt: later ? 0 : 1000 };
+          },
+        },
+      });
+      await view.api.open();
+      await view.click("newMain");
+      assert.match(view.el("mailDialog").html, /稍后配置[\s\S]*验证并添加/);
+      view.provider(service === "DUCK" ? "ICLOUD" : "DUCK");
+      const old = view.el("mailSecret");
+      old.value = "previous-test";
+      view.provider(service);
+      assert.equal(old.value, "");
+      assert.equal(view.el("mailSecret").value, "");
+      assert.ok(view.el("mailSettings").html.includes(prompt));
+      view.el("mailEmail").value = email;
+      if (service !== "NETEASE163") view.el("mailLogin").value = imapLogin;
+      const input = view.el("mailSecret");
+      input.value = "test-credential";
+      await view.click(later ? "addLater" : "saveMain");
+      assert.equal(input.value, "");
+      const expected = { action: "addAccount", mode: later ? "later" : "verify", service, email, imapLogin,
+        label: "", folder: "INBOX", ...(later ? {} : { requestId: "test-request-id", secret: "test-credential" }) };
+      assert.deepEqual(view.calls.filter(c => c.action !== "snapshot"), [expected]);
+      assert.doesNotMatch(view.el("mailDialog").html + view.body(), /test-credential|previous-test/);
+      assert.match(view.body(), later ? /待配置[\s\S]+配置授权/ : /连接正常[\s\S]+更新授权/);
+      assert.equal(view.body().match(/data-mail="directAuth:owner"/g)?.length, 1);
+      if (later) {
+        await view.click("of:owner");
+        await view.click("waitForMail");
+        await view.click("receive");
+        assert.ok(!view.calls.some(c => c.action === "receive" || c.action === "waitForMail"));
+      }
+      view.api.close();
+    }
+  });
+
+  test(service + " 复测不提交新码，换码独立生效，保留草稿并使用新版本保存资料", async () => {
+    const master = { ...account, email, imapLogin, service };
+    const view = fixture({
+      data: { accounts: [master], aliases: [{ ...aliases[0], id: master.id, service, email: imapLogin }] },
+      handle: {
+        authorize: request => {
+          if (request.secret === "bad-test") throw Error("验证失败");
+          return { revision: ++master.revision, message: "保留进度" };
+        },
+        saveAccount: () => ({ id: master.id }),
+      },
+    });
+    await view.api.open();
+    await view.click("manage:owner");
+    const html = view.el("mailDialog").html;
+    assert.match(html, /管理主邮箱[\s\S]*高级收件设置[\s\S]*测试连接[\s\S]*更新授权/);
+    view.el("mailLabel").value = "未保存资料";
+    view.el("mailAdvanced").open = true;
+    await view.click("testImap");
+    assert.deepEqual(view.calls.find(r => r.action === "authorize"),
+      { action: "authorize", channel: "IMAP", accountId: "owner", revision: 3, operation: "test" });
+    assert.equal(view.el("mailLabel").value, "未保存资料");
+    await view.click("imap");
+    assert.ok(view.el("mailDialog").html.includes(imapLogin));
+    await view.click("verify");
+    assert.equal(view.calls.filter(r => r.action === "authorize").length, 1);
+    view.el("mailSecret").value = "bad-test";
+    await view.click("verify");
+    assert.equal(view.el("mailSecret").value, "");
+    assert.match(view.el("mailError").html, /验证失败/);
+    view.el("mailSecret").value = "replacement-test";
+    await view.click("verify");
+    assert.equal(view.el("mailLabel").value, "未保存资料");
+    assert.ok(view.el("mailAdvanced").open);
+    assert.match(view.el("mailError").html, /已生效/);
+    assert.deepEqual(view.calls.filter(c => c.action === "authorize").at(-1), {
+      action: "authorize", channel: "IMAP", accountId: "owner", operation: "update", revision: 4, secret: "replacement-test",
+    });
+    assert.equal(master.revision, 5);
+    await view.click("close");
+    assert.ok(!view.calls.some(c => c.action === "saveAccount"));
+    assert.doesNotMatch(view.body(), /未保存资料|replacement-test/);
+    await view.click("manage:owner");
+    view.el("mailLabel").value = "保留名称";
+    await view.click("imap");
+    view.el("mailSecret").value = "new-test";
+    await view.click("verify");
+    await view.click("saveMain");
+    const save = view.calls.find(r => r.action === "saveAccount");
+    assert.equal(save.revision, 6);
+    assert.equal(save.label, "保留名称");
+    assert.ok(!("secret" in save));
+    assert.ok(view.calls.every(r => ["snapshot", "saveAccount", "authorize"].includes(r.action)));
+    view.api.close();
+  });
+}
+
+test("未保存的收件设置禁止测试或换码，授权时遭遇外部修改不能覆盖草稿", async () => {
+  const master = { ...account };
+  const view = fixture({ data: { accounts: [master] }, handle: { authorize() {
+    master.revision += 2;
+    master.label = "另一个窗口";
+    return { revision: master.revision - 1 };
+  } } });
+  await view.api.open();
+  await view.click("manage:owner");
+  view.el("mailFolder").value = "Work";
+  await view.click("testImap");
+  assert.match(view.el("mailError").html, /先保存或撤销/);
+  await view.click("imap");
+  assert.ok(!view.calls.some(r => r.action === "authorize"));
+  view.el("mailFolder").value = "INBOX";
+  view.el("mailLabel").value = "草稿";
+  await view.click("imap");
+  view.el("mailSecret").value = "fixture";
+  await view.click("verify");
+  assert.equal(view.el("mailLabel").value, "草稿");
+  assert.match(view.el("mailError").html, /资料已变化/);
+  await view.click("saveMain");
+  assert.ok(!view.calls.some(r => r.action === "saveAccount"));
+  view.api.close();
+});
+
+test("验证进入保存阶段后不再请求取消，成功后刷新正确卡片", async () => {
+  let finish;
+  const view = fixture({ handle: { addAccount: () => new Promise(resolve => { finish = resolve; }) } });
+  await view.api.open();
+  await view.click("newMain");
+  view.el("mailEmail").value = "new@qq.com";
+  view.el("mailSecret").value = "fixture";
+  const adding = view.click("saveMain");
+  for (const fn of view.listeners) fn({ payload: { kind: "VERIFY_ACCOUNT", jobId: "verifyAccount:test-request-id", stage: "SAVE" } });
+  await view.click("close");
+  assert.ok(!view.calls.some(r => r.action === "cancel"));
+  view.store.accounts.push({ ...account, id: "new", email: "new@qq.com" });
+  finish({ id: "new", initializedAt: 1000 });
+  await adding;
+  assert.match(view.el("mailDialog").html, /已添加主邮箱/);
+  view.api.close();
+});
+
+test("确认起点期间关闭并进入别的窗口，晚到的结果不会自动重开或重设起点", async () => {
+  const master = { ...account, cursorState: "RANGE_CHANGED" };
+  let finish;
+  const view = fixture({
+    data: { accounts: [master] },
+    handle: { authorize: () => new Promise(resolve => { finish = resolve; }) },
+  });
+  await view.api.open();
+  const check = view.click("directAuth:owner");
+  assert.match(view.el("mailDialog").html, /核对收件起点/);
+  await view.click("close");
+  await view.click("newMain");
+  finish({ revision: ++master.revision, needsReset: true, uidValidity: 7, nextUid: 241 });
+  await check;
+  await tick();
+  assert.match(view.el("mailDialog").html, /添加主邮箱/);
+  assert.ok(!view.calls.some(c => c.action === "resetCursor"));
+  view.api.close();
+});
+
 test("验证与收件分离，起点发生变化时每次都需明确确认", async () => {
   let resetCount = 0;
   const view = fixture({
@@ -1401,7 +1686,7 @@ test("验证与收件分离，起点发生变化时每次都需明确确认", as
   await view.click("verify");
   assert.equal(secret.value, "");
   assert.doesNotMatch(view.el("mailDialog").html, /fixture-only/);
-  assert.match(view.el("mailDialog").html, /确认新的收件起点/);
+  assert.match(view.el("mailDialog").html, /确认新的收件起点[\s\S]*授权已更新，收件起点待确认/);
   assert.equal(resetCount, 0);
   await view.click("resetCursor");
   assert.match(view.el("mailDialog").html, /UID 243/);
@@ -2007,7 +2292,7 @@ test("添加 163 时只提交一次验证，校验失败不创建，成功后可
   const view = fixture({
     data: { accounts: [], aliases: [] },
     handle: {
-      add163() {
+      addAccount() {
         if (++tries === 1) throw Error("客户端授权失败");
         return new Promise(done => { resolve = done; });
       },
@@ -2017,7 +2302,7 @@ test("添加 163 时只提交一次验证，校验失败不创建，成功后可
   await view.click("newMain");
   view.provider("NETEASE163");
   assert.match(view.el("mailSettings").html, /客户端授权码/);
-  assert.doesNotMatch(view.el("mailSettings").html, /高级收件设置/);
+  assert.match(view.el("mailSettings").html, /高级收件设置[\s\S]*默认收件箱 INBOX/);
   const email = view.el("mailEmail");
   email.value = "other@126.com";
   await view.click("saveMain");
@@ -2041,7 +2326,8 @@ test("添加 163 时只提交一次验证，校验失败不创建，成功后可
   assert.equal(retrySecret.value, "");
   assert.equal(tries, 2);
   assert.deepEqual(view.calls.at(-1), {
-    action: "add163", requestId: "test-request-id", email: netease.email, label: "工作室", secret: "fixture-next",
+    action: "addAccount", mode: "verify", requestId: "test-request-id", email: netease.email, label: "工作室", secret: "fixture-next",
+    service: "NETEASE163", imapLogin: netease.email, folder: "INBOX",
   });
   view.store.accounts = [netease];
   view.store.aliases = [ownAddress];
@@ -2057,7 +2343,7 @@ test("添加 163 时只提交一次验证，校验失败不创建，成功后可
   await view.click("saveMain");
   assert.match(view.el("mailError").html, /该地址已存在/);
   assert.equal(tries, 2);
-  assert.ok(view.calls.every(v => ["snapshot", "unreadCounts", "messages", "add163"].includes(v.action)));
+  assert.ok(view.calls.every(v => ["snapshot", "unreadCounts", "messages", "addAccount"].includes(v.action)));
   view.api.close();
 });
 
@@ -2065,7 +2351,7 @@ test("验证 163 只响应本次任务进度，取消后忽略迟到的验证结
   let finish;
   const view = fixture({
     handle: {
-      add163: () => new Promise(resolve => { finish = resolve; }),
+      addAccount: () => new Promise(resolve => { finish = resolve; }),
       cancel: () => ({ stopping: true }),
     },
   });
@@ -2075,9 +2361,9 @@ test("验证 163 只响应本次任务进度，取消后忽略迟到的验证结
   view.el("mailEmail").value = netease.email;
   view.el("mailSecret").value = "dummy";
   const adding = view.click("saveMain");
-  const jobId = "verify163:test-request-id";
+  const jobId = "verifyAccount:test-request-id";
   assert.match(view.el("mailDialog").html, /取消验证/);
-  const progress = id => view.listeners.forEach(fn => fn({ payload: { kind: "VERIFY_163", jobId: id, stage: "INBOX" } }));
+  const progress = id => view.listeners.forEach(fn => fn({ payload: { kind: "VERIFY_ACCOUNT", jobId: id, stage: "INBOX" } }));
   progress("old");
   assert.doesNotMatch(view.el("mailSteps").html, /正在读取/);
   progress(jobId);
@@ -2087,7 +2373,7 @@ test("验证 163 只响应本次任务进度，取消后忽略迟到的验证结
   finish({ id: "discarded" });
   await adding;
   assert.equal(view.el("mailDialog").open, false);
-  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "add163", "cancel"]);
+  assert.deepEqual(view.calls.map(r => r.action), ["snapshot", "addAccount", "cancel", "snapshot"]);
   view.api.close();
 });
 

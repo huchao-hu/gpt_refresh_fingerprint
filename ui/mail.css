@@ -29,7 +29,9 @@
 #panel-mail .file-stamp { flex-shrink: 0; }
 #panel-mail .panel-bottom { flex-wrap: wrap; }
 #panel-mail .connection-options summary { color: var(--text-info); font-size: 12px; cursor: pointer; }
-#panel-mail .connection-options > :is(.fields, .note) { margin-top: 12px; }
+#panel-mail .connection-options > :is(.fields, .details, .note) { margin-top: 12px; }
+#panel-mail .imap-options { position: relative; }
+#panel-mail .imap-options > .line { position: absolute; top: 0; right: 0; pointer-events: none; }
 #panel-mail .task-tbl .check { white-space: normal; }
 #panel-mail .task-tbl .check input { flex-shrink: 0; }
 #panel-mail .dialog .dialog-foot, #panel-mail .dialog .dialog-top { flex-shrink: 0; }
@@ -38,6 +40,9 @@
 #panel-mail .task-tbl { user-select: text; }
 #panel-mail .mail-pager { gap: 4px; margin-inline: auto; color: var(--text-secondary); font-size: 12px; white-space: nowrap; }
 #panel-mail .mail-pager .icon-btn { width: 21px; height: 21px; }
+#panel-mail #aliasPager { flex: none; gap: 3px; }
+#panel-mail #aliasPager .icon-btn { width: 27px; height: 27px; padding: 0; flex: none; }
+#panel-mail #aliasPager .page-index { text-align: center; font-variant-numeric: tabular-nums; }
 #panel-mail .dialog #mailPreviewFilter { min-width: 200px; }
 #panel-mail .dialog .check:has(#mailConfirm) { white-space: normal; }
 #panel-mail .dialog .check input { flex-shrink: 0; }
@@ -240,7 +245,7 @@
 #panel-mail .data-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding-left: 18px; border-left: 1px solid var(--ct-border); }
 #panel-mail .data-cell:first-child { padding-left: 0; border: 0; }
 #panel-mail .data-cell label, #panel-mail .data-cell .meta { font-size: 12px; display: flex; align-items: center; gap: 6px; color: #a7b8d0; }
-#panel-mail .data-cell .line { gap: 10px; }
+#panel-mail .data-cell .line { gap: 8px; flex-wrap: wrap; }
 #panel-mail .master-foot { background: rgba(5,14,32,.18); display: flex; align-items: center; justify-content: space-between; border-top: 1px solid var(--ct-line); padding: 10px 18px; font-size: 12px; color: #b5c4d7; gap: 15px; }
 #panel-mail .master-foot .line { gap: 14px; }
 #panel-mail .master-receipt { gap: 10px; line-height: 1.65; font-variant-numeric: tabular-nums; }
@@ -349,6 +354,12 @@
 #panel-mail .providers .choice input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 #panel-mail .providers .choice:has(input:focus-visible) { outline: 2px solid #82bfff; outline-offset: 2px; }
 #panel-mail .providers .choice:has(input:checked) { background: #213753; color: #e5f2ff; }
+#panel-mail .imap-actions { flex-wrap: wrap; justify-content: flex-end; }
+#panel-mail .pair.imap-settings { flex-wrap: wrap; gap: 9px; }
+#panel-mail .imap-settings .grow { min-width: 165px; overflow-wrap: anywhere; }
+#panel-mail .mail-receive-info { padding: 10px 0; border-bottom: 1px solid var(--ct-line); }
+#panel-mail .mail-receive-info .pair { gap: 8px; padding: 7px 0; overflow-wrap: anywhere; }
+#panel-mail .mail-receive-info .pair > :first-child { flex: none; }
 #panel-mail .direct-secret { position: relative; }
 #panel-mail .direct-secret label { position: absolute; top: 0; }
 #panel-mail .direct-secret summary { text-align: right; list-style: none; }

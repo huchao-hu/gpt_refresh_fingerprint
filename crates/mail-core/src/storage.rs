@@ -466,7 +466,7 @@ pub fn insert_163(tx: &Transaction<'_>, email: String, label: String) -> Result<
     Ok(key)
 }
 
-pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
+fn connection(a: &Account) -> Result<(&'static str, &str, &str)> {
     let server = host(&a.service)?;
     let folder = if a.folder.trim().is_empty() {
         "INBOX"
@@ -478,13 +478,8 @@ pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
     } else {
         a.imap_login.trim()
     };
-    if a.service == NETEASE {
-        if a.address.id.is_empty() {
-            return Err("网易 163 需使用客户端授权码验证后添加".into());
-        }
-        if folder != "INBOX" || login != validate_163(&a.address.email)? {
-            return Err("网易 163 只允许使用主邮箱地址和默认收件箱".into());
-        }
+    if a.service == NETEASE && (folder != "INBOX" || login != validate_163(&a.address.email)?) {
+        return Err("网易 163 只允许使用主邮箱地址和默认收件箱".into());
     }
     if [folder, login]
         .iter()
@@ -492,25 +487,87 @@ pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
     {
         return Err("登录名或文件夹不合法".into());
     }
-    let tx = db.transaction()?;
-    let key = save_address(&tx, &a.address, "ACCOUNT")?;
+    Ok((server, login, folder))
+}
+
+fn new_connection<'a>(db: &Connection, a: &'a Account) -> Result<(&'static str, &'a str, &'a str)> {
+    if !a.address.id.is_empty() || a.address.state.is_some() || a.address.revision != 0 {
+        return Err("添加邮箱不能修改已有资料".into());
+    }
+    let key = email_key(&a.address.email)?;
+    label_ok(&a.address.label)?;
+    let cfg = connection(a)?;
+    if db
+        .prepare_cached("SELECT 1 FROM mail_address WHERE email_key=?")?
+        .exists([&key])?
+    {
+        return Err("该地址已存在，请在主邮箱中管理，或在批量管理中恢复已移除的邮箱".into());
+    }
+    if a.service == "ICLOUD" {
+        email_key(cfg.1).map_err(|_| INCOMPLETE_LOGIN)?;
+    }
+    Ok(cfg)
+}
+
+// 联网前先用同一份主邮箱索引排除地址与登录名冲突。
+// 落库时仍由 save_address 和 write_account 在事务中核对最新归属。
+pub(crate) fn check_new<'a>(
+    db: &Connection,
+    a: &'a Account,
+) -> Result<(&'static str, &'a str, &'a str)> {
+    let cfg = new_connection(db, a)?;
+    let logins = ImapLogins::load(db)?;
+    if logins
+        .icloud_owner(&email_key(&a.address.email)?, "")
+        .is_some()
+    {
+        return Err(CONFLICTING_LOGIN.into());
+    }
+    if let Ok(login) = email_key(cfg.1) {
+        if logins.conflict(db, &a.service, "", &login)?.is_some() {
+            return Err(CONFLICTING_LOGIN.into());
+        }
+    }
+    Ok(cfg)
+}
+
+pub(crate) fn insert_account(tx: &Transaction<'_>, a: &Account) -> Result<String> {
+    let cfg = new_connection(tx, a)?;
+    if a.service == NETEASE {
+        let id = insert_163(tx, validate_163(&a.address.email)?, a.address.label.clone())?;
+        let t = now();
+        tx.execute(
+            "INSERT INTO mail_auth(account_id,channel,created_at,updated_at) VALUES(?1,'IMAP',?2,?2)",
+            params![id, t],
+        )?;
+        return Ok(id);
+    }
+    write_account(tx, a, cfg)
+}
+
+fn write_account(
+    tx: &Transaction<'_>,
+    a: &Account,
+    (server, login, folder): (&str, &str, &str),
+) -> Result<String> {
+    let key = save_address(tx, &a.address, "ACCOUNT")?;
     let t = now();
     if a.address.id.is_empty() {
-        validate_login_change(&tx, &a.service, &key, login)?;
+        validate_login_change(tx, &a.service, &key, login)?;
         tx.execute("INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
             VALUES(?1,?2,?3,993,?4,?5,1,?6,?6)",params![key,a.service,server,login,folder,t])?;
         for channel in ["IMAP", "SERVICE"] {
             tx.execute("INSERT INTO mail_auth(account_id,channel,created_at,updated_at) VALUES(?1,?2,?3,?3)",params![key,channel,t])?;
         }
     } else {
-        ensure_idle(&tx, &key)?;
+        ensure_idle(tx, &key)?;
         let (service,old,old_folder,secure):(String,String,String,bool)=tx.query_row("SELECT service,imap_login,folder,(tls_enabled=1 AND imap_port=993 AND imap_host=?2) FROM mail_account WHERE id=?1",params![key,server],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         if service != a.service {
             return Err("不能更换已有邮箱的服务商".into());
         }
         // 旧资料即使已有冲突，也允许修改标签或清理同一登录邮箱的大小写和首尾空白。
         if old != login && email_key(&old).ok() != email_key(login).ok() {
-            validate_login_change(&tx, &a.service, &key, login)?;
+            validate_login_change(tx, &a.service, &key, login)?;
         }
         // 旧资料包的登录名可能有首尾空白，表单保存时会去空格。仅修改标签不重置已验证的收件起点。
         let same_login = old == login || (service == "ICLOUD" && old.trim() == login);
@@ -528,7 +585,17 @@ pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
             )?;
         }
     }
-    edit_state(&tx, &key, &a.address)?;
+    edit_state(tx, &key, &a.address)?;
+    Ok(key)
+}
+
+pub fn save_account(db: &mut Connection, a: Account) -> Result<Value> {
+    if a.service == NETEASE && a.address.id.is_empty() {
+        return Err("网易 163 需使用客户端授权码验证后添加".into());
+    }
+    let cfg = connection(&a)?;
+    let tx = db.transaction()?;
+    let key = write_account(&tx, &a, cfg)?;
     tx.commit()?;
     Ok(json!({"id":key}))
 }
