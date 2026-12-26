@@ -181,9 +181,9 @@ pub fn read_slot_owner(paths: &GuardPaths) -> SlotOwner {
 
 /// 原子更新当前槽位归属标记
 pub fn write_slot_owner(paths: &GuardPaths, owner: &SlotOwner) -> StorageResult<()> {
-    fs::create_dir_all(&paths.codex_dir)?;
+    fs::create_dir_all(paths.profile_data())?;
     let target = paths.active_account_file();
-    let tmp = paths.codex_dir.join(".active_fingerprint_account.tmp");
+    let tmp = paths.profile_data().join(".active_fingerprint_account.tmp");
     fs::write(&tmp, owner.as_marker().as_bytes())?;
     fs::rename(&tmp, &target)?;
     Ok(())
@@ -199,14 +199,16 @@ pub fn read_active_meta(paths: &GuardPaths) -> ActiveMeta {
 
 /// 原子写入当前活跃槽位本机元数据
 pub fn write_active_meta(paths: &GuardPaths, account_key: &str, email: &str) -> StorageResult<()> {
-    fs::create_dir_all(&paths.codex_dir)?;
+    fs::create_dir_all(paths.profile_data())?;
     let payload = ActiveMeta {
         account_key: account_key.to_string(),
         email: email.to_string(),
         masked_email: mask_email_hint(email),
         updated_at: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
     };
-    let tmp = paths.codex_dir.join(".active_fingerprint_meta.json.tmp");
+    let tmp = paths
+        .profile_data()
+        .join(".active_fingerprint_meta.json.tmp");
     fs::write(&tmp, serde_json::to_string_pretty(&payload)?)?;
     fs::rename(&tmp, paths.active_meta_file())?;
     Ok(())

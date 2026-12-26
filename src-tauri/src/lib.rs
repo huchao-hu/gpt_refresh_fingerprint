@@ -1,4 +1,5 @@
 mod close_window;
+mod data_location;
 mod mail;
 mod manual_launch;
 mod plan_sync;
@@ -30,6 +31,7 @@ use gpt_refresh_core::service::watcher::spawn_auth_watcher;
 
 /// 全局 Tauri 托管应用状态
 struct AppRuntimeState {
+    storage: data_location::Storage,
     mail: mail::Runtime,
     engine: Arc<FingerprintGuardEngine<WindowsProcessController>>,
     watcher_enabled: Arc<AtomicBool>,
@@ -68,6 +70,7 @@ fn get_dashboard_snapshot(
     state: State<'_, Arc<AppRuntimeState>>,
     known_version: Option<String>,
 ) -> Option<DashboardReply> {
+    let _storage = state.storage.enter().ok()?;
     let snapshot = state.snapshot();
     let mut hasher = DefaultHasher::new();
     snapshot.hash(&mut hasher);
@@ -87,6 +90,7 @@ fn toggle_guard_watcher(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<DashboardSnapshot, String> {
+    let _storage = state.storage.enter()?;
     if state.singleton_conflict.load(Ordering::SeqCst) {
         return Err(
             "检测到旧版守护正在运行，请先点击【停止旧版并接管】后再开启本程序守护。".to_string(),
@@ -112,6 +116,7 @@ fn takeover_legacy_guard(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<DashboardSnapshot, String> {
     let pid_file = state.engine.paths().legacy_pid_file();
+    let _storage = state.storage.enter()?;
     let _ = stop_legacy_python_guard(&pid_file);
     std::thread::sleep(std::time::Duration::from_millis(500));
 
@@ -121,6 +126,7 @@ fn takeover_legacy_guard(
                 *holder = Some(guard);
             }
             state.singleton_conflict.store(false, Ordering::SeqCst);
+            state.engine.logger().suspend(false);
             if let Ok(mut lp) = state.legacy_python_pid.lock() {
                 *lp = None;
             }
@@ -148,6 +154,8 @@ fn force_fresh_fingerprint(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<String, String> {
+    let _storage = state.storage.enter()?;
+    state.primary()?;
     let new_id = state.engine.force_fresh_and_launch()?;
     state.emit_refresh(&app);
     Ok(new_id)
@@ -160,6 +168,8 @@ fn retire_account_fingerprint(
     state: State<'_, Arc<AppRuntimeState>>,
     account_key: String,
 ) -> Result<String, String> {
+    let _storage = state.storage.enter()?;
+    state.primary()?;
     let msg = state.engine.retire_account(&account_key)?;
     state.emit_refresh(&app);
     Ok(msg)
@@ -172,6 +182,8 @@ fn delete_retired_entry(
     state: State<'_, Arc<AppRuntimeState>>,
     folder_name: String,
 ) -> Result<(), String> {
+    let _storage = state.storage.enter()?;
+    state.primary()?;
     state.engine.delete_retired_folder(&folder_name)?;
     state.emit_refresh(&app);
     Ok(())
@@ -196,6 +208,8 @@ fn fix_cockpit_switch_cmd(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> Result<(), String> {
+    let _storage = state.storage.enter()?;
+    state.primary()?;
     state.engine.fix_cockpit_switch()?;
     state.emit_refresh(&app);
     Ok(())
@@ -207,7 +221,9 @@ fn open_codex_folder_cmd(
     state: State<'_, Arc<AppRuntimeState>>,
     target: String,
 ) -> Result<(), String> {
+    let _storage = state.storage.enter()?;
     let dir = match target.as_str() {
+        "logs" => state.storage.paths.logs.clone(),
         "retired" => state.engine.paths().retired_root(),
         "profiles" => state.engine.paths().profiles_root(),
         _ => state.engine.paths().codex_dir.clone(),
@@ -227,7 +243,28 @@ fn show_main_window(app: &AppHandle) {
 
 /// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与窗口关闭行为）
 pub fn run() {
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    if let Err(error) = run_checked() {
+        rfd::MessageDialog::new()
+            .set_title("Codex Aegis")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(format!(
+                "无法安全打开应用数据。{error}\n请检查数据目录后重试，原有数据已保留。"
+            ))
+            .show();
+    }
+}
+fn run_checked() -> Result<(), String> {
+    data_location::wait_parent()?;
+    let defaults = GuardPaths::default_system();
+    let (holder, conflict, legacy_pid) =
+        match acquire_named_mutex(DEFAULT_MUTEX_NAME, Some(&defaults.legacy_pid_file())) {
+            SingletonAcquire::Acquired(guard) => (Some(guard), false, None),
+            SingletonAcquire::AlreadyRunning { legacy_python_pid } => {
+                (None, true, legacy_python_pid)
+            }
+        };
+    let storage = data_location::Storage::begin(!conflict)?;
+    let start_minimized = !storage.recovery && std::env::args().any(|a| a == "--minimized");
     let mut context = tauri::generate_context!();
     if start_minimized {
         // 照常预加载页面，但避免先显示再隐藏主窗口。
@@ -241,30 +278,24 @@ pub fn run() {
             main.visible = false;
         }
     }
-    let paths = GuardPaths::default_system();
+    let paths = defaults.with_data_root(storage.root());
     let engine = Arc::new(FingerprintGuardEngine::new(
         paths.clone(),
         WindowsProcessController,
     ));
 
-    let (holder, conflict, legacy_pid, initial_enabled) =
-        match acquire_named_mutex(DEFAULT_MUTEX_NAME, Some(&paths.legacy_pid_file())) {
-            SingletonAcquire::Acquired(guard) => {
-                engine.logger().info(&format!(
-                    "[Rust 桌面端 v{}] 单实例互斥锁就绪，自动启动后台指纹隔离守护",
-                    env!("CARGO_PKG_VERSION")
-                ));
-                (Some(guard), false, None, true)
-            }
-            SingletonAcquire::AlreadyRunning { legacy_python_pid } => {
-                engine.logger().warn(
-                    "[Rust 桌面端] 检测到已有守护实例运行中，以只读观望模式打开主界面避免冲突",
-                );
-                (None, true, legacy_python_pid, false)
-            }
-        };
+    let initial_enabled = !storage.recovery && !conflict && storage.watcher;
+    if storage.recovery || conflict {
+        engine.logger().suspend(true);
+    } else {
+        engine.logger().info(&format!(
+            "[Rust 桌面端 v{}] 数据位置已就绪",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
 
     let runtime = Arc::new(AppRuntimeState {
+        storage,
         mail: mail::Runtime::default(),
         engine: Arc::clone(&engine),
         watcher_enabled: Arc::new(AtomicBool::new(initial_enabled)),
@@ -282,6 +313,23 @@ pub fn run() {
         .manage(close_window::PendingClose::default())
         .invoke_handler(tauri::generate_handler![
             installed_version,
+            data_location::storage_bootstrap,
+            data_location::storage_pick,
+            data_location::storage_info,
+            data_location::storage_preview,
+            data_location::storage_start,
+            data_location::storage_status,
+            data_location::storage_cancel,
+            data_location::storage_relocate,
+            data_location::storage_retry_cleanup,
+            data_location::storage_exit,
+            data_location::storage_flushed,
+            data_location::storage_preferences,
+            data_location::storage_image_write,
+            data_location::storage_image_read,
+            data_location::storage_background,
+            data_location::storage_background_save,
+            data_location::storage_legacy_done,
             mail::mail_command,
             #[cfg(feature = "installed")]
             updater::take_updated_from,
@@ -314,6 +362,9 @@ pub fn run() {
             open_codex_folder_cmd,
         ])
         .setup(move |app| {
+            if runtime_for_setup.storage.recovery {
+                return Ok(());
+            }
             #[cfg(feature = "installed")]
             updater::setup(app.handle())?;
             plan_sync::start(app.handle());
@@ -355,6 +406,10 @@ pub fn run() {
                 .tooltip(app.package_info().name.as_str())
                 .on_menu_event(|app, event| {
                     let state = app.state::<Arc<AppRuntimeState>>();
+                    let Ok(_storage) = state.storage.enter() else {
+                        show_main_window(app);
+                        return;
+                    };
                     match event.id.as_ref() {
                         "show" => show_main_window(app),
                         "toggle" => {
@@ -366,7 +421,7 @@ pub fn run() {
                                 show_main_window(app);
                             }
                         }
-                        "fresh" => {
+                        "fresh" if state.primary().is_ok() => {
                             let _ = state.engine.force_fresh_and_launch();
                             state.emit_refresh(app);
                         }
@@ -411,6 +466,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
+                    if window.state::<Arc<AppRuntimeState>>().storage.recovery {
+                        return;
+                    }
                     api.prevent_close();
                     close_window::request(window);
                 }
@@ -426,4 +484,5 @@ pub fn run() {
                     .pause(std::time::Duration::from_secs(2));
             }
         });
+    Ok(())
 }

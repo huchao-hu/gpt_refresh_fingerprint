@@ -4,15 +4,17 @@ $ErrorActionPreference = 'Stop'
 $framework = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319"
 $options = New-Object System.CodeDom.Compiler.CompilerParameters
 $options.GenerateInMemory = $true
-$options.CompilerOptions = '/codepage:65001 /resource:installer\Window.xaml,Window.xaml /resource:ui\brand.png,brand.png'
-foreach ($ref in 'System','System.Core','System.Xml','System.Xaml','System.Windows.Forms','Microsoft.CSharp','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase') {
+$options.CompilerOptions = '/codepage:65001 /define:INSTALLER_CHECKS /resource:installer\Window.xaml,Window.xaml /resource:ui\brand.png,brand.png'
+foreach ($ref in 'System','System.Core','System.Xml','System.Xaml','System.Windows.Forms','System.Runtime.Serialization','Microsoft.CSharp','WPF\PresentationCore','WPF\PresentationFramework','WPF\WindowsBase') {
     $null = $options.ReferencedAssemblies.Add("$framework\$ref.dll")
 }
 $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
 $files = [string[]]('installer\Window.cs','installer\Data.cs','installer\Deployment.cs','tests\InstallerChecks.cs')
-$root = Join-Path ([IO.Path]::GetTempPath()) ("aegis-test-" + [Guid]::NewGuid().ToString("N"))
+$temp = [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\')
+$root = Join-Path $temp ("aegis-test-" + [Guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path "$root\.codex\account_profiles", "$root\outside"
 $link = "$root\.codex\account_profiles\linked"
+$storageLink = "$root\linked-storage"
 try {
     # Non-executable fixtures exercise the same resource writer as GitHub Actions.
     $sample = [byte[]]::new(393216)
@@ -44,9 +46,14 @@ try {
         if ($_.Exception.Message -ne 'Installer resource verification failed: mismatch') { throw }
     }
     $null = New-Item -ItemType Junction -Path $link -Target "$root\outside"
+    $null = New-Item -ItemType Junction -Path $storageLink -Target "$root\outside"
     $result.CompiledAssembly.GetType('InstallerChecks').GetMethod('Run').Invoke($null,@([string]$root))
-    Write-Output 'Installer compression, integrity, UI, path validation, cleanup scope and junction tests passed'
+    Write-Output 'Installer compression, integrity, UI, path validation, data access lock, migration state, cleanup scope and junction tests passed'
 } finally {
     if ([IO.Directory]::Exists($link)) { [IO.Directory]::Delete($link) }
-    if ((Split-Path $root -Leaf) -match '^aegis-test-[0-9a-f]{32}$') { Remove-Item -LiteralPath $root -Recurse -Force }
+    if ([IO.Directory]::Exists($storageLink)) { [IO.Directory]::Delete($storageLink) }
+    $resolved = (Resolve-Path -LiteralPath $root).ProviderPath
+    if ([IO.Path]::GetDirectoryName($resolved) -eq $temp -and (Split-Path $resolved -Leaf) -match '^aegis-test-[0-9a-f]{32}$') {
+        Remove-Item -LiteralPath $resolved -Recurse -Force
+    }
 }

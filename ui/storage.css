@@ -1,0 +1,97 @@
+.storage-panel, #storageDialog {
+  color: var(--text-primary);
+  background: var(--ct-panel);
+  border: 1px solid var(--ct-line);
+  border-radius: var(--radius-lg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.storage-panel { overflow: hidden; margin-bottom: 16px; box-shadow: var(--ct-shadow); }
+.storage-panel header { padding: 18px 20px; }
+.storage-panel h3, .storage-usage strong { font-size: 15px; color: var(--text-primary); }
+.storage-panel p, .storage-row > span, #storageDialog p { color: var(--text-secondary); }
+.storage-panel p { margin-top: 5px; }
+.storage-panel .storage-row > button:first-of-type, #storageClose { margin-left: auto; }
+.storage-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.storage-panel footer {
+  background: #0f172a55;
+  padding: 10px 20px;
+  border-top: 1px solid var(--ct-line);
+  font-size: 12px;
+}
+.storage-panel [hidden], #storageDialog [hidden] { display: none; }
+.storage-panel .btn, #storageDialog .btn { font-size: 13px; min-height: 34px; padding: 6px 12px; height: auto; }
+:is(.storage-panel, #storageDialog) svg {
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+:is(.storage-panel, #storageDialog) .btn.storage-link {
+  color: #96c8ff; background: transparent; box-shadow: none; min-height: 25px; padding: 1px 0;
+}
+.btn.storage-link:enabled:hover { color: var(--text-info); }
+#storageLayout { background: var(--ct-ring); color: #9dceff; padding: 2px 8px; font-size: 12px; border-radius: 7px; }
+#storagePending > span, #storageWarning { color: #ffdc98; }
+#storageWarning:empty { display: none; }
+.storage-usage { margin: 18px 0 8px; font-size: 12px; }
+.storage-usage > span { margin-right: auto; }
+.storage-meter { height: 7px; background: var(--ct-control); border-radius: 7px; display: flex; overflow: hidden; }
+.storage-meter > span { background: var(--accent, var(--ct-gradient)); }
+.storage-meter > span + span { border-left: 2px solid var(--ct-panel); }
+#storageLegend { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-top: 10px; }
+#storageLegend span { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #c5d5e8; }
+#storageLegend span::before { content: ""; height: 8px; width: 8px; border-radius: 3px; background: var(--accent); }
+#storageLegend small { color: var(--text-secondary); font-size: 12px; }
+#storageDialog {
+  width: min(536px, 94vw);
+  margin: auto;
+  max-height: 92vh;
+  background: var(--bg-surface);
+  box-shadow: 0 22px 66px #0007;
+  border-color: var(--ct-border);
+}
+#storageDialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  overflow: hidden;
+}
+#storageDialog::backdrop { background: #050c18bb; backdrop-filter: blur(5px); }
+#storageDialog h2 { font-size: 16px; outline: none; }
+#storageDialog header, #storageActions { padding: 14px 20px; border-bottom: 1px solid var(--ct-border); }
+#storageActions { justify-content: flex-end; border-top: 1px solid var(--ct-border); border-bottom: 0; }
+#storageActions > p { margin-right: auto; }
+#storageContent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 15px;
+  padding: 18px 20px;
+  overflow: auto;
+}
+#storageContent > .storage-item { padding: 0; }
+#storageContent > .storage-item > div { display: flex; gap: 12px; }
+#storageContent > .storage-item strong { flex: none; }
+#storageContent .storage-row:has(.storage-path) {
+  margin-top: 6px;
+  background: var(--bg-input);
+  padding: 9px 12px;
+  border: 1px solid #45618a;
+  border-radius: var(--radius-sm);
+}
+#storageContent .storage-box { padding: 0 14px; background: #182338; border: 1px solid var(--ct-border); border-radius: 11px; }
+.storage-item { display: flex; align-items: center; gap: 12px; padding: 11px 0; }
+.storage-item + .storage-item { border-top: 1px solid var(--ct-border); }
+.storage-item > div { flex: 1; min-width: 0; }
+.storage-item > span { color: #c9d7e8; white-space: nowrap; font-size: 12px; }
+.storage-item > span.done { color: var(--success-text); }
+#storageContent .storage-path, #storagePath.mono, #retiredPath, #logPathHint { user-select: text; overflow-wrap: anywhere; }
+#storageContent p { font-size: 12.5px; }
+#storageContent .storage-path, #storagePath.mono { color: #dbeafe; font: 13px/1.55 var(--font-mono); }
+#storageContent .storage-note { border-radius: 10px; padding: 11px 13px; background: var(--ct-ring); color: var(--text-info); }
+#storageContent .warning { background: var(--amber-soft); color: #ffdc98; }
+#storageContent .success { background: var(--success-soft); color: #a1f2d8; }
+#storageContent .error { background: var(--danger-soft); color: #ffc1ca; }
+#storageContent .storage-row { justify-content: space-between; }
+#storageContent .storage-row .storage-path { flex: 1; }
+@media (max-height: 680px) {
+  #storageContent { padding-block: 14px; gap: 12px; }
+  .storage-item { padding-block: 9px; }
+}

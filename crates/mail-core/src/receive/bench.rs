@@ -52,7 +52,48 @@ fn timed(name: &str, rounds: usize, mut run: impl FnMut(usize)) {
 #[ignore = "offline: 750 iCloud aliases, 37,500 messages and incremental IMAP replay"]
 fn unified_inbox_benchmark() {
     let dir = tempfile::tempdir().unwrap();
-    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let (m, a) = seed_unified(dir.path());
+    replay_unified(m, a);
+}
+
+#[test]
+#[ignore = "offline: compare the same 750 aliases and 37,500 messages before and after a SQLite backup"]
+fn migration_inbox_benchmark() {
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    let origin = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let path = target.path().join("mail.sqlite3");
+    let (m, account) = seed_unified(origin.path());
+    let cancel = AtomicBool::new(false);
+    m.drain(Duration::ZERO, &cancel).unwrap();
+    let mut bytes = 0;
+    let now = Instant::now();
+    crate::migration::snapshot(origin.path(), Some(&m), &path, &cancel, |done, _| {
+        bytes = done
+    })
+    .unwrap();
+    let elapsed = now.elapsed();
+    assert_eq!(bytes, path.metadata().unwrap().len());
+    drop(m);
+    let start = Instant::now();
+    crate::migration::verify(&path, true).unwrap();
+    println!(
+        "backup_bytes={bytes} backup_and_check={elapsed:?} restart_check={:?}",
+        start.elapsed()
+    );
+
+    // 两次重开同一批数据。收件会写入游标及邮件，分别在源库和快照上回放一次。
+    for (name, dir) in [("source", origin.path()), ("destination", target.path())] {
+        let start = Instant::now();
+        let mailbox = Mailbox::open(dir, true, |_| {}).unwrap();
+        assert!(!mailbox.read_only());
+        println!("{name} open={:?}", start.elapsed());
+        replay_unified(mailbox, account.clone());
+    }
+}
+
+fn seed_unified(path: &std::path::Path) -> (Arc<Mailbox>, String) {
+    let m = Mailbox::open(path, true, |_| {}).unwrap();
     let a = call(
         &m,
         json!({"action":"saveAccount","service":"ICLOUD","email":"main@icloud.com"}),
@@ -74,6 +115,10 @@ fn unified_inbox_benchmark() {
             .unwrap();
         tx.commit().unwrap();
     }
+    (m, a)
+}
+
+fn replay_unified(m: Arc<Mailbox>, a: String) {
     timed("snapshot750", 21, |_| {
         std::hint::black_box(serde_json::to_vec(&call(&m, json!({"action":"snapshot"}))).unwrap());
     });

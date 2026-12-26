@@ -299,7 +299,7 @@ impl Mailbox {
         if self.read_only {
             return Ok(());
         }
-        let _permit = self.enter()?;
+        let _permit = self.enter_request()?;
         self.expire_preview();
         let tasks = {
             // 大批量提交时不将调度线程挂在写锁上。下次仍按实际经过的时间

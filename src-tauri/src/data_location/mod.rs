@@ -1,0 +1,428 @@
+//! 启动时先选择且只选择一份数据。迁移过程中旧位置保持有效，
+//! 只有新进程验证通过并持久化 active 后，才允许清理上一份。
+mod commands;
+mod paths;
+mod prefs;
+#[cfg(test)]
+mod tests;
+mod transfer;
+
+use super::AppRuntimeState;
+pub(crate) use commands::*;
+use fs2::FileExt;
+use paths::*;
+pub(crate) use prefs::*;
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, RwLock,
+};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, State};
+use transfer::*;
+type R<T> = Result<T, String>;
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+struct Location {
+    root: PathBuf,
+    id: String,
+}
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    version: u32,
+    id: String,
+    mail: bool,
+    profiles: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Transfer {
+    to: Location,
+    from: Option<Location>,
+    ready: bool,
+    created: bool,
+    watcher: bool,
+    #[serde(default)]
+    digest: String,
+}
+#[derive(Serialize, Deserialize, Default, Clone)]
+struct Record {
+    version: u32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    active: Option<Location>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pending: Option<Transfer>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    cleanup: Option<Transfer>,
+    #[serde(default)]
+    legacy_cleanup: bool,
+}
+impl Record {
+    fn original() -> Self {
+        Self {
+            version: 1,
+            ..Default::default()
+        }
+    }
+}
+fn load<T: DeserializeOwned>(path: &Path) -> R<T> {
+    clean_path(path)?;
+    let reader = std::io::BufReader::new(File::open(path).map_err(io)?);
+    serde_json::from_reader(reader).map_err(|_| "应用数据记录损坏，请检查存储目录".into())
+}
+fn atomic(path: &Path, bytes: &[u8]) -> R<()> {
+    let parent = path.parent().ok_or("文件路径无效")?;
+    clean_path(path)?;
+    fs::create_dir_all(parent).map_err(io)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
+    tmp.write_all(bytes).map_err(io)?;
+    tmp.as_file().sync_all().map_err(io)?;
+    tmp.persist(path).map_err(|e| io(e.error))?;
+    Ok(())
+}
+fn store(path: &Path, value: &impl Serialize) -> R<()> {
+    atomic(
+        path,
+        &serde_json::to_vec(value).map_err(|_| "无法保存数据记录")?,
+    )
+}
+fn lock_file(path: &Path) -> R<File> {
+    clean_path(path)?;
+    let mut options = OpenOptions::new();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(3);
+    }
+    options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(io)
+}
+struct Access(File);
+impl Access {
+    fn acquire(home: &Home) -> R<Self> {
+        clean_path(&home.fixed)?;
+        fs::create_dir_all(&home.fixed).map_err(io)?;
+        let f = lock_file(&home.fixed.join("access.lock"))?;
+        FileExt::try_lock_shared(&f).map_err(|_| BUSY)?;
+        Ok(Self(f))
+    }
+    fn exclusive(&self) -> R<()> {
+        FileExt::unlock(&self.0).map_err(io)?;
+        if FileExt::try_lock_exclusive(&self.0).is_ok() {
+            return Ok(());
+        }
+        FileExt::lock_shared(&self.0).map_err(io)?;
+        Err(BUSY.into())
+    }
+    fn downgrade(&self) -> R<()> {
+        FileExt::unlock(&self.0).map_err(io)?;
+        FileExt::lock_shared(&self.0).map_err(io)
+    }
+}
+impl Home {
+    fn record(&self) -> R<Record> {
+        let file = self.fixed.join("location.json");
+        if !exists(&file)? && !exists(&self.fixed.join("location.prev.json"))? {
+            return Ok(Record::original());
+        }
+        Self::read_record(&file)
+    }
+    fn read_record(file: &Path) -> R<Record> {
+        let rec: Record = load(file)?;
+        if rec.version != 1 {
+            return Err("数据位置记录版本不兼容".into());
+        }
+        if rec
+            .active
+            .as_ref()
+            .is_some_and(|l| !safe_id(&l.id) || !l.root.is_absolute())
+            || rec
+                .pending
+                .as_ref()
+                .is_some_and(|t| t.from != rec.active || rec.cleanup.is_some())
+            || rec
+                .cleanup
+                .as_ref()
+                .is_some_and(|t| !t.ready || Some(&t.to) != rec.active.as_ref())
+            || (rec.legacy_cleanup && rec.active.is_none())
+        {
+            return Err("数据位置记录不一致".into());
+        }
+        Ok(rec)
+    }
+    // 备用记录只能提供待用户确认的目录标识。不能重放上一次的迁移或删除动作。
+    fn recovery_location(&self) -> R<Location> {
+        let backup = Self::read_record(&self.fixed.join("location.prev.json"))?;
+        match backup.pending {
+            Some(op) if op.ready && safe_id(&op.to.id) => Ok(op.to),
+            None => backup
+                .active
+                .ok_or_else(|| "备用记录没有已确认的数据目录".into()),
+            _ => Err("备用记录中的迁移尚未完成".into()),
+        }
+    }
+    fn save(&self, r: &Record) -> R<()> {
+        let path = self.fixed.join("location.json");
+        if exists(&path)? {
+            let old: Record = load(&path)?;
+            store(&self.fixed.join("location.prev.json"), &old)?
+        }
+        store(&path, r)
+    }
+    fn check(&self, loc: &Location) -> R<Marker> {
+        self.check_root(&loc.root)?;
+        let m: Marker = load(&loc.root.join(MARK))?;
+        if m.version != 1 || !safe_id(&m.id) || m.id != loc.id {
+            return Err("目录不属于这份应用数据，请重新定位".into());
+        }
+        let paths = Paths::unified(&loc.root);
+        for dir in paths.dirs() {
+            clean_path(dir)?;
+        }
+        let db = paths.mail.join(DB);
+        check_link(&db)?;
+        for sidecar in [
+            "mail.sqlite3-wal",
+            "mail.sqlite3-shm",
+            "mail.sqlite3-journal",
+            "writer.lock",
+        ] {
+            check_link(&paths.mail.join(sidecar))?;
+        }
+        check_link(&paths.settings.join(PREFS))?;
+        if m.mail && !db.is_file() {
+            return Err("已迁移的邮箱库缺失，已停止写入".into());
+        }
+        if m.profiles && (!paths.profiles.is_dir() || !paths.settings.join(PREFS).is_file()) {
+            return Err("账号档案目录或应用设置缺失".into());
+        }
+        Ok(m)
+    }
+    fn check_startup(&self, loc: &Location, primary: bool) -> R<()> {
+        let mut marker = self.check(loc)?;
+        // 安装器明确清除了应用资料时，首次启动恢复空的资料目录和标记。
+        if primary && !marker.profiles {
+            let paths = self.layout(Some(loc));
+            fs::create_dir_all(&paths.profiles).map_err(io)?;
+            let file = paths.settings.join(PREFS);
+            if !exists(&file)? {
+                store(&file, &json!({}))?;
+            }
+            marker.profiles = true;
+            store(&loc.root.join(MARK), &marker)?;
+        }
+        Ok(())
+    }
+    fn activate(&self, rec: &mut Record) -> R<(String, bool)> {
+        let Some(op) = rec.pending.clone() else {
+            return Ok((String::new(), true));
+        };
+        if op.from != rec.active || !safe_id(&op.to.id) {
+            return Err("迁移位置记录不一致".into());
+        }
+        let valid = if op.ready {
+            verify_target(self, &op)
+        } else {
+            Err("复制未完成".to_string())
+        };
+        if let Err(err) = valid {
+            if let Some(loc) = &rec.active {
+                self.check(loc)?;
+            }
+            if op.ready || !op.digest.is_empty() {
+                verify_original(self, &op)?;
+            }
+            discard(self, &op);
+            rec.pending = None;
+            self.save(rec)?;
+            return Ok((format!("迁移未生效，仍使用原位置。{err}"), op.watcher));
+        }
+        rec.active = Some(op.to.clone());
+        rec.pending = None;
+        rec.cleanup = Some(op.clone());
+        rec.legacy_cleanup = op.from.is_none();
+        self.save(rec)?;
+        Ok(("已从新位置启动，数据校验通过。".into(), op.watcher))
+    }
+}
+
+struct Preview {
+    id: String,
+    path: PathBuf,
+    pick: PathBuf,
+    directory_id: String,
+    sub: bool,
+    files: Vec<Item>,
+    uploads: Option<tempfile::TempDir>,
+}
+#[derive(Default)]
+struct Session {
+    selection: Option<PathBuf>,
+    preview: Option<Preview>,
+    request: Option<String>,
+    progress: Value,
+    notice: String,
+    success: bool,
+}
+pub(crate) struct Storage {
+    pub paths: Paths,
+    pub recovery: bool,
+    repair_record: bool,
+    pub watcher: bool,
+    pub moving: AtomicBool,
+    pub exiting: AtomicBool,
+    gate: RwLock<()>,
+    home: Home,
+    access: Access,
+    root: Option<Location>,
+    session: Mutex<Session>,
+    stop: AtomicBool,
+    pub flush: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
+}
+impl Storage {
+    pub fn begin(primary: bool) -> R<Self> {
+        Self::open(Home::system()?, primary)
+    }
+    fn open(home: Home, primary: bool) -> R<Self> {
+        let access = Access::acquire(&home)?;
+        let (mut rec, repair_record) = match home.record() {
+            Ok(r) => (r, false),
+            Err(err) => {
+                let file = home.fixed.join("location.json");
+                if load::<Value>(&file).is_ok_and(|v| v["version"].as_u64().is_some_and(|v| v != 1))
+                {
+                    return Err(err);
+                }
+                let active = home
+                    .recovery_location()
+                    .map_err(|_| format!("{err}。请核对 {}，未创建空数据库。", file.display()))?;
+                (
+                    Record {
+                        active: Some(active),
+                        ..Record::original()
+                    },
+                    true,
+                )
+            }
+        };
+        let mut session = Session::default();
+        let mut watcher = true;
+        let mut recovery = false;
+        if rec.pending.is_some() {
+            if !primary {
+                return Err(BUSY.into());
+            }
+            access.exclusive()?;
+            let (message, enabled) = home.activate(&mut rec)?;
+            watcher = enabled;
+            session.success = rec.cleanup.is_some();
+            session.notice = message;
+            access.downgrade()?;
+        }
+        if let Some(loc) = rec.active.as_ref() {
+            if repair_record {
+                recovery = true;
+                session.notice =
+                    "数据位置记录损坏。请确认备用记录中的目录，核对通过后恢复。".into();
+            } else if let Err(e) = home.check_startup(loc, primary) {
+                session.notice = format!("无法访问数据目录。{e}");
+                recovery = true;
+            } else if primary && rec.cleanup.is_some() {
+                let result = access.exclusive().and_then(|_| {
+                    let res = cleanup(&home, &mut rec);
+                    access.downgrade()?;
+                    res
+                });
+                match result {
+                    Ok(0) => {
+                        session.success = true;
+                        session.notice.push_str("已自动删除本次迁移的旧数据。")
+                    }
+                    Ok(n) => {
+                        session.success = false;
+                        session.notice = format!("迁移成功。因源文件或目标文件变更，已保留 {n} 个旧文件，不会再自动删除。")
+                    }
+                    Err(e) => {
+                        session.success = false;
+                        session.notice = format!("迁移成功，部分旧数据待清理。{e}")
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            paths: home.layout(rec.active.as_ref()),
+            home,
+            access,
+            root: rec.active,
+            watcher,
+            recovery,
+            repair_record,
+            session: Mutex::new(session),
+            moving: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
+            gate: RwLock::new(()),
+            stop: AtomicBool::new(false),
+            flush: Mutex::new(None),
+        })
+    }
+    pub fn root(&self) -> Option<PathBuf> {
+        self.root.as_ref().map(|l| l.root.clone())
+    }
+    pub(crate) fn check_location(&self) -> R<()> {
+        if self.recovery {
+            return Err("数据位置需要恢复".into());
+        }
+        if let Some(loc) = &self.root {
+            self.home.check(loc)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn mail_ready(&self) -> R<()> {
+        if let Some(loc) = &self.root {
+            let mut marker = self.home.check(loc)?;
+            if !marker.mail && self.paths.mail.join(DB).is_file() {
+                marker.mail = true;
+                store(&loc.root.join(MARK), &marker)?;
+            }
+        }
+        Ok(())
+    }
+    pub fn busy(&self) -> bool {
+        self.recovery || self.moving.load(Ordering::Acquire) || self.exiting.load(Ordering::Acquire)
+    }
+    pub fn enter(&self) -> R<std::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.gate.try_read().map_err(|_| BUSY)?;
+        if self.busy() {
+            return Err(BUSY.into());
+        }
+        Ok(guard)
+    }
+    fn session(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn progress(&self, app: &AppHandle, phase: &str, done: u64, total: u64, message: &str) {
+        let event = json!({
+            "phase": phase, "done": done, "total": total, "message":message,
+            "cancellable": matches!(phase,"waiting"|"copying"|"verifying")
+        });
+        self.session().progress = event.clone();
+        let _ = app.emit_to("main", "storage-progress", event);
+    }
+}
+impl AppRuntimeState {
+    pub(crate) fn primary(&self) -> R<()> {
+        if self.singleton_conflict.load(Ordering::SeqCst) {
+            Err("请在主窗口中操作".into())
+        } else {
+            Ok(())
+        }
+    }
+}

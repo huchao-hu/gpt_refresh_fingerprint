@@ -378,6 +378,7 @@ pub(super) async fn install_update(
         .filter(|p| p.update.version == version)
         .ok_or(STALE)?;
     let bytes = pkg.verified.as_ref().ok_or("请先完成下载")?;
+    let _storage = runtime.storage.enter()?;
     if !runtime.mail.pause(std::time::Duration::from_secs(5)) {
         runtime.mail.resume();
         return Err("邮箱任务尚未结束，请等待完成后再安装更新".into());

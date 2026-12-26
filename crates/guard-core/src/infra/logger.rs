@@ -11,15 +11,20 @@ const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 /// 线程安全审计日志器（落盘至 ~/.codex/fingerprint_guard.log，与现有脚本格式完全兼容）
 pub struct AuditLogger {
     log_file: PathBuf,
-    write_lock: Mutex<()>,
+    suspended: Mutex<bool>,
 }
 
 impl AuditLogger {
     pub fn new(log_file: PathBuf) -> Self {
         Self {
             log_file,
-            write_lock: Mutex::new(()),
+            suspended: Mutex::new(false),
         }
+    }
+
+    /// 和写日志共用同一把锁，返回时最后一次轮转、追加已经完成。
+    pub fn suspend(&self, paused: bool) {
+        *self.suspended.lock().unwrap_or_else(|e| e.into_inner()) = paused;
     }
 
     pub fn info(&self, message: &str) {
@@ -36,9 +41,12 @@ impl AuditLogger {
 
     /// 写入单条带本地时间戳的脱敏审计日志
     fn write_line(&self, level: &str, message: &str) {
-        let Ok(_guard) = self.write_lock.lock() else {
+        let Ok(suspended) = self.suspended.lock() else {
             return;
         };
+        if *suspended {
+            return;
+        }
         if let Some(parent) = self.log_file.parent() {
             let _ = fs::create_dir_all(parent);
         }

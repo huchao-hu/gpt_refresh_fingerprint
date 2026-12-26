@@ -25,10 +25,7 @@ fn read_behavior(dir: &Path) -> Behavior {
 }
 
 fn load(app: &AppHandle) -> Behavior {
-    app.path()
-        .app_config_dir()
-        .map(|dir| read_behavior(&dir))
-        .unwrap_or_default()
+    read_behavior(&app.state::<Arc<AppRuntimeState>>().storage.paths.settings)
 }
 
 fn save(dir: &Path, behavior: Behavior) -> std::io::Result<()> {
@@ -61,18 +58,70 @@ pub(crate) fn read_close_state(app: AppHandle, pending: State<'_, PendingClose>)
 
 #[tauri::command]
 pub(crate) fn save_close_behavior(app: AppHandle, behavior: Behavior) -> Result<(), &'static str> {
-    let dir = app
-        .path()
-        .app_config_dir()
-        .map_err(|_| "无法定位设置目录")?;
-    save(&dir, behavior).map_err(|_| "无法保存窗口关闭行为，请检查设置目录的写入权限后重试。")
+    let state = app.state::<Arc<AppRuntimeState>>();
+    let _storage = state.storage.enter().map_err(|_| "设置正在迁移")?;
+    if state.singleton_conflict.load(Ordering::Acquire) {
+        return Err("请在主窗口保存设置");
+    }
+    state
+        .storage
+        .check_location()
+        .map_err(|_| "请检查数据目录是否可用")?;
+    save(&state.storage.paths.settings, behavior)
+        .map_err(|_| "无法保存窗口关闭行为，请检查设置目录的写入权限后重试。")
 }
 
 pub(crate) fn quit(app: &AppHandle) {
-    let state = app.state::<Arc<AppRuntimeState>>();
-    state.shutdown_flag.store(true, Ordering::SeqCst);
-    state.mail.pause(std::time::Duration::ZERO);
-    app.exit(0);
+    let state = Arc::clone(&app.state::<Arc<AppRuntimeState>>());
+    if state.storage.busy() || state.storage.exiting.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let app = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    *state
+        .storage
+        .flush
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let _ = app.emit_to("main", "storage-flush", ());
+    tauri::async_runtime::spawn_blocking(move || {
+        let flushed = rx.recv_timeout(std::time::Duration::from_secs(8));
+        if flushed != Ok(true) {
+            let _ = state
+                .storage
+                .flush
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let failed = flushed == Ok(false);
+            let dialog = rfd::MessageDialog::new().set_title("设置未保存");
+            let exit_anyway = if failed {
+                false
+            } else {
+                dialog
+                    .set_description(
+                        "尚未收到设置保存结果。现在退出可能丢失最后的修改，仍要退出吗？",
+                    )
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes
+            };
+            if !exit_anyway {
+                state.storage.exiting.store(false, Ordering::SeqCst);
+                super::show_main_window(&app);
+                if failed {
+                    rfd::MessageDialog::new()
+                        .set_title("设置未保存")
+                        .set_description("请检查应用数据目录，保存后再退出。")
+                        .show();
+                }
+                return;
+            }
+        }
+        state.shutdown_flag.store(true, Ordering::SeqCst);
+        state.mail.pause(std::time::Duration::ZERO);
+        app.exit(0);
+    });
 }
 
 fn hide_to_tray(window: &Window) -> Result<(), &'static str> {
@@ -85,6 +134,9 @@ fn hide_to_tray(window: &Window) -> Result<(), &'static str> {
 
 pub(crate) fn request(window: &Window) {
     let app = window.app_handle();
+    if app.state::<Arc<AppRuntimeState>>().storage.busy() {
+        return;
+    }
     match load(app) {
         Behavior::Quit => return quit(app),
         Behavior::Minimize if hide_to_tray(window).is_ok() => return,

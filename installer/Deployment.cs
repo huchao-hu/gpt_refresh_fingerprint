@@ -24,8 +24,12 @@ internal static class Deployment
 
     static string Read(string name)
     {
+#if INSTALLER_CHECKS
+        return null; // 窗口测试不读取本机安装记录。
+#else
         using (RegistryKey reg = Registry.CurrentUser.OpenSubKey(Key))
             return reg == null ? null : reg.GetValue(name) as string;
+#endif
     }
 
     internal static bool IsUpgrade(string previous, string current)
@@ -141,8 +145,10 @@ internal static class Deployment
         if (updating && Installed == null)
             throw new IOException("没有找到安装记录，请重新运行安装程序。");
         using (Exclusive(updating))
+        using (var data = AegisData.Acquire(Local, updating))
         {
             string dir = Location(path, Installed);
+            data.CheckInstallLocation(dir);
             if (!String.Equals(Read("InstallLocation"), Installed, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("安装记录已变化，请重新打开安装程序。");
             string old = Read("DisplayVersion");
@@ -216,18 +222,15 @@ internal static class Deployment
     internal static void Remove(bool clear, bool clearMail, Action<int,string> progress)
     {
         using (Exclusive())
+        using (var data = AegisData.Acquire(Local))
         {
             string dir = Location(Installed, Installed);
-            if (clearMail)
+            if (clear || clearMail)
             {
-                progress(10, "正在清理本机邮箱数据");
-                AegisData.ClearMail(Local);
-            }
-            if (clear)
-            {
-                progress(20, "正在清理应用数据");
-                AegisData.Clear(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                    Local, Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData));
+                progress(10, "正在清理所选本机数据");
+                data.CheckInstallLocation(dir);
+                data.Clear(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), clear, clearMail);
             }
             progress(65, "正在移除应用及快捷方式");
             File.Delete(Path.Combine(dir, App));

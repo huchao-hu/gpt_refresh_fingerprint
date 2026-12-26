@@ -3,6 +3,8 @@ use std::path::PathBuf;
 /// 守护程序涉及的全部本地路径配置（100% 兼容现有 ~/.codex 档案结构）
 #[derive(Debug, Clone)]
 pub struct GuardPaths {
+    /// 用户指定的应用存储目录。官方 Codex 和外部程序仍使用原位置。
+    data_root: Option<PathBuf>,
     /// ~/.codex 根目录
     pub codex_dir: PathBuf,
     /// %APPDATA%\Codex\web\Codex 目录
@@ -21,6 +23,7 @@ impl GuardPaths {
             .unwrap_or_else(|| home.join("AppData").join("Roaming"));
 
         Self {
+            data_root: None,
             codex_dir: home.join(".codex"),
             roaming_web_dir: appdata.join("Codex").join("web").join("Codex"),
             cockpit_config_file: home.join(".antigravity_cockpit").join("config.json"),
@@ -34,6 +37,7 @@ impl GuardPaths {
         cockpit_config_file: PathBuf,
     ) -> Self {
         Self {
+            data_root: None,
             codex_dir,
             roaming_web_dir,
             cockpit_config_file,
@@ -80,8 +84,20 @@ impl GuardPaths {
         self.codex_dir.join("cache")
     }
 
+    pub fn with_data_root(mut self, root: Option<PathBuf>) -> Self {
+        self.data_root = root;
+        self
+    }
+
+    pub fn profile_data(&self) -> PathBuf {
+        self.data_root
+            .as_ref()
+            .map(|p| p.join("profiles"))
+            .unwrap_or_else(|| self.codex_dir.clone())
+    }
+
     pub fn profiles_root(&self) -> PathBuf {
-        self.codex_dir.join("account_profiles")
+        self.profile_data().join("account_profiles")
     }
 
     pub fn retired_root(&self) -> PathBuf {
@@ -89,11 +105,11 @@ impl GuardPaths {
     }
 
     pub fn active_account_file(&self) -> PathBuf {
-        self.codex_dir.join(".active_fingerprint_account")
+        self.profile_data().join(".active_fingerprint_account")
     }
 
     pub fn active_meta_file(&self) -> PathBuf {
-        self.codex_dir.join(".active_fingerprint_meta.json")
+        self.profile_data().join(".active_fingerprint_meta.json")
     }
 
     pub fn legacy_pid_file(&self) -> PathBuf {
@@ -101,7 +117,11 @@ impl GuardPaths {
     }
 
     pub fn log_file(&self) -> PathBuf {
-        self.codex_dir.join("fingerprint_guard.log")
+        self.data_root
+            .as_ref()
+            .map(|p| p.join("logs"))
+            .unwrap_or_else(|| self.codex_dir.clone())
+            .join("fingerprint_guard.log")
     }
 
     /// Cockpit 根目录（由 cockpit_config_file 自动推导，测试沙箱与真实环境通用）

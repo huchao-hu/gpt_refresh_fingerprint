@@ -16,7 +16,7 @@ using System.Reflection;
 "@ | Set-Content "$stage\Version.cs" -Encoding ascii
 # .NET Framework csc 要求 /target 和 /out 在首个源文件之前，两个入口都最后传入源码。
 $options = @('/nologo','/codepage:65001','/target:winexe','/platform:x64','/optimize+',
-    "/lib:$framework\WPF",'/reference:PresentationFramework.dll,PresentationCore.dll,WindowsBase.dll,System.Xml.dll,System.Xaml.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll',
+    "/lib:$framework\WPF",'/reference:PresentationFramework.dll,PresentationCore.dll,WindowsBase.dll,System.Xml.dll,System.Xaml.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll,System.Runtime.Serialization.dll',
     '/win32icon:src-tauri\icons\icon.ico','/resource:ui\brand.png,brand.png',
     '/resource:installer\Window.xaml,Window.xaml')
 $sources = @('installer\Window.cs','installer\Deployment.cs','installer\Data.cs',"$stage\Version.cs")

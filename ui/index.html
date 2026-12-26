@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="plans.css" />
   <link rel="stylesheet" href="close-window.css" />
   <link rel="stylesheet" href="updates.css" />
+  <link rel="stylesheet" href="storage.css" />
   <link rel="stylesheet" href="select.css" />
   <link rel="stylesheet" href="mail.css" />
 </head>
@@ -260,7 +261,7 @@
           <div class="panel-toolbar">
             <div class="info-callout compact">
               <span class="callout-dot danger"></span>
-              <span>以下为已作废封存至 <code>account_profiles/_retired/</code> 的旧降智指纹。对应账号恢复正常后再次登录时，将自动分配全新指纹。</span>
+              <span>以下为已作废封存至 <code id="retiredPath">作废档案目录</code> 的旧降智指纹。对应账号恢复正常后再次登录时，将自动分配全新指纹。</span>
             </div>
             <button type="button" class="btn btn-ghost-sm topbar-action" id="btnOpenRetiredDir" aria-label="打开封存目录">
               <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -281,7 +282,7 @@
             <div class="card-header">
               <div>
                 <h2 class="card-title">实时守护审计日志</h2>
-                <p class="card-desc" id="logPathHint">~/.codex/fingerprint_guard.log（最多展示最近 80 条）</p>
+                <p class="card-desc" id="logPathHint">最多展示最近 80 条</p>
               </div>
               <div class="card-header-btns">
                 <button class="btn btn-ghost-sm" id="btnCopyLogs">复制日志</button>
@@ -363,6 +364,38 @@
               </div>
               <p id="planError" role="alert"></p>
             </div>
+          </section>
+          <section class="storage-panel" aria-labelledby="storageTitle">
+            <header>
+              <div class="storage-row">
+                <h3 id="storageTitle">应用数据位置</h3>
+                <span id="storageLayout"></span>
+                <button class="btn btn-primary" id="storagePick" type="button" disabled>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 18V5a2 2 0 0 1 2-2h5l3 3h7a2 2 0 0 1 2 2v1M2 18l3-7h17l-3 9H4a2 2 0 0 1-2-2Z"/></svg>
+                  更改位置
+                </button>
+              </div>
+              <p id="storagePath"></p>
+              <p id="storageWarning" role="alert"></p>
+              <div class="storage-row storage-usage">
+                <span>本机数据占用</span>
+                <button class="btn storage-link" type="button" id="storageMeasure" hidden>取消统计</button>
+                <strong id="storageTotal" role="status">—</strong>
+              </div>
+              <div class="storage-meter" id="storageBar" aria-hidden="true"></div>
+              <div id="storageLegend"></div>
+            </header>
+            <footer class="storage-row">
+              <span>安装版与便携版共用</span>
+              <button type="button" class="btn storage-link" id="storageDetails" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8.5" ry="3.2"/><path d="M3.5 5v14c0 4.2 17 4.2 17 0V5M3.5 12c0 4.2 17 4.2 17 0"/></svg>
+                查看存储明细
+              </button>
+            </footer>
+            <footer class="storage-row" id="storagePending" hidden>
+              <span>部分旧数据待清理</span>
+              <button type="button" class="btn storage-link" id="storagePendingDetails">查看详情</button>
+            </footer>
           </section>
           <section class="background-panel" aria-labelledby="backgroundTitle">
             <header>
@@ -607,6 +640,18 @@
       </button>
     </footer>
   </dialog>
+  <dialog id="storageDialog" aria-labelledby="storageDialogTitle">
+    <header class="storage-row">
+      <h2 id="storageDialogTitle" tabindex="-1" autofocus></h2>
+      <button type="button" id="storageClose" class="btn storage-link" aria-label="关闭">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5l14 14M19 5 5 19"/></svg>
+      </button>
+    </header>
+    <div id="storageContent"></div>
+    <footer class="storage-row" id="storageActions"></footer>
+  </dialog>
+
+  <script src="preferences.js"></script>
   <script src="plans.js"></script>
   <script src="mail-model.js"></script>
   <script src="mail-view.js"></script>
@@ -614,6 +659,7 @@
   <script src="app.js"></script>
   <script src="close-window.js"></script>
   <script src="background.js"></script>
+  <script src="storage.js"></script>
   <script src="updates.js"></script>
 </body>
 </html>

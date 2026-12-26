@@ -53,6 +53,148 @@ public static class InstallerChecks
         using (var file=File.Create(Path.Combine(preview,filename))) png.Save(file);
     }
 
+    static void Reject(Action action, string message)
+    {
+        try { action(); }
+        catch (IOException) { return; }
+        throw new Exception(message);
+    }
+
+    static void Fixture(string root, string file, string value = "fixture")
+    {
+        string path = Path.Combine(root, file);
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        File.WriteAllText(path, value);
+    }
+
+    static void CheckDataLocation(string root)
+    {
+        string app = Path.Combine(root, "com.goelia.gpt-refresh-fingerprint");
+        string storage = Path.Combine(app, "storage");
+        string location = Path.Combine(storage, "location.json");
+        string backup = Path.Combine(storage, "location.prev.json");
+        string access = Path.Combine(storage, "access.lock");
+        string target = Path.Combine(root, "自选 位置", "AegisData");
+        string marker = Path.Combine(target, ".aegis-data.json");
+        string id = Guid.NewGuid().ToString("D");
+        string initial = "{\"version\":1,\"id\":\"" + id + "\",\"mail\":true,\"profiles\":true}";
+        Func<string,string> record = path => "{\"version\":1,\"active\":{\"id\":\"" + id +
+            "\",\"root\":\"" + path.Replace("\\", "\\\\") + "\"},\"pending\":null,\"cleanup\":null}";
+        string active = record(target);
+        Action checkInstall = () => {
+            using (var data = AegisData.Acquire(root, true)) data.CheckInstallLocation(Path.Combine(root, "Programs"));
+        };
+        Action erase = () => {
+            using (var data = AegisData.Acquire(root)) data.Clear(root, root, true, true);
+        };
+        // 模拟安装、便携和只读窗口共用的锁，两种打开顺序均拒绝并发操作。
+        using (File.Open(access, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+            Reject(erase, "Uninstall while a read-only instance is running");
+        using (var data = AegisData.Acquire(root))
+            Reject(() => File.Open(access, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite).Dispose(),
+                "Shared reader during upgrade");
+
+        Fixture(app, @"mail\mail.sqlite3");
+        Fixture(root, @".codex\fingerprint_guard.log");
+        Fixture(root, @"outside\mail\mail.sqlite3");
+        Fixture(root, @"outside\.aegis-data.json", initial);
+        File.WriteAllText(backup, active);
+        Reject(erase, "Missing current record silently fell back to legacy");
+        File.WriteAllText(location, "{\"version\":1,\"active\":null,\"pending\":null,\"cleanup\":null}");
+        checkInstall();
+        foreach (string invalid in new[] { "broken", active.Replace("\"version\":1", "\"version\":9"),
+            active.Replace("\"pending\":null", "\"pending\":{\"id\":\"pending\"}") })
+        {
+            File.WriteAllText(location, invalid);
+            Reject(checkInstall, "Update during migration or unreadable location");
+            Reject(erase, "Uninstall during migration or unreadable location");
+        }
+        File.WriteAllText(location, active.Replace("\"cleanup\":null", "\"cleanup\":{\"old\":{}}"));
+        checkInstall();
+        Reject(erase, "Unfinished cleanup was erased");
+        File.WriteAllText(location, active);
+        checkInstall();
+        using (var data = AegisData.Acquire(root))
+        {
+            data.Clear(root, root, false, false);
+            Reject(() => data.CheckInstallLocation(Path.Combine(target, "program")), "Install inside storage");
+            Reject(() => data.CheckInstallLocation(Path.GetDirectoryName(target)), "Install above storage");
+        }
+        if (Directory.Exists(target)) throw new Exception("Default uninstall created a missing data directory");
+        Reject(erase, "Disconnected data volume");
+        foreach (string invalid in new[] { @"relative\folder", Path.GetPathRoot(root),
+            Path.Combine(root, @".codex\account_profiles\linked"), Path.Combine(root, "linked-storage"),
+            Path.Combine(root, @"x\..\outside") })
+        {
+            File.WriteAllText(location, record(invalid));
+            Reject(erase, "Unsafe storage root accepted: " + invalid);
+        }
+        File.WriteAllText(location, active);
+        Fixture(target, @"mail\mail.sqlite3");
+        Reject(erase, "Missing marker");
+        File.WriteAllText(marker, initial.Replace(id, Guid.NewGuid().ToString("D")));
+        Reject(erase, "Stale marker");
+        File.WriteAllText(marker, initial);
+        File.SetAttributes(marker, FileAttributes.ReadOnly);
+        try { Reject(erase, "Read-only marker"); }
+        finally { File.SetAttributes(marker, FileAttributes.Normal); }
+        if (!File.Exists(Path.Combine(target, @"mail\mail.sqlite3"))) throw new Exception("Marker check came too late");
+
+        string waiting = active.Replace("\"cleanup\":null", "\"cleanup\":null,\"legacy_cleanup\":true");
+        File.WriteAllText(location, waiting);
+        Fixture(target, @"settings\legacy-preferences.json");
+        Fixture(target, @"settings\legacy-background.json");
+        Fixture(app, @"EBWebView\prefs");
+        checkInstall();
+        Reject(erase, "Full cleanup while legacy settings are pending");
+        using (var data = AegisData.Acquire(root))
+        {
+            Reject(() => data.Clear(root, root, true, false), "Legacy audit lost on settings cleanup");
+            if (!File.Exists(Path.Combine(target, @"mail\mail.sqlite3"))) throw new Exception("Partial removal before refusal");
+            data.Clear(root, root, false, true);
+        }
+        if (File.Exists(Path.Combine(target, @"mail\mail.sqlite3")) || !File.Exists(Path.Combine(app, @"EBWebView\prefs")) ||
+            !File.Exists(Path.Combine(target, @"settings\legacy-preferences.json")) ||
+            !File.Exists(Path.Combine(target, @"settings\legacy-background.json")) || File.ReadAllText(location) != waiting ||
+            !File.ReadAllText(marker).Contains("\"mail\":false")) throw new Exception("Pending legacy cleanup scope");
+        File.WriteAllText(location, active);
+
+        string[] profiles = { @"profiles\account_profiles\a\profile_meta.json", @"profiles\account_profiles\a\web_Codex\cache",
+            @"profiles\account_profiles\_retired\old\installation_id", @"profiles\account_profiles\_prev_x\installation_id",
+            @"profiles\.active_fingerprint_account", @"profiles\.active_fingerprint_meta.json",
+            @"logs\fingerprint_guard.log", @"logs\fingerprint_guard.log.old", @"settings\close-behavior.json",
+            @"settings\preferences.json", @"settings\background.json", @"settings\legacy-background.json",
+            @"settings\legacy-preferences.json", @"settings\images\My_image-3.webp" };
+        string[] mail = { @"mail\mail.sqlite3", @"mail\mail.sqlite3-wal", @"mail\mail.sqlite3-shm",
+            @"mail\mail.sqlite3-journal", @"mail\mail.before-v10-" + new string('a',64) + ".sqlite3" };
+        string[] other = { "notes.txt", @"profiles\account_profiles\a\unknown", @"mail\mail.before-v10-user.sqlite3",
+            @"settings\images\holiday.png", @"settings\images\a.b.webp" };
+        foreach (int mode in new[] { 0, 1, 2, 3 })
+        {
+            bool clear = (mode & 1) != 0, clearMail = (mode & 2) != 0;
+            File.WriteAllText(marker, initial);
+            foreach (string item in profiles.Concat(mail).Concat(other)) Fixture(target, item);
+            using (var data = AegisData.Acquire(root)) data.Clear(root, root, clear, clearMail);
+            foreach (string item in profiles.Concat(mail).Concat(other))
+            {
+                bool gone = profiles.Contains(item) ? clear : (mail.Contains(item) && clearMail);
+                if (File.Exists(Path.Combine(target,item)) == gone) throw new Exception("Incorrect scope " + mode + ": " + item);
+            }
+            string flags = File.ReadAllText(marker);
+            if (!flags.Contains(id) || !flags.Contains("\"mail\":" + (clearMail ? "false" : "true")) ||
+                !flags.Contains("\"profiles\":" + (clear ? "false" : "true")) || File.ReadAllText(location) != active ||
+                File.ReadAllText(backup) != active) throw new Exception("Lost data marker or locator");
+        }
+        // 迁移时没有的类别可在后续重新创建，清理范围由本次选择决定。
+        Fixture(target, mail[0]);
+        Fixture(target, profiles[0]);
+        erase();
+        if (File.Exists(Path.Combine(target, mail[0])) || File.Exists(Path.Combine(target, profiles[0])) ||
+            !File.Exists(Path.Combine(root, @"outside\mail\mail.sqlite3")) ||
+            !File.Exists(Path.Combine(app, @"mail\mail.sqlite3")) || !File.Exists(Path.Combine(root, @".codex\fingerprint_guard.log")))
+            throw new Exception("Uninstall used an outdated data location or marker");
+    }
+
     public static void Run(string root)
     {
         CheckPayloads(root);
@@ -117,17 +259,18 @@ public static class InstallerChecks
         File.WriteAllText(db, "test");
         File.WriteAllText(db + "-wal", "test");
         File.WriteAllText(other, "test");
-        AegisData.Clear(root,root,root);
+        using (var data = AegisData.Acquire(root)) data.Clear(root, root, true, false);
         if (!File.Exists(db)) throw new Exception("Mail must survive normal cleanup");
         using (File.Open(Path.Combine(mail,"writer.lock"),FileMode.Create,FileAccess.ReadWrite,FileShare.None))
         {
-            try { AegisData.ClearMail(root); throw new Exception("Mail cleanup while active"); }
-            catch (IOException) {}
+            using (var data = AegisData.Acquire(root))
+                Reject(() => data.Clear(root, root, false, true), "Mail cleanup while active");
         }
         if (!File.Exists(db)) throw new Exception("Mail in use");
-        AegisData.ClearMail(root);
+        using (var data = AegisData.Acquire(root)) data.Clear(root, root, false, true);
         if (File.Exists(db) || File.Exists(db+"-wal") || !File.Exists(other)) throw new Exception("Mailbox cleanup scope");
         foreach (var file in keep) if (!File.Exists(Path.Combine(root,file))) throw new Exception(file);
         foreach (var file in remove) if (File.Exists(Path.Combine(root,file))) throw new Exception(file);
+        CheckDataLocation(root);
     }
 }

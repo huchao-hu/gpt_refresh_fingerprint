@@ -1,7 +1,9 @@
-// 背景只属于当前 WebView。独立加载，不阻塞桌面端首屏或读写业务快照。
+// 独立加载图库。分散位置使用原 IndexedDB，统一位置只在增删、换图时变更图片文件。
 (() => {
   "use strict";
   const byId = id => document.getElementById(id);
+  const store = window.AppPreferences;
+  const invoke = window.__TAURI__?.core?.invoke;
   const fields = byId("backgroundFields");
   const fileInput = byId("skinFile");
   const strength = byId("skinStrength");
@@ -21,7 +23,7 @@
   let imageError = "";
 
   // 一个事务同时保存皮肤库和选中项，避免退出后指向已删除的图片。
-  function storage(write) {
+  function legacy(write, expected = null) {
     return new Promise((resolve, reject) => {
       const request = indexedDB.open("codex-guard-appearance", 1);
       let tx;
@@ -45,9 +47,13 @@
         const db = request.result;
         if (finished) return db.close();
         try {
-          tx = db.transaction("background", write ? "readwrite" : "readonly");
+          tx = db.transaction("background", write || expected ? "readwrite" : "readonly");
           const store = tx.objectStore("background");
           const action = write ? store.put(state, "current") : store.get("current");
+          // 核对原始图片后，删除前在同一读写事务中再次检查选中项、图片标识及参数。
+          if (expected) action.onsuccess = () => {
+            if (action.result && matches(action.result, expected)) store.delete("current");
+          };
           tx.oncomplete = () => finish(true, action.result);
           tx.onabort = () => finish(false);
         } catch {
@@ -58,9 +64,83 @@
     });
   }
 
+  const uploaded = new Set();
+  function metadata(source) {
+    return {
+      selected: source.selected,
+      adjustments: { ...source.adjustments },
+      skins: source.skins.map(({ id, name, adjustments, image }) => ({
+        id, name, adjustments: { ...adjustments }, type: image.type, size: image.size,
+      })),
+    };
+  }
+  function matches(saved, expected) {
+    // 原生端的 JSON 对象字段顺序可能不同，图库顺序则必须完全一致。
+    const fields = ["selected", "adjustments", "strength", "blur", "position", "skins", "id", "name", "type", "size"];
+    return Array.isArray(saved.skins) && saved.skins.every(s => s.image instanceof Blob)
+      && JSON.stringify(metadata(saved), fields) === JSON.stringify(expected, fields);
+  }
+  function validId(id) {
+    if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id) || presets.has(id)) {
+      throw Error("背景图片标识无效。");
+    }
+    return id;
+  }
+  async function readImage(skin) {
+    const bytes = new Uint8Array(await invoke("storage_image_read", { id: validId(skin.id) }));
+    if (bytes.byteLength !== skin.size) throw Error("无法完整读取背景图片。");
+    return bytes;
+  }
+  async function sendImages(skins, migrating = false) {
+    for (const skin of skins) {
+      const id = validId(skin.id);
+      if (!migrating && uploaded.has(id)) continue;
+      await invoke("storage_image_write", new Uint8Array(await skin.image.arrayBuffer()), {
+        headers: { "x-image-id": id },
+      });
+    }
+  }
+  async function cleanupLegacy(expected) {
+    if (!expected) return;
+    await loading;
+    if (loadFailed) throw Error("背景尚未读取，无法核对旧版图库。");
+    const saved = await legacy(false);
+    if (!saved || !matches(saved, expected)) return;
+    // 启动时已加载新目录的图片，复用 Blob 避免再次读取整个图库。
+    const images = new Map(state.skins.map(skin => [skin.id, skin.image]));
+    for (const skin of saved.skins) {
+      const image = images.get(skin.id);
+      if (!image || image.size !== skin.image.size) return;
+      const old = new Uint8Array(await skin.image.arrayBuffer());
+      const next = new Uint8Array(await image.arrayBuffer());
+      if (!old.every((byte, index) => byte === next[index])) return;
+    }
+    await legacy(false, expected);
+  }
+  async function save() {
+    if (!store?.boot.unified) return legacy(true);
+    const next = metadata(state);
+    // 复制轻量引用，确保更换图片或删除发生在写入期间也能提交同一版本。
+    await sendImages(state.skins.map(({ id, image }) => ({ id, image })));
+    await invoke("storage_background_save", { metadata: next });
+    uploaded.clear();
+    next.skins.forEach(({ id }) => uploaded.add(id));
+  }
+  async function read() {
+    if (!store?.boot.unified) return legacy(false);
+    const saved = await invoke("storage_background");
+    if (!saved) return null;
+    uploaded.clear();
+    for (const skin of saved.skins) {
+      skin.image = new Blob([await readImage(skin)], { type: skin.type });
+      uploaded.add(skin.id);
+    }
+    return saved;
+  }
+
   let dirty = false;
   let writing = false;
-  let saveTimer;
+  let saveTimer, saving, loading;
   function updateStatus() {
     const error = byId("skinError");
     error.textContent = loadFailed ? "背景读取或保存失败，请重试；原有背景仍会保留。" :
@@ -71,16 +151,20 @@
       (writing || dirty) && !saveFailed ? "保存中…" : "";
   }
 
-  async function flush() {
+  function flush() {
     clearTimeout(saveTimer);
-    if (writing || !dirty || saveFailed) return;
+    if (writing || !dirty || saveFailed) return saving;
+    saving = writeChanges();
+    return saving;
+  }
+  async function writeChanges() {
     writing = true;
     updateStatus();
     // 写入期间的新选择在下一次循环保存，旧请求不会覆盖新值。
     while (dirty) {
       dirty = false;
       try {
-        await storage(true);
+        await save();
       } catch {
         if (dirty) continue;
         dirty = saveFailed = true;
@@ -306,6 +390,10 @@
         if (target) {
           URL.revokeObjectURL(urls.get(target.id));
           urls.delete(target.id);
+          // 换图先写入新文件，元数据提交成功前保留上一张图。
+          const selected = state.selected === target.id;
+          target.id = crypto.randomUUID();
+          if (selected) state.selected = target.id;
           target.image = image;
         } else {
           const name = file.name.replace(/\.[^.]+$/, "").trim().slice(0, 80) || "自定义";
@@ -336,15 +424,19 @@
   }
 
   async function load() {
+    if (store) {
+      await store.ready;
+      if (store.boot.recovery || store.boot.failed) return;
+    }
     loadFailed = false;
     updateStatus();
     status.textContent = "加载中…";
     try {
-      const saved = await storage(false);
+      const saved = await read();
       if (saved) {
-        const skins = Array.isArray(saved.skins) ? saved.skins : [];
-        state.skins = skins.filter(skin => skin?.image instanceof Blob && typeof skin.id === "string")
-          .map(skin => ({ ...skin, adjustments: readAdjustments(skin.adjustments) }));
+        if (!Array.isArray(saved.skins) || !saved.skins.every(s => s?.image instanceof Blob && validId(s.id))
+            || new Set(saved.skins.map(s => s.id)).size !== saved.skins.length) throw Error();
+        state.skins = saved.skins.map(skin => ({ ...skin, adjustments: readAdjustments(skin.adjustments) }));
         state.selected = saved.selected;
         state.adjustments = readAdjustments(saved.adjustments);
         if (!presets.has(state.selected) && !currentSkin()) {
@@ -354,7 +446,8 @@
       }
       renderLibrary();
       render();
-      fields.disabled = false;
+      fields.disabled = !!store?.boot.readonly;
+      if (fields.disabled) imageError = "请在主窗口中修改背景。";
     } catch {
       loadFailed = true;
     }
@@ -366,7 +459,7 @@
   byId("resetSkin").onclick = reset;
   byId("cancelSkinEdit").onclick = () => dialog.close();
   byId("retrySkin").onclick = () => {
-    if (loadFailed) return load();
+    if (loadFailed) return loading = load();
     saveFailed = false;
     flush();
   };
@@ -386,5 +479,23 @@
   });
   window.addEventListener("pagehide", flush);
   document.addEventListener("visibilitychange", () => { if (document.hidden) flush(); });
-  load();
+  loading = load();
+  window.BackgroundLibrary = {
+    cleanupLegacy,
+    async flush() {
+      if (preparing) throw Error("正在处理背景图片，请稍后重试。");
+      await flush();
+      if (dirty || saveFailed) throw Error("背景未保存，请在背景设置中重试。");
+    },
+    async snapshot(upload = false) {
+      await loading;
+      if (loadFailed) throw Error("背景读取失败，请在背景设置中重试。");
+      await this.flush();
+      const saved = await legacy(false);
+      if (!saved) return null;
+      if (!matches(saved, metadata(state))) throw Error("背景已发生变化，请重新打开应用后迁移。");
+      if (upload) await sendImages(saved.skins, true);
+      return metadata(state);
+    },
+  };
 })();

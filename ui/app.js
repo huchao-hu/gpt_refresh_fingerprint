@@ -5,6 +5,7 @@
 
 const tauriCore = window.__TAURI__?.core;
 const tauriEvent = window.__TAURI__?.event;
+const displayStore = window.AppPreferences ?? localStorage;
 
 const TAB_META = {
   overview: {
@@ -41,7 +42,7 @@ const TAB_META = {
 
 const uiState = {
   tab: "overview",
-  privacyMode: localStorage.getItem("cg_privacy") === "1",
+  privacyMode: true,
   search: "",
   snapshot: null,
   confirmAction: null,
@@ -103,7 +104,7 @@ async function copyText(text, button) {
 
 function pickDisplayEmail(email, masked) {
   if (uiState.privacyMode) {
-    return masked || email || "未知邮箱";
+    return masked || "未知邮箱";
   }
   return email || masked || "未知邮箱";
 }
@@ -151,6 +152,7 @@ function switchTab(tabName) {
   applyCardView();
 
   if (enteringMail) window.MailUI?.open(mailContext());
+  window.StoragePanel?.visible(tabName === "settings" && !$("generalSettings").hidden);
   renderSnapshot();
 }
 
@@ -216,7 +218,7 @@ function renderTab(previous) {
   }
   if (uiState.tab === "logs") {
     if (snap.recentLogs !== previous?.recentLogs || snap.codexDirDisplay !== previous?.codexDirDisplay) {
-      renderLogs(snap.recentLogs, snap.codexDirDisplay);
+      renderLogs(snap.recentLogs, displayStore.boot?.logPath || `${snap.codexDirDisplay}\\fingerprint_guard.log`);
     }
     return;
   }
@@ -380,15 +382,32 @@ function clearCards() {
 // 两页独立保存视图和每页条数，房卡柜沿用原有的视图偏好键。页码仅在本次打开期间保留。
 const PAGE_SIZES = [20, 50, 100];
 const cardPages = {};
-for (const tab of ["accounts", "retired"]) {
-  const sizeKey = "cg_" + tab + "_page_size";
-  const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
-  const saved = Number(localStorage.getItem(sizeKey));
-  cardPages[tab] = {
-    sizeKey, viewKey, page: 1,
-    size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0],
-    view: localStorage.getItem(viewKey) === "list" ? "list" : "grid",
+function loadDisplayPrefs() {
+  const read = key => {
+    try { return displayStore.getItem(key); }
+    catch { return key === "cg_privacy" ? "1" : null; }
   };
+  uiState.privacyMode = read("cg_privacy") === "1";
+  for (const tab of ["accounts", "retired"]) {
+    const sizeKey = "cg_" + tab + "_page_size";
+    const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
+    const saved = Number(read(sizeKey));
+    cardPages[tab] = {
+      sizeKey, viewKey, page: 1,
+      size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0],
+      view: read(viewKey) === "list" ? "list" : "grid",
+    };
+  }
+}
+if (!displayStore.ready) loadDisplayPrefs();
+
+async function saveDisplayPref(key, value) {
+  if (displayStore.boot?.readonly) {
+    showToast("当前为只读窗口，显示偏好仅在本次打开期间生效。");
+    return;
+  }
+  try { await displayStore.setItem(key, value); }
+  catch { showToast("界面已更新，但偏好未保存，请重试。", "err"); }
 }
 
 function applyCardView() {
@@ -408,7 +427,7 @@ function changeCardView(view) {
   const state = cardPages[uiState.tab];
   if (!state || state.view === view || (view !== "grid" && view !== "list")) return;
   state.view = view;
-  localStorage.setItem(state.viewKey, view);
+  saveDisplayPref(state.viewKey, view);
   applyCardView();
   renderTab();
 }
@@ -428,7 +447,7 @@ function changeCardPage(delta, size) {
     // 让原来页首的记录留在新的一页中。
     state.page = Math.floor((state.page - 1) * state.size / size) + 1;
     state.size = size;
-    localStorage.setItem(state.sizeKey, String(size));
+    saveDisplayPref(state.sizeKey, String(size));
   } else {
     state.page += delta;
   }
@@ -586,8 +605,8 @@ function retiredMarkup(r) {
   `;
 }
 
-function renderLogs(lines, codexDirDisplay) {
-  $("logPathHint").textContent = `${codexDirDisplay}\\fingerprint_guard.log（最近 ${lines.length} 条）`;
+function renderLogs(lines, path) {
+  $("logPathHint").textContent = `${path}（最近 ${lines.length} 条）`;
   const q = uiState.search.trim().toLowerCase();
   const filtered = q ? lines.filter((l) => l.toLowerCase().includes(q)) : lines;
   const term = $("logTerminal");
@@ -705,7 +724,7 @@ function bindEvents() {
   // 隐私切换
   $("btnTogglePrivacy").addEventListener("click", () => {
     uiState.privacyMode = !uiState.privacyMode;
-    localStorage.setItem("cg_privacy", uiState.privacyMode ? "1" : "0");
+    saveDisplayPref("cg_privacy", uiState.privacyMode ? "1" : "0");
     applyDisplayPrefs();
     if (uiState.tab !== "logs") renderTab();
   });
@@ -742,6 +761,11 @@ function bindEvents() {
   $("btnTakeover").addEventListener("click", async () => {
     try {
       applySnapshot(await tauriCore.invoke("takeover_legacy_guard"));
+      if (displayStore.boot?.readonly && !uiState.snapshot.singletonConflict) {
+        // 接管后重新按主实例读取最新偏好，避免以只读窗口的旧状态覆盖主实例设置。
+        window.location.reload();
+        return;
+      }
       showToast("已安全停止旧版守护并完成接管！");
     } catch (err) {
       showToast(String(err), "err");
@@ -780,7 +804,7 @@ function bindEvents() {
 
   // 打开目录与复制日志
   $("btnOpenCodexDir").addEventListener("click", () => tauriCore.invoke("open_codex_folder_cmd", { target: "root" }));
-  $("btnOpenLogDir").addEventListener("click", () => tauriCore.invoke("open_codex_folder_cmd", { target: "root" }));
+  $("btnOpenLogDir").addEventListener("click", () => tauriCore.invoke("open_codex_folder_cmd", { target: "logs" }));
   $("btnOpenRetiredDir").addEventListener("click", () => tauriCore.invoke("open_codex_folder_cmd", { target: "retired" }));
   $("btnCopyLogs").addEventListener("click", () => {
     const text = (uiState.snapshot?.recentLogs || []).join("\n");
@@ -877,6 +901,14 @@ function syncVisibility() {
 }
 
 async function initApp() {
+  if (displayStore.ready) {
+    await displayStore.ready;
+    if (displayStore.boot.recovery) return;
+    loadDisplayPrefs();
+    const root = displayStore.boot.profilesPath;
+    if (root) $("retiredPath").textContent = root + "\\_retired";
+    if (displayStore.boot.failed) showToast("读取设置失败，已开启隐私打码。请重启应用后重试。", "err");
+  }
   applyDisplayPrefs();
   bindEvents();
   document.addEventListener("visibilitychange", syncVisibility);

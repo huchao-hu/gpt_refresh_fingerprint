@@ -3,6 +3,7 @@
   const api = window.__TAURI__;
   if (!api?.core || !api.event) return;
   const invoke = api.core.invoke;
+  const store = window.AppPreferences ?? localStorage;
   const el = id => document.getElementById(id);
   const key = "aegis.update";
   const notesKey = "aegis.pendingReleaseNotes";
@@ -56,8 +57,8 @@
     // 更新前保存的说明可离线阅读。旧版或手动覆盖安装时需要查询对应的发布记录。
     let cached;
     try {
-      cached = JSON.parse(localStorage.getItem(notesKey));
-      localStorage.removeItem(notesKey);
+      cached = JSON.parse(store.getItem(notesKey));
+      await store.removeItem(notesKey);
     } catch { /* 本地缓存不可用时继续查询发布记录。 */ }
     if (cached?.version === current && typeof cached.notes === "string" && cached.notes.trim()) {
       renderNotes(cached.notes, container);
@@ -119,10 +120,12 @@
     }
   }
 
-  function save(change) {
+  async function save(change) {
     const next = { ...prefs, ...change };
     try {
-      localStorage.setItem(key, JSON.stringify(next));
+      el("updateReminder").disabled = el("updateAuto").disabled = true;
+      const writing = store.setItem(key, JSON.stringify(next));
+      if (writing) await writing;
       prefs = next;
       el("updateSettingError").textContent = "";
       return true;
@@ -131,6 +134,7 @@
       el("updateSettingError").textContent = error;
       return false;
     } finally {
+      el("updateReminder").disabled = el("updateAuto").disabled = false;
       render();
     }
   }
@@ -207,7 +211,7 @@
   }
 
   function show(automatic = false) {
-    if (!release || dialog.open) return;
+    if (!release || dialog.open || store.frozen || el("storageDialog")?.open) return;
     if (automatic && (!prefs.remind || prompted.has(release.version) || prefs.skip === release.version)) return;
     if (automatic && updated.open) {
       updated.onclose = () => show(true);
@@ -273,11 +277,11 @@
         render();
       }
     }
-    if (save({ skip: release.version })) dialog.close();
+    if (await save({ skip: release.version })) dialog.close();
   }
 
   async function check(manual) {
-    if (dialog.open) return;
+    if (dialog.open || store.frozen) return;
     if (manual) {
       el("updateStatus").textContent = "";
       el("updateStatus").classList.toggle("error", false);
@@ -314,7 +318,7 @@
       el("updateStatus").textContent = "";
     }
     render();
-    if (error || !release) return;
+    if (error || !release || store.frozen) return;
     if (requested) {
       // 检查过程中用户已关闭弹窗时，结果只更新侧栏。
       prompted.add(release.version);
@@ -333,12 +337,14 @@
     render();
     // Windows 启动安装器后立即退出进程，需在调用前保存。缓存本身不触发成功提示。
     try {
-      localStorage.setItem(notesKey, JSON.stringify({ version: release.version, notes: release.notes }));
+      const writing = store.setItem(notesKey, JSON.stringify({ version: release.version, notes: release.notes }));
+      if (writing) await writing;
     } catch { /* 保存失败不影响已验证的安装包。 */ }
     try {
+      if (store.flush) await store.flush();
       await invoke("install_update", { version: release.version });
     } catch (err) {
-      try { localStorage.removeItem(notesKey); } catch { /* 可选缓存 */ }
+      try { await store.removeItem(notesKey); } catch { /* 可选缓存 */ }
       busy = "";
       error = String(err);
       render();
@@ -347,16 +353,21 @@
 
   function tab(about) {
     el("generalSettings").hidden = about;
+    window.StoragePanel?.visible(!about);
     el("updateDetails").hidden = !about;
     el("updateAbout").setAttribute("aria-pressed", String(about));
     el("updateGeneral").setAttribute("aria-pressed", String(!about));
   }
 
   async function init() {
+    if (store.ready) {
+      await store.ready;
+      if (store.boot.recovery) return;
+    }
     current = await invoke("installed_version");
-    if (!current) return;
+    if (!current || store.boot?.readonly) return;
     try {
-      const stored = JSON.parse(localStorage.getItem(key));
+      const stored = JSON.parse(store.getItem(key));
       prefs = { remind: stored?.remind !== false, auto: stored?.auto === true, skip: stored?.skip || "" };
     } catch { /* 损坏的设置不应启用静默下载。 */ }
     el("updateVersion").textContent = "v" + current;
@@ -376,12 +387,12 @@
     el("updateRetry").onclick = () => download(false);
     el("updateClose").onclick = el("updateLater").onclick = () => dialog.close();
     dialog.oncancel = e => { if (busy === "install") e.preventDefault(); };
-    el("updateNow").onclick = () => {
+    el("updateNow").onclick = async () => {
       if (downloadFailure) return invoke("release_history", { tag: "v" + release.version }).then(() => dialog.close()).catch(err => {
         error = String(err);
         render();
       });
-      if (release.version === prefs.skip && !save({ skip: "" })) return;
+      if (release.version === prefs.skip && !await save({ skip: "" })) return;
       return release.ready ? restart() : download(false);
     };
     await api.event.listen("update-check-retry", ({ payload }) => {
@@ -395,10 +406,10 @@
         render();
       } else renderProgress();
     });
-    const previous = await invoke("take_updated_from").catch(() => null);
+    const previous = store.boot?.notice ? null : await invoke("take_updated_from").catch(() => null);
     if (previous && previous !== current) void showUpgradeResult(previous);
     setInterval(() => check(false), 3600000);
-    await check(false);
+    if (!store.boot?.notice) await check(false);
   }
   init().catch(err => { el("updateSettingError").textContent = String(err); });
 })();

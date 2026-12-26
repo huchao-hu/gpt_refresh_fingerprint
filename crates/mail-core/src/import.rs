@@ -70,13 +70,15 @@ impl Package {
             return Err("导入文件超过 32 MiB，请按主邮箱分包".into());
         }
         let file: Self = serde_json::from_slice(data)
-            .map_err(|_| "文件编码或字段不符合邮箱导入格式，请使用只读导出工具重新生成")?;
-        if file.format_version != 1
-            || !valid_id(&file.source_id)
+            .map_err(|_| "文件编码或字段不符合要求，请选择有效的版本 1 邮箱 JSON 资料包")?;
+        if file.format_version != 1 {
+            return Err("不支持此资料包版本，请选择版本 1 的邮箱 JSON 资料包".into());
+        }
+        if !valid_id(&file.source_id)
             || !valid_id(&file.package_id)
             || !(1..=MAX_TIME).contains(&file.exported_at)
         {
-            return Err("导入版本、来源、批次或时间无效".into());
+            return Err("资料包的来源、批次或时间无效".into());
         }
         if file.accounts.len() + file.aliases.len() > MAX_ROWS {
             return Err("主邮箱与别名合计超过 10 万条，请按主邮箱分包".into());
@@ -617,7 +619,9 @@ fn previous(db: &Connection, file: &Package, digest: &str) -> Result<Option<Valu
         params![file.source_id, file.package_id], |row| Ok((row.get(0)?,row.get(1)?))
     ).optional().map_err(db_error)?;
     match saved {
-        Some((old, _)) if old != digest => Err("同一批次的内容已变化，请重新导出".into()),
+        Some((old, _)) if old != digest => {
+            Err("同一批次的内容已变化，请选择未经修改的原始资料包".into())
+        }
         Some((_, summary)) => {
             let summary: Value = serde_json::from_str(&summary).map_err(|_| "导入批次记录异常")?;
             if ["added", "duplicates", "invalid", "conflicts", "pendingAuth"]
@@ -1283,8 +1287,10 @@ mod tests {
         );
         let mut changed = data.clone();
         changed.push(b' ');
-        assert!(preview(&db, &changed).is_err());
+        assert!(preview(&db, &changed).unwrap_err().contains("原始资料包"));
         assert!(apply(&mut db, &changed, &id(), &before).is_err());
+        assert_eq!(count(&db, "mail_import"), 1);
+        assert_eq!(preview(&db, &data).unwrap()["alreadyImported"], true);
     }
 
     #[test]
@@ -1294,15 +1300,19 @@ mod tests {
             let mut file = example();
             file.pointer_mut(path).unwrap()["extra"] = json!("do-not-echo");
             let err = preview(&db, &serde_json::to_vec(&file).unwrap()).unwrap_err();
+            assert!(err.contains("版本 1") && err.contains("JSON"));
             assert!(!err.contains("do-not-echo"));
         }
         let mut file = example();
         file["formatVersion"] = json!(2);
-        assert!(preview(&db, &serde_json::to_vec(&file).unwrap()).is_err());
-        assert!(preview(&db, &[0xff]).is_err());
+        let err = preview(&db, &serde_json::to_vec(&file).unwrap()).unwrap_err();
+        assert!(err.contains("版本 1") && err.contains("JSON"));
+        assert!(preview(&db, &[0xff]).unwrap_err().contains("版本 1"));
         file["formatVersion"] = json!(1);
         file["accounts"][0]["remoteId"] = json!("wrong-kind");
         assert!(preview(&db, &serde_json::to_vec(&file).unwrap()).is_err());
+        assert_eq!(count(&db, "mail_import"), 0);
+        assert_eq!(count(&db, "mail_address"), 0);
     }
 
     #[test]

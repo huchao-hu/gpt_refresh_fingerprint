@@ -1493,19 +1493,26 @@ dependencies = [
 name = "gpt-refresh-fingerprint"
 version = "1.0.0"
 dependencies = [
+ "dirs 5.0.1",
+ "fs2",
  "gpt-refresh-core",
+ "hex",
  "mail-core",
  "reqwest",
  "rfd",
+ "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "webview2-com",
  "windows",
  "windows-future",
+ "windows-sys 0.59.0",
  "winreg",
 ]
 

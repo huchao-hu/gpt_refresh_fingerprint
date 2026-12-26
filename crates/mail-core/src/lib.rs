@@ -4,6 +4,7 @@ mod icloud;
 mod imap;
 mod import;
 mod jobs;
+pub mod migration;
 #[cfg(test)]
 mod perf_tests;
 mod provider;
@@ -107,6 +108,7 @@ pub struct Mailbox {
     read_only: bool,
     active: Mutex<usize>,
     paused: AtomicBool,
+    draining: AtomicBool,
     jobs: Mutex<HashMap<String, Arc<jobs::Control>>>,
     notify: Box<dyn Fn(Value) + Send + Sync>,
     preview: Mutex<api::PreviewSlot>,
@@ -125,6 +127,17 @@ impl Drop for Permit {
 }
 
 impl Mailbox {
+    fn writer_lock(dir: &Path) -> Result<Option<File>> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("writer.lock"))
+            .map_err(|_| "无法打开邮箱写入锁")?;
+        Ok(FileExt::try_lock_exclusive(&lock).is_ok().then_some(lock))
+    }
+
     pub fn open(
         dir: &Path,
         primary: bool,
@@ -132,18 +145,7 @@ impl Mailbox {
     ) -> Result<Arc<Self>> {
         let writer = if primary {
             std::fs::create_dir_all(dir).map_err(|_| "无法创建邮箱数据目录")?;
-            let lock = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(dir.join("writer.lock"))
-                .map_err(|_| "无法打开邮箱写入锁")?;
-            if FileExt::try_lock_exclusive(&lock).is_ok() {
-                Some(lock)
-            } else {
-                None
-            }
+            Self::writer_lock(dir)?
         } else {
             None
         };
@@ -166,6 +168,7 @@ impl Mailbox {
             read_only,
             active: Mutex::new(0),
             paused: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             jobs: Mutex::default(),
             preview: Mutex::default(),
             notify: Box::new(notify),
@@ -204,9 +207,19 @@ impl Mailbox {
         query(&*self.db()?)
     }
     fn enter(self: &Arc<Self>) -> Result<Permit> {
+        self.acquire(false)
+    }
+    fn enter_request(self: &Arc<Self>) -> Result<Permit> {
+        self.acquire(true)
+    }
+    fn acquire(self: &Arc<Self>, request: bool) -> Result<Permit> {
         let mut n = self.active.lock().map_err(|_| "邮箱正在退出")?;
         if self.paused.load(Ordering::SeqCst) {
             return Err("邮箱正在退出或更新".into());
+        }
+        // 迁移只拦截新命令和定时调度。已登记任务仍可交给子线程并正常写回结果。
+        if (request || *n == 0) && self.draining.load(Ordering::SeqCst) {
+            return Err("正在迁移应用数据，请稍后再试".into());
         }
         *n += 1;
         Ok(Permit(Arc::clone(self)))
@@ -230,6 +243,9 @@ impl Mailbox {
         }
     }
     pub fn resume(self: &Arc<Self>) {
+        if self.draining.swap(false, Ordering::SeqCst) && !self.paused.load(Ordering::SeqCst) {
+            return;
+        }
         if let Ok(mut clock) = self.clock.lock() {
             *clock = schedule::Clock::default()
         }

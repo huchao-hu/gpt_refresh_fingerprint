@@ -1,0 +1,95 @@
+// 分散布局保留 WebView 原有存储。切换后只读写当前数据目录，旧键仅供一次性核对清理。
+(() => {
+  "use strict";
+  const tauri = window.__TAURI__;
+  const invoke = tauri?.core?.invoke;
+  const keys = [
+    "cg_privacy", "cg_view_mode", "cg_retired_view_mode", "cg_accounts_page_size", "cg_retired_page_size",
+    "cg_plan_interval_minutes", "cg_plan_badges_v1", "aegis.update", "aegis.pendingReleaseNotes",
+  ];
+  let boot = {}, values = {}, queue = Promise.resolve();
+  let frozen = false;
+  const pending = new Set();
+
+  function select(source) {
+    return Object.fromEntries(keys.filter(k => typeof source?.[k] === "string").map(k => [k, source[k]]));
+  }
+  function snapshot() {
+    if (boot.failed) throw Error("读取设置失败，请重新启动应用后重试。");
+    if (boot.unified) return { ...values };
+    return select(Object.fromEntries(keys.map(k => [k, localStorage.getItem(k)])));
+  }
+  // 更新说明和套餐可能同时保存。下一次写入从上次成功提交的内容开始合并。
+  function change(key, value) {
+    if (!keys.includes(key) || boot.failed || boot.readonly || frozen) throw Error("暂时无法保存设置。");
+    if (!boot.unified) {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+      return;
+    }
+    const write = queue.then(async () => {
+      const next = { ...values };
+      if (value === null) delete next[key];
+      else next[key] = value;
+      await invoke("storage_preferences", { values: next });
+      values = next;
+    });
+    queue = write.catch(() => {});
+    return track(write);
+  }
+  function track(task) {
+    pending.add(task);
+    const done = () => pending.delete(task);
+    task.then(done, done);
+    return task;
+  }
+  async function flush() {
+    await ready;
+    if (boot.recovery) return;
+    await window.BackgroundLibrary?.flush();
+    while (pending.size) await Promise.all([...pending]);
+  }
+
+  async function cleanupLegacy() {
+    if (!boot.legacyCleanup || !boot.unified || boot.readonly) return;
+    await window.BackgroundLibrary.cleanupLegacy(boot.legacyBackground);
+    const previous = select(boot.legacyPreferences);
+    for (const [key, old] of Object.entries(previous)) {
+      if (localStorage.getItem(key) === old) localStorage.removeItem(key);
+    }
+    await invoke("storage_legacy_done");
+    boot.legacyCleanup = false;
+    delete boot.legacyPreferences;
+    delete boot.legacyBackground;
+  }
+
+  const ready = (async () => {
+    if (!invoke) return;
+    try {
+      boot = { ...await invoke("storage_bootstrap") };
+      values = select(boot.preferences);
+      // 避免在全局启动信息中长期保留另一份设置。
+      delete boot.preferences;
+    } catch {
+      boot = { failed: true };
+    }
+  })();
+  window.AppPreferences = {
+    get boot() { return boot; },
+    get frozen() { return frozen; },
+    freeze(value) { frozen = value; },
+    getItem(key) {
+      if (boot.failed) return key === "cg_privacy" ? "1" : null;
+      return boot.unified ? values[key] ?? null : localStorage.getItem(key);
+    },
+    setItem: (key, value) => change(key, String(value)),
+    removeItem: key => change(key, null),
+    ready, snapshot, flush, track, cleanupLegacy,
+  };
+  tauri?.event?.listen("storage-flush", async () => {
+    let ok = false;
+    try { await flush(); ok = true; }
+    catch { /* 由原生端决定是否继续退出。 */ }
+    await invoke("storage_flushed", { ok });
+  });
+})();

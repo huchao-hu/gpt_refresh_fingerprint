@@ -6,12 +6,12 @@ use serde_json::Value;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, TryLockError,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
@@ -19,29 +19,42 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 pub(super) struct Runtime {
     slot: Mutex<Option<Arc<Mailbox>>>,
     paused: AtomicBool,
+    cold_writer: Mutex<Option<File>>,
 }
-fn directory(app: &AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_local_data_dir()
-        .map(|p| p.join("mail"))
-        .map_err(|_| "无法定位当前用户的邮箱目录".into())
+fn directory(app: &AppHandle) -> PathBuf {
+    app.state::<Arc<AppRuntimeState>>()
+        .storage
+        .paths
+        .mail
+        .clone()
 }
 impl Runtime {
-    fn get(&self, app: &AppHandle, primary: bool) -> Result<Arc<Mailbox>, String> {
-        let mut slot = self.slot.lock().map_err(|_| "邮箱模块暂不可用")?;
+    fn ensure_available(&self) -> Result<(), String> {
         if self.paused.load(Ordering::SeqCst) {
-            return Err("邮箱正在退出或更新".into());
+            return Err("邮箱正在退出、更新或迁移数据".into());
         }
+        Ok(())
+    }
+    fn get(&self, app: &AppHandle, primary: bool) -> Result<Arc<Mailbox>, String> {
+        // 迁移中立即拒绝新命令，避免阻塞到恢复后才执行；拿锁后再检查一次并发暂停。
+        self.ensure_available()?;
+        let mut slot = self.slot.lock().map_err(|_| "邮箱模块暂不可用")?;
+        self.ensure_available()?;
         if let Some(mail) = &*slot {
             if !primary || !mail.read_only() {
                 return Ok(Arc::clone(mail));
             }
         }
         let target = app.clone();
-        let service = Mailbox::open(&directory(app)?, primary, move |payload| {
+        let runtime = app.state::<Arc<AppRuntimeState>>();
+        runtime.storage.check_location()?;
+        let service = Mailbox::open(&directory(app), primary, move |payload| {
             let _ = target.emit_to("main", "mail-job-changed", payload);
         })
         .map_err(|e| e.to_string())?;
+        if primary && !service.read_only() {
+            runtime.storage.mail_ready()?;
+        }
         *slot = Some(Arc::clone(&service));
         Ok(service)
     }
@@ -52,9 +65,56 @@ impl Runtime {
         };
         slot.as_ref().map(|m| m.pause(timeout)).unwrap_or(true)
     }
-    #[cfg(feature = "installed")]
+    pub(super) fn drain(&self, timeout: Duration, cancel: &AtomicBool) -> Result<(), String> {
+        self.paused.store(true, Ordering::SeqCst);
+        let start = Instant::now();
+        // 首次打开邮箱可能仍在升级数据库。等待这一步也计入超时。
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err("已取消数据迁移".into());
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            match self.slot.try_lock() {
+                Ok(slot) => {
+                    return match slot.as_ref() {
+                        Some(mail) => mail.drain(remaining, cancel),
+                        None => Ok(()),
+                    }
+                }
+                Err(TryLockError::Poisoned(_)) => return Err("邮箱模块暂不可用".into()),
+                Err(TryLockError::WouldBlock) if remaining.is_zero() => {
+                    return Err("邮箱正在打开，请稍后重试".into());
+                }
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(25)));
+                }
+            }
+        }
+    }
+
+    pub(super) fn snapshot(
+        &self,
+        dir: &Path,
+        dest_file: &Path,
+        cancel: &AtomicBool,
+        progress: impl FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let slot = self.slot.lock().map_err(|_| "邮箱模块暂不可用")?;
+        if !self.paused.load(Ordering::SeqCst) {
+            return Err("请先暂停邮箱写入".into());
+        }
+        // 已打开的库由 Mailbox 持锁。冷库不能调用 open 触发升级和恢复任务。
+        let mut lock = self.cold_writer.lock().map_err(|_| "无法保留邮箱写入锁")?;
+        *lock = mail_core::migration::snapshot(dir, slot.as_deref(), dest_file, cancel, progress)?;
+        Ok(())
+    }
+
     pub(super) fn resume(&self) {
         if let Ok(slot) = self.slot.lock() {
+            self.cold_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
             if let Some(m) = &*slot {
                 m.resume()
             }
@@ -67,8 +127,7 @@ pub(super) fn start(app: &AppHandle, state: Arc<AppRuntimeState>) {
     let _ = std::thread::Builder::new()
         .name("mail-scheduler".into())
         .spawn(move || {
-            let Ok(dir) = directory(&app) else { return };
-            let path = dir.join("mail.sqlite3");
+            let path = directory(&app).join("mail.sqlite3");
             let mut writer = None;
             let mut open_failed = false;
             while !state.shutdown_flag.load(Ordering::SeqCst) {
@@ -187,6 +246,9 @@ pub(super) async fn mail_command(
     }
     let runtime = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        if runtime.storage.busy() {
+            return Err("正在切换应用数据位置，请稍后重试".into());
+        }
         let primary = !runtime.singleton_conflict.load(Ordering::SeqCst);
         let mail = runtime.mail.get(window.app_handle(), primary)?;
         mail.handle(request, &Dialogs(window))

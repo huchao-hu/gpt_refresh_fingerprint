@@ -6,13 +6,14 @@ use std::collections::HashMap;
 
 pub const NETEASE: &str = "NETEASE163";
 pub const NETEASE_HOST: &str = "imap.163.com";
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 
 pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(3))?;
     db.pragma_update(None, "foreign_keys", true)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
-        10 => return Ok(()),
+        SCHEMA_VERSION => return Ok(()),
         1..=9 if read_only => return Err("请先在主窗口升级邮箱库".into()),
         1..=9 => {
             crate::routing::backup(db, version)?;
@@ -68,14 +69,18 @@ fn migrate_message_metadata(db: &mut Connection, version: i64) -> Result<()> {
         tx.execute_batch(include_str!("migrate_v9.sql"))?;
     }
     tx.execute_batch(include_str!("migrate_v10.sql"))?;
-    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? || tx.prepare(
-        "SELECT 1 FROM mail_account a WHERE NOT EXISTS (SELECT 1 FROM mail_receive_route WHERE source_id=a.id AND active=1)
-         OR NOT EXISTS(SELECT 1 FROM mail_alias WHERE id=a.id AND account_id=a.id)"
-    )?.exists([])? {
+    if !valid_relations(&tx)? {
         return Err("邮箱关联数据异常，升级已回滚".into());
     }
     tx.commit()?;
     Ok(())
+}
+
+pub(crate) fn valid_relations(db: &Connection) -> Result<bool> {
+    Ok(!db.prepare("PRAGMA foreign_key_check")?.exists([])? && !db.prepare(
+        "SELECT 1 FROM mail_account a WHERE NOT EXISTS (SELECT 1 FROM mail_receive_route WHERE source_id=a.id AND active=1)
+         OR NOT EXISTS(SELECT 1 FROM mail_alias WHERE id=a.id AND account_id=a.id)"
+    )?.exists([])?)
 }
 
 fn migrate_v2(db: &mut Connection) -> Result<()> {

@@ -1,0 +1,397 @@
+use super::*;
+use std::path::Component;
+
+const APP_ID: &str = "com.goelia.gpt-refresh-fingerprint";
+pub(super) const BUCKETS: [&str; 4] = ["mail", "profiles", "settings", "logs"];
+pub(super) const MARK: &str = ".aegis-data.json";
+pub(super) const DB: &str = "mail.sqlite3";
+pub(super) const PREFS: &str = "preferences.json";
+pub(super) const BACKGROUND: &str = "background.json";
+pub(super) const LEGACY_PREFS: &str = "legacy-preferences.json";
+pub(super) const LEGACY_BG: &str = "legacy-background.json";
+pub(super) const STOP: &str = "已取消数据迁移";
+pub(super) const BUSY: &str = "应用正在迁移或被其他实例占用，请稍后重试";
+
+#[derive(Clone, Debug)]
+pub(crate) struct Paths {
+    pub mail: PathBuf,
+    pub profiles: PathBuf,
+    pub settings: PathBuf,
+    pub logs: PathBuf,
+}
+impl Paths {
+    pub(super) fn unified(root: &Path) -> Self {
+        Self {
+            mail: root.join("mail"),
+            profiles: root.join("profiles"),
+            settings: root.join("settings"),
+            logs: root.join("logs"),
+        }
+    }
+    pub(super) fn dirs(&self) -> [&Path; 4] {
+        [&self.mail, &self.profiles, &self.settings, &self.logs]
+    }
+    pub(super) fn file(&self, item: &Item) -> R<PathBuf> {
+        let root = self.dirs().get(item.kind).copied().ok_or("未知存储类别")?;
+        if !allowed(item.kind, &item.name) {
+            return Err("迁移清单包含异常路径".into());
+        }
+        Ok(root.join(&item.name))
+    }
+}
+#[derive(Clone)]
+pub(super) struct Home {
+    pub fixed: PathBuf,
+    pub legacy: Paths,
+}
+impl Home {
+    pub(super) fn system() -> R<Self> {
+        let local = dirs::data_local_dir()
+            .ok_or("无法定位用户应用目录")?
+            .join(APP_ID);
+        let codex = dirs::home_dir().ok_or("无法定位用户主目录")?.join(".codex");
+        Ok(Self {
+            fixed: local.join("storage"),
+            legacy: Paths {
+                mail: local.join("mail"),
+                profiles: codex.clone(),
+                logs: codex,
+                settings: dirs::config_dir().ok_or("无法定位配置目录")?.join(APP_ID),
+            },
+        })
+    }
+    pub(super) fn layout(&self, loc: Option<&Location>) -> Paths {
+        loc.map(|v| Paths::unified(&v.root))
+            .unwrap_or_else(|| self.legacy.clone())
+    }
+    pub(super) fn check_root(&self, root: &Path) -> R<()> {
+        local(root)?;
+        // 固定配置目录及外部程序数据绝不能成为迁移目标。
+        let cockpit = self.legacy.profiles.with_file_name(".antigravity_cockpit");
+        let official = self.legacy.settings.with_file_name("Codex");
+        for other in [
+            self.fixed.parent().ok_or("无法定位固定目录")?,
+            &self.legacy.profiles,
+            &self.legacy.settings,
+            &cockpit,
+            &official,
+        ] {
+            if overlap(root, other) {
+                return Err("不能使用程序配置目录或其上下级目录".into());
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                if same(root, dir)
+                    || contains(root, &exe)
+                    || (cfg!(feature = "installed") && overlap(root, dir))
+                {
+                    return Err("请勿使用程序所在目录".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn target(
+        &self,
+        pick: &Path,
+        subfolder: bool,
+        src: Option<&Location>,
+    ) -> R<PathBuf> {
+        local(pick)?;
+        if !pick.is_dir() {
+            return Err("所选目录无法访问".into());
+        }
+        let root = if subfolder {
+            pick.join("AegisData")
+        } else {
+            pick.to_owned()
+        };
+        self.check_root(&root)?;
+        if src.is_some_and(|v| overlap(&v.root, &root)) {
+            return Err("新旧目录不能相同或相互包含".into());
+        }
+        if subfolder {
+            if exists(&root)? {
+                return Err("AegisData 已存在，请重新选择空目录".into());
+            }
+        } else if !empty(&root)? {
+            return Err("目录不为空，请使用独立子目录或重选".into());
+        }
+        Ok(root)
+    }
+}
+
+pub(super) fn empty(dir: &Path) -> R<bool> {
+    Ok(fs::read_dir(dir).map_err(io)?.next().is_none())
+}
+pub(super) fn exists(path: &Path) -> R<bool> {
+    path.try_exists().map_err(io)
+}
+pub(super) fn io(e: std::io::Error) -> String {
+    format!("文件操作失败，请检查目录权限、可用空间和磁盘连接（{}）", e)
+}
+pub(super) fn check_stop(stop: &AtomicBool) -> R<()> {
+    if stop.load(Ordering::Acquire) {
+        Err(STOP.into())
+    } else {
+        Ok(())
+    }
+}
+pub(super) fn safe_id(s: &str) -> bool {
+    (1..=100).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+fn simple(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .trim_end_matches(['\\', '/'])
+        .to_lowercase()
+}
+fn resolved(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| match (p.parent(), p.file_name()) {
+        (Some(parent), Some(file)) => fs::canonicalize(parent)
+            .unwrap_or_else(|_| parent.into())
+            .join(file),
+        _ => p.to_owned(),
+    })
+}
+fn same(a: &Path, b: &Path) -> bool {
+    simple(&resolved(a)) == simple(&resolved(b))
+}
+fn contains(parent: &Path, p: &Path) -> bool {
+    Path::new(&simple(&resolved(p))).starts_with(simple(&resolved(parent)))
+}
+pub(super) fn overlap(a: &Path, b: &Path) -> bool {
+    contains(a, b) || contains(b, a)
+}
+pub(super) fn local(p: &Path) -> R<()> {
+    if !p.is_absolute()
+        || p.parent().is_none()
+        || p.to_str().is_none()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("请选择本机磁盘中的文件夹".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if !matches!(p.components().next(),Some(Component::Prefix(d)) if matches!(d.kind(),Prefix::Disk(_)))
+        {
+            return Err("不支持网络共享或设备路径".into());
+        }
+        for c in p.components() {
+            if let Component::Normal(n) = c {
+                let n = n.to_string_lossy();
+                if n.ends_with([' ', '.']) || n.contains(':') {
+                    return Err("目录名称无效".into());
+                }
+            }
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let drive: Vec<_> = p
+            .ancestors()
+            .last()
+            .unwrap()
+            .as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: drive 是本地路径的根，已补齐字符串终止符。
+        if !matches!(
+            unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(drive.as_ptr()) },
+            2 | 3 | 6
+        ) {
+            return Err("请连接本地磁盘或选择本机目录".into());
+        }
+    }
+    clean_path(p)
+}
+pub(super) fn clean_path(p: &Path) -> R<()> {
+    for part in p.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        check_link(part)?;
+    }
+    Ok(())
+}
+pub(super) fn check_link(p: &Path) -> R<()> {
+    let m = match fs::symlink_metadata(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(e)),
+        Ok(m) => m,
+    };
+    #[cfg(windows)]
+    let link = {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let link = m.file_type().is_symlink();
+    if link {
+        return Err("发现符号链接或目录联接，已停止操作".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
+pub(super) struct Item {
+    pub kind: usize,
+    pub name: PathBuf,
+    pub size: u64,
+    pub modified: u128,
+}
+fn allowed(kind: usize, p: &Path) -> bool {
+    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let Some(s) = p.to_str() else { return false };
+    if s.contains(':') {
+        return false;
+    }
+    let mut parts = p.iter();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    match kind {
+        0 => {
+            s == DB
+                || s.strip_prefix("mail.before-v10-")
+                    .and_then(|x| x.strip_suffix(".sqlite3"))
+                    .is_some_and(|h| {
+                        h.len() == 64
+                            && h.bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    })
+        }
+        1 => {
+            matches!(
+                s,
+                ".active_fingerprint_account" | ".active_fingerprint_meta.json"
+            ) || (first == "account_profiles" && {
+                let mut sub = parts.peekable();
+                if sub.peek().is_some_and(|c| *c == "_retired") {
+                    sub.next();
+                }
+                sub.next().is_some()
+                    && match sub.next().and_then(|s| s.to_str()) {
+                        Some("installation_id" | "models_cache.json" | "profile_meta.json") => {
+                            sub.next().is_none()
+                        }
+                        Some("web_Codex") => sub.next().is_some(),
+                        _ => false,
+                    }
+            })
+        }
+        2 => {
+            matches!(
+                s,
+                "close-behavior.json" | PREFS | BACKGROUND | LEGACY_PREFS | LEGACY_BG
+            ) || (first == "images"
+                && parts
+                    .next()
+                    .and_then(|v| v.to_str())
+                    .and_then(|v| v.strip_suffix(".webp"))
+                    .is_some_and(safe_id)
+                && parts.next().is_none())
+        }
+        3 => matches!(s, "fingerprint_guard.log" | "fingerprint_guard.log.old"),
+        _ => false,
+    }
+}
+fn list_dir(
+    root: &Path,
+    rel: &Path,
+    kind: usize,
+    legacy: bool,
+    out: &mut Vec<Item>,
+    stop: &AtomicBool,
+) -> R<()> {
+    let dir = root.join(rel);
+    check_link(&dir)?;
+    if !exists(&dir)? {
+        return Ok(());
+    }
+    for e in fs::read_dir(dir).map_err(io)? {
+        check_stop(stop)?;
+        let e = e.map_err(io)?;
+        let p = rel.join(e.file_name());
+        let is_dir = e.file_type().map_err(io)?.is_dir();
+        let nested = match kind {
+            1 if rel.as_os_str().is_empty() => p == Path::new("account_profiles"),
+            1 if rel == Path::new("account_profiles")
+                || rel == Path::new("account_profiles/_retired") =>
+            {
+                true
+            }
+            1 => e.file_name() == "web_Codex" || rel.iter().any(|s| s == "web_Codex"),
+            2 => p == Path::new("images"),
+            _ => false,
+        };
+        if nested {
+            check_link(&e.path())?;
+        }
+        if nested && is_dir {
+            // 旧位置与其他程序共用。以档案标记确认归属，规则与卸载器一致。
+            if legacy
+                && kind == 1
+                && (rel == Path::new("account_profiles")
+                    || rel == Path::new("account_profiles/_retired"))
+                && p != Path::new("account_profiles/_retired")
+                && !exists(&e.path().join("profile_meta.json"))?
+                && !exists(&e.path().join("installation_id"))?
+            {
+                continue;
+            }
+            list_dir(root, &p, kind, legacy, out, stop)?
+        } else if allowed(kind, &p) {
+            check_link(&e.path())?;
+            let m = e.metadata().map_err(io)?;
+            if !m.is_file() {
+                return Err("数据项不是常规文件".into());
+            }
+            out.push(Item {
+                kind,
+                name: p,
+                size: m.len(),
+                modified: stamp(&m),
+            });
+        }
+    }
+    Ok(())
+}
+pub(super) fn stamp(m: &fs::Metadata) -> u128 {
+    m.modified()
+        .ok()
+        .and_then(|x| x.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|v| v.as_nanos())
+        .unwrap_or_default()
+}
+pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
+    let mut out = vec![];
+    let legacy = paths.profiles == paths.logs;
+    for (i, p) in paths.dirs().into_iter().enumerate() {
+        clean_path(p)?;
+        if i == 2 && legacy {
+            // 旧版界面偏好和图库由 WebView 导出，漫游目录只归属关闭行为这一项。
+            let file = p.join("close-behavior.json");
+            check_link(&file)?;
+            if exists(&file)? {
+                let m = file.metadata().map_err(io)?;
+                if !m.is_file() {
+                    return Err("关闭行为配置项不是文件".into());
+                }
+                out.push(Item {
+                    kind: i,
+                    name: PathBuf::from("close-behavior.json"),
+                    size: m.len(),
+                    modified: stamp(&m),
+                });
+            }
+            continue;
+        }
+        list_dir(p, Path::new(""), i, legacy, &mut out, stop)?;
+    }
+    out.sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    Ok(out)
+}

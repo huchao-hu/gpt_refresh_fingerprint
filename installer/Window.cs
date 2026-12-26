@@ -201,8 +201,8 @@ internal class Wizard
             {
                 bool clear = remove && Erase.IsChecked == true;
                 bool clearMail = remove && Control<CheckBox>("EraseMail").IsChecked == true;
-                string scope = (clear ? "\n· 守护设置、账号存档和日志" : "") +
-                    (clearMail ? "\n· 本机邮箱、授权、已收邮件和定时计划" : "");
+                string scope = (clear ? "\n· 设置、背景、账号存档和日志" : "") +
+                    (clearMail ? "\n· 本机邮箱、授权、已收邮件、邮箱备份和定时计划" : "");
                 if ((clear || clearMail) && MessageBox.Show(window, "以下数据由安装版和便携版共用，删除后无法恢复。" + scope + "\n确认继续？",
                     "卸载并删除应用数据", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes) return;
                 dir = Control<TextBox>("Location").Text.Trim();

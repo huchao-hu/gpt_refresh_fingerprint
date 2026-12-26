@@ -1,12 +1,18 @@
 // 套餐只影响卡片上的徽章。计时、读取本地摘要和匹配均在独立的原生线程执行。
-(() => {
+(async () => {
   "use strict";
+  const store = window.AppPreferences ?? localStorage;
+  if (store.ready) {
+    await store.ready;
+    if (store.boot.recovery) return;
+  }
   const cacheKey = "cg_plan_badges_v1";
   const intervalKey = "cg_plan_interval_minutes";
   const labels = new Set([
     "FREE", "GO", "PLUS", "PRO 100", "PRO 200", "PRO 500", "TEAM", "BUSINESS", "ENTERPRISE", "EDU",
   ]);
   const input = document.getElementById("planMinutes");
+  input.disabled = !!(store.boot?.readonly || store.boot?.failed);
   const status = document.getElementById("planStatus");
   const error = document.getElementById("planError");
   const cache = new Map();
@@ -28,9 +34,9 @@
     return lastText;
   }
   try {
-    const saved = Number(localStorage.getItem(intervalKey));
+    const saved = Number(store.getItem(intervalKey));
     if (validMinutes(saved)) minutes = saved;
-    for (const [key, plan, time] of JSON.parse(localStorage.getItem(cacheKey) || "[]")) {
+    for (const [key, plan, time] of JSON.parse(store.getItem(cacheKey) || "[]")) {
       if (typeof key === "string" && labels.has(plan) && validTime(time)) {
         cache.set(key, { plan, time });
       }
@@ -46,7 +52,7 @@
   }
 
   function onReport({ payload }) {
-    if (payload?.revision !== revision) return;
+    if (payload?.revision !== revision || store.frozen) return;
     const { readAt, badges } = payload;
     if (!validTime(readAt)) {
       status.textContent = "本地摘要暂不可用，已保留上次的套餐信息。";
@@ -68,9 +74,11 @@
     if (!changed) return;
     // 只持久化本应用的账号标识、套餐和最后一次确认时间。
     try {
-      localStorage.setItem(cacheKey, JSON.stringify(
-        Array.from(cache, ([key, { plan, time }]) => [key, plan, time])
-      ));
+      if (!store.boot?.readonly && !store.boot?.failed) {
+        store.setItem(cacheKey, JSON.stringify(
+          Array.from(cache, ([key, { plan, time }]) => [key, plan, time])
+        ))?.catch(() => { status.textContent += " · 无法保存到本机"; });
+      }
     } catch {
       status.textContent += " · 无法保存到本机";
     }
@@ -99,7 +107,7 @@
     configure();
   }
 
-  input.addEventListener("change", () => {
+  input.addEventListener("change", async () => {
     const next = Number(input.value);
     input.value = String(minutes);
     if (!validMinutes(next)) {
@@ -109,10 +117,13 @@
     error.textContent = "";
     if (minutes === next) return;
     try {
-      localStorage.setItem(intervalKey, String(next));
+      input.disabled = true;
+      await store.setItem(intervalKey, String(next));
     } catch {
       error.textContent = "保存失败，仍使用原间隔。";
       return;
+    } finally {
+      input.disabled = !!(store.boot?.readonly || store.boot?.failed);
     }
     minutes = next;
     input.value = String(next);

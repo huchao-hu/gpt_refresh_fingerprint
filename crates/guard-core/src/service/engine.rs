@@ -23,6 +23,7 @@ pub struct FingerprintGuardEngine<P: ProcessController> {
     logger: Arc<AuditLogger>,
     /// 串行化所有指纹迁移与作废操作，杜绝后台守护与前端按钮并发竞态
     op_lock: Mutex<()>,
+    storage_paused: std::sync::atomic::AtomicBool,
     /// 防双开移交观察窗口（单元测试可设为 0 或更短时间）
     launch_handoff_wait: Duration,
 }
@@ -35,6 +36,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             process,
             logger,
             op_lock: Mutex::new(()),
+            storage_paused: std::sync::atomic::AtomicBool::new(false),
             launch_handoff_wait: DEFAULT_LAUNCH_HANDOFF_WAIT,
         }
     }
@@ -65,6 +67,16 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         action()
     }
 
+    /// 迁移时等待已进入的守护操作完成，并挡住已经排队的回调。
+    pub fn pause_storage(&self, paused: bool) -> Result<(), String> {
+        self.with_guard_paused(|| {
+            self.storage_paused
+                .store(paused, std::sync::atomic::Ordering::Release);
+            self.logger.suspend(paused);
+            Ok(())
+        })
+    }
+
     /// 响应 auth.json 监测到的变化，按强类型状态机执行双通道隔离
     pub fn process_observed_auth(
         &self,
@@ -75,6 +87,12 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             .lock()
             .map_err(|e| format!("获取操作锁失败: {e}"))?;
 
+        if self
+            .storage_paused
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(None);
+        }
         let (observed_auth, identity_opt): (ObservedAuth, Option<&UserIdentity>) = match observed {
             AuthReadResult::HalfWrittenRetry => return Ok(None),
             AuthReadResult::SignedOut => (ObservedAuth::SignedOut, None),

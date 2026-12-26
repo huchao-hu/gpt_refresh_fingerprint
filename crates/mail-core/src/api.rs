@@ -258,7 +258,7 @@ enum Command {
 
 impl Mailbox {
     pub fn handle(self: &Arc<Self>, request: Value, files: &dyn Files) -> Result<Value> {
-        let _permit = self.enter()?;
+        let _permit = self.enter_request()?;
         let cmd: Command =
             serde_json::from_value(request).map_err(|_| "邮箱操作参数不完整或格式错误")?;
         use Command::*;

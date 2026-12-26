@@ -5,6 +5,7 @@ use serde_json::json;
 
 pub struct NoFiles;
 mod icloud_direct;
+mod migration;
 mod privacy;
 mod routing;
 

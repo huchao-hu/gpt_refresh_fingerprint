@@ -1,7 +1,12 @@
-(() => {
+(async () => {
   "use strict";
   const tauri = window.__TAURI__;
   if (!tauri?.core || !tauri.event) return;
+  const store = window.AppPreferences;
+  if (store) {
+    await store.ready;
+    if (store.boot.recovery) return;
+  }
 
   const byId = id => document.getElementById(id);
   const setting = byId("closeBehavior");
@@ -18,11 +23,12 @@
     settingError.textContent = "";
     setting.disabled = true;
     try {
-      await tauri.core.invoke("save_close_behavior", { behavior });
+      const writing = tauri.core.invoke("save_close_behavior", { behavior });
+      await (store ? store.track(writing) : writing);
       saved = behavior;
     } finally {
       setting.value = saved;
-      setting.disabled = false;
+      setting.disabled = !!store?.boot.readonly;
     }
   }
 
@@ -47,6 +53,7 @@
       error.textContent = String(err);
     } finally {
       for (const control of controls) control.disabled = false;
+      remember.disabled = !!store?.boot.readonly;
     }
   }
 
@@ -62,7 +69,7 @@
       const { behavior, pending } = await tauri.core.invoke("read_close_state");
       if (dialog.open) return;
       saved = setting.value = behavior;
-      setting.disabled = false;
+      setting.disabled = remember.disabled = !!store?.boot.readonly;
       if (pending) {
         remember.checked = false;
         error.textContent = "";
