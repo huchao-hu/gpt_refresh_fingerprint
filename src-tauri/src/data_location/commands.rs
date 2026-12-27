@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::Ordering::SeqCst;
 
-async fn work<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
+pub(super) async fn work<T: Send + 'static>(f: impl FnOnce() -> R<T> + Send + 'static) -> R<T> {
     tauri::async_runtime::spawn_blocking(f)
         .await
         .map_err(|_| "数据位置操作中断，请重新检查")?
@@ -32,6 +32,9 @@ fn bootstrap(state: &AppRuntimeState) -> R<Value> {
         "profilesPath": s.paths.profiles.join("account_profiles"),
         "preferences": {},
         "legacyCleanup": legacy,
+        "cleanup": r.cleanup.is_some(),
+        "cleaning": s.cleaning.load(SeqCst),
+        "migrationId": s.migration_id(),
         "legacyPreferences": {},
         "legacyBackground": null,
         "cleanupId": r.cleanup.as_ref().map(|op| op.to.id.as_str()).unwrap_or_default()
@@ -74,10 +77,12 @@ pub(crate) async fn storage_info(state: State<'_, Arc<AppRuntimeState>>) -> R<Va
             let path = if i == 1 { p.join("account_profiles") } else { p.to_owned() };
             json!({"key": BUCKETS[i], "path": path, "bytes": sizes[i]})
         }).collect();
+        let current = s.home.record()?;
         Ok(json!({
             "unified": s.root.is_some(), "path": s.root(), "items": items,
             "totalBytes": sizes.iter().sum::<u64>(), "readonly": state.singleton_conflict.load(SeqCst),
-            "cleanupId": s.home.record()?.cleanup.map(|op| op.to.id).unwrap_or_default()
+            "cleanup":current.cleanup.is_some(),"cleaning":s.cleaning.load(SeqCst),"migrationId":s.migration_id(),
+            "cleanupId": current.cleanup.map(|op| op.to.id).unwrap_or_default()
         }))
     }).await
 }
@@ -87,7 +92,7 @@ pub(crate) async fn storage_pick(
     state: State<'_, Arc<AppRuntimeState>>,
 ) -> R<Value> {
     state.primary()?;
-    if state.storage.busy() {
+    if state.storage.busy() || state.storage.cleaning.load(SeqCst) {
         return Err(BUSY.into());
     }
     let state = Arc::clone(&state);
@@ -397,7 +402,7 @@ pub(crate) fn wait_parent() -> R<()> {
 
 impl Storage {
     // 无法重新取得共享锁时停止写入，不允许恢复后台任务或继续使用无锁目录。
-    fn require_lock<T>(&self, app: &AppHandle, result: R<T>) -> R<T> {
+    pub(super) fn require_lock<T>(&self, app: &AppHandle, result: R<T>) -> R<T> {
         if result.is_err() {
             self.exiting.store(true, SeqCst);
             if let Some(link) = self.session().link.take() {
@@ -411,7 +416,7 @@ impl Storage {
         }
         result
     }
-    fn acquire_exclusive(&self, app: &AppHandle) -> R<()> {
+    pub(super) fn acquire_exclusive(&self, app: &AppHandle) -> R<()> {
         self.require_lock(app, self.access.try_exclusive())?
             .then_some(())
             .ok_or_else(|| BUSY.into())
@@ -434,7 +439,7 @@ pub(crate) async fn storage_start(
         let s = &state.storage;
         let preview = {
             let mut ss = s.session();
-            if s.busy() || ss.request.as_ref() == Some(&request_id) {
+            if s.busy() || s.cleaning.load(SeqCst) || ss.request.as_ref() == Some(&request_id) {
                 return Err("正在处理迁移，请勿重复操作".into());
             }
             if !safe_id(&request_id) || ss.preview.as_ref().map(|v| &v.id) != Some(&preview_id) {
@@ -493,6 +498,7 @@ pub(crate) async fn storage_start(
                 let message = match phase {
                     "copying" => "正在复制应用数据",
                     "settings" => "正在保存设置和背景",
+                    "flushing" => handoff::FLUSHING_MESSAGE,
                     "verifying" => "正在核对数据库与文件",
                     _ => "正在切换目录并重启，请勿退出",
                 };
@@ -537,6 +543,12 @@ pub(crate) async fn storage_start(
     .await
 }
 #[tauri::command]
+pub(crate) async fn storage_cleanup_status(state: State<'_, Arc<AppRuntimeState>>) -> R<Value> {
+    let state = Arc::clone(&state);
+    work(move || state.storage.cleanup_status()).await
+}
+
+#[tauri::command]
 pub(crate) async fn storage_retry_cleanup(
     app: AppHandle,
     state: State<'_, Arc<AppRuntimeState>>,
@@ -552,6 +564,15 @@ pub(crate) async fn storage_retry_cleanup(
         let mut rec = s.home.record()?;
         if rec.active != s.root {
             return Err("数据目录已变更，请重启".into());
+        }
+        if s.cleaning.load(SeqCst) {
+            return Err("后台正在确认档案并清理旧数据".into());
+        }
+        if rec.cleanup.as_ref().is_some_and(|op| op.background) {
+            s.cleaning.store(true, SeqCst);
+            drop(_g);
+            s.launch_cleanup(app, Arc::clone(&state))?;
+            return Ok("已重新开始后台清理".into());
         }
         s.acquire_exclusive(&app)?;
         let result = cleanup(&s.home, &mut rec);
@@ -612,6 +633,7 @@ pub(crate) async fn storage_relocate(
             }
             if let Some(op) = rec.cleanup.as_mut() {
                 op.to = loc.clone();
+                verify_resuming(&s.home, Some(op))?;
             }
             rec.active = Some(loc);
             if s.repair_record {

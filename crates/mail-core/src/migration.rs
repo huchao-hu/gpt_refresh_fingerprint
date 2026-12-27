@@ -19,6 +19,23 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 }
 
 impl Mailbox {
+    /// 仅供旧库删除前的短核验使用。拿不到主连接就留待重试，闭包内不得调用邮箱业务。
+    pub fn with_idle_writer<T>(
+        &self,
+        action: impl FnOnce() -> std::result::Result<T, String>,
+    ) -> std::result::Result<T, String> {
+        let db = self.db.try_lock().map_err(|_| "邮箱库正忙，请稍后重试")?;
+        if self.read_only()
+            || self.paused.load(Ordering::SeqCst)
+            || self.draining.load(Ordering::SeqCst)
+            || !db.is_autocommit()
+            || db.is_readonly(rusqlite::DatabaseName::Main).unwrap_or(true)
+        {
+            return Err("邮箱库暂不可用，已保留旧库".into());
+        }
+        action()
+    }
+
     /// 与更新、退出时的 pause 不同，等待在途命令及其子任务结束，不发送取消信号。
     pub fn drain(&self, timeout: Duration, cancel: &AtomicBool) -> std::result::Result<(), String> {
         self.draining.store(true, Ordering::SeqCst);
@@ -223,4 +240,31 @@ pub fn snapshot(
         Ok(lock)
     };
     run().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_requires_an_idle_autocommit_writer_and_releases_it_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        let must_skip = || -> std::result::Result<(), String> {
+            panic!("连接忙或存在事务时不应执行清理");
+        };
+        {
+            let db = mailbox.db().unwrap();
+            assert!(mailbox.with_idle_writer(must_skip).is_err());
+            db.execute_batch("BEGIN").unwrap();
+        }
+        assert!(mailbox.with_idle_writer(must_skip).is_err());
+        mailbox.db().unwrap().execute_batch("ROLLBACK").unwrap();
+        let result = mailbox.with_idle_writer(|| {
+            assert!(mailbox.db.try_lock().is_err());
+            Err::<(), _>("临时占用".into())
+        });
+        assert_eq!(result.unwrap_err(), "临时占用");
+        mailbox.with_idle_writer(|| Ok(())).unwrap();
+    }
 }

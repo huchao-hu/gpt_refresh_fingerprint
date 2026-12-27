@@ -49,7 +49,15 @@ fn time_text(ms: u64) -> String {
 impl Snapshot {
     fn view(&self, state: State, elapsed: u64, cancel: bool) -> View {
         let retry = state == State::Retry;
-        let active = if retry { 3 } else { self.phase.index() };
+        let background = matches!(self.phase, Phase::Opening | Phase::Legacy)
+            && matches!(self.cleanup, super::Cleanup::Background);
+        let active = if retry {
+            3
+        } else if background {
+            5
+        } else {
+            self.phase.index()
+        };
         let fraction = || {
             if self.total > 0 {
                 format!("{} / {} 个文件", self.done, self.total)
@@ -66,12 +74,18 @@ impl Snapshot {
         } else if cancel {
             note = "等待原程序确认取消并恢复后台任务。";
             "正在取消迁移"
+        } else if background {
+            current = super::BACKGROUND_STATUS.into();
+            note = "新目录已启用。文件核对和旧数据清理将在后台继续。";
+            "正在打开主界面"
         } else {
             match self.phase {
                 Phase::Preparing => "正在保存应用设置",
                 Phase::Waiting => "正在等待后台任务结束",
                 Phase::Copying => {
-                    if self.total > 0 {
+                    if self.total > 0 && self.done >= self.total {
+                        current = "等待确认".into();
+                    } else if self.total > 0 {
                         current = format!(
                             "{:.1} / {:.1} MiB",
                             self.done as f64 / 1048576.,
@@ -81,6 +95,10 @@ impl Snapshot {
                     "正在复制应用数据"
                 }
                 Phase::Settings => "正在保存设置和背景",
+                Phase::Flushing => {
+                    current = "确认写入中".into();
+                    super::FLUSHING_MESSAGE
+                }
                 Phase::Verifying => {
                     current = fraction();
                     "正在校验数据库与文件"
@@ -426,5 +444,40 @@ impl Supervisor {
                 _ => 32,
             }));
         }
+    }
+}
+
+#[test]
+fn copy_step_stays_active_until_disk_writes_are_confirmed() {
+    let mut state = Snapshot::new(mail_core::id());
+    state.update(Phase::Copying, 10, 10, 1);
+    let copied = state.view(State::Source, 1, false);
+    assert_eq!(copied.rows[1], "等待确认");
+    assert!(!copied.completed[1]);
+
+    state.update(Phase::Settings, 10, 10, 2);
+    state.update(Phase::Flushing, 10, 10, 3);
+    let flushing = state.view(State::Source, 3, false);
+    assert_eq!(flushing.title, super::FLUSHING_MESSAGE);
+    assert_eq!(flushing.active, 1);
+    assert!(!flushing.completed[1]);
+    assert_eq!(flushing.action, Some(Action::Cancel));
+
+    state.update(Phase::Verifying, 0, 1, 4);
+    assert!(state.view(State::Source, 4, false).completed[1]);
+}
+
+#[test]
+fn background_cleanup_never_counts_as_a_completed_step() {
+    let mut state = Snapshot::new(mail_core::id());
+    state.cleanup = super::Cleanup::Background;
+    state.update(Phase::Activating, 0, 1, 25);
+    for phase in [Phase::Legacy, Phase::Opening] {
+        state.update(phase, 0, 0, 40);
+        let view = state.view(State::Starting, 40, false);
+        assert_eq!(view.rows[5], "后台处理中");
+        assert!(view.completed[4]);
+        assert!(!view.completed[5]);
+        assert_eq!(view.action, None);
     }
 }

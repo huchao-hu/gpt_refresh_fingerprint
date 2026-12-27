@@ -132,7 +132,7 @@ fn only_accept_newer_frames_from_the_current_attempt() {
 #[test]
 fn cancellation_ends_before_directory_switch() {
     use Phase::*;
-    for phase in [Waiting, Copying, Settings, Verifying] {
+    for phase in [Waiting, Copying, Settings, Flushing, Verifying] {
         assert!(phase.cancellable(), "{phase:?}");
     }
     for phase in [
@@ -149,6 +149,7 @@ fn substeps_keep_their_original_start_time_across_restart() {
         (Phase::Waiting, 3),
         (Phase::Copying, 7),
         (Phase::Settings, 20),
+        (Phase::Flushing, 23),
         (Phase::Verifying, 31),
         (Phase::Switching, 42),
         (Phase::Restarting, 43),
@@ -210,6 +211,25 @@ fn kept_files_survive_a_legacy_error_and_a_second_startup() {
         retry.summary().unwrap()["steps"][5]["status"],
         "已保留 2 个文件"
     );
+}
+
+#[test]
+fn background_cleanup_allows_showing_the_app_even_after_a_legacy_error() {
+    for legacy_ok in [true, false] {
+        let id = mail_core::id();
+        let mut state = Snapshot::new(id.clone());
+        state.attempt = 1;
+        let (receiver, mut app) = connect(state, "", &id).unwrap();
+        app.finish(Phase::Legacy, Cleanup::Background);
+        assert!(matches!(receiver.wait(WAIT).unwrap(), Message::Frame(_)));
+        app.legacy_done(legacy_ok, Some(7));
+        assert!(matches!(receiver.wait(WAIT).unwrap(), Message::Frame(_)));
+        let step = &app.summary().unwrap()["steps"][5];
+        assert_eq!(step["status"], "后台处理中");
+        assert!(step["ms"].is_null());
+        assert!(app.visible());
+        assert!(matches!(receiver.wait(WAIT).unwrap(), Message::Visible));
+    }
 }
 
 #[test]

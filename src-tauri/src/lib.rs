@@ -337,6 +337,7 @@ fn run_checked() -> Result<(), String> {
             data_location::storage_cancel,
             data_location::storage_relocate,
             data_location::storage_retry_cleanup,
+            data_location::storage_cleanup_status,
             data_location::storage_exit,
             data_location::storage_flushed,
             data_location::storage_preferences,
@@ -380,6 +381,9 @@ fn run_checked() -> Result<(), String> {
             if runtime_for_setup.storage.recovery {
                 return Ok(());
             }
+            runtime_for_setup
+                .storage
+                .resume_cleanup(app.handle(), &runtime_for_setup);
             #[cfg(feature = "installed")]
             updater::setup(app.handle())?;
             plan_sync::start(app.handle());

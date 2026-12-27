@@ -1,6 +1,9 @@
 //! 启动时先选择且只选择一份数据。迁移过程中旧位置保持有效，
 //! 只有新进程验证通过并持久化 active 后，才允许清理上一份。
+mod background;
 mod commands;
+mod drive;
+mod flush;
 mod handoff;
 mod paths;
 mod prefs;
@@ -50,6 +53,12 @@ struct Transfer {
     watcher: bool,
     #[serde(default)]
     digest: String,
+    // 旧记录缺省为同步清理。新进程在核对清单后才能交给后台继续处理。
+    #[serde(default)]
+    background: bool,
+    // 按清单顺序逐组记录。true 已确认落盘，false 整组已被移走，须保留旧件。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    archived: Vec<bool>,
 }
 #[derive(Serialize, Deserialize, Default, Clone)]
 struct Record {
@@ -293,8 +302,12 @@ pub(crate) struct Storage {
     repair_record: bool,
     pub watcher: bool,
     pub moving: AtomicBool,
+    cleaning: AtomicBool,
+    // 只用于调度。后台工人观察业务访问，不反向申请写锁、阻塞前台。
+    cleanup_activity: AtomicBool,
     pub exiting: AtomicBool,
     gate: RwLock<()>,
+    record_lock: Mutex<()>,
     home: Home,
     access: Access,
     root: Option<Location>,
@@ -343,9 +356,11 @@ impl Storage {
             }
         }
         let mut status = Cleanup::Unneeded;
+        let mut cleaning = false;
         let mut watcher = true;
         let mut recovery = false;
-        if rec.pending.is_some() {
+        let activating = rec.pending.is_some();
+        if activating {
             if !primary {
                 return Err(BUSY.into());
             }
@@ -365,9 +380,20 @@ impl Storage {
                 recovery = true;
                 session.notice =
                     "数据位置记录损坏。请确认备用记录中的目录，核对通过后恢复。".into();
-            } else if let Err(e) = home.check_startup(loc, primary) {
+            } else if let Err(e) = home.check_startup(loc, primary).and_then(|()| {
+                // 首次接手已经完整读回，只有中途退出后的再次启动才复核剩余档案。
+                if !activating {
+                    verify_resuming(&home, rec.cleanup.as_ref())?;
+                }
+                Ok(())
+            }) {
                 session.notice = format!("无法访问数据目录。{e}");
                 recovery = true;
+            } else if primary && rec.cleanup.as_ref().is_some_and(|op| op.background) {
+                cleaning = true;
+                status = Cleanup::Background;
+                session.success = true;
+                session.notice = "新位置已启用，正在后台确认档案写入并清理旧数据。".into();
             } else if primary && rec.cleanup.is_some() {
                 if let Some(link) = &mut session.link {
                     link.step(Phase::Cleaning, 0, 0)
@@ -430,8 +456,11 @@ impl Storage {
             repair_record,
             session: Mutex::new(session),
             moving: AtomicBool::new(false),
+            cleaning: AtomicBool::new(cleaning),
+            cleanup_activity: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
             gate: RwLock::new(()),
+            record_lock: Mutex::new(()),
             stop: AtomicBool::new(false),
             measure_stop: AtomicBool::new(false),
             flush: Mutex::new(None),
@@ -467,6 +496,9 @@ impl Storage {
         if self.busy() {
             return Err(BUSY.into());
         }
+        if self.cleaning.load(Ordering::Relaxed) {
+            self.cleanup_activity.store(true, Ordering::Relaxed);
+        }
         Ok(guard)
     }
     fn session(&self) -> std::sync::MutexGuard<'_, Session> {
@@ -478,6 +510,7 @@ impl Storage {
             "waiting" => Some(Phase::Waiting),
             "copying" => Some(Phase::Copying),
             "settings" => Some(Phase::Settings),
+            "flushing" => Some(Phase::Flushing),
             "verifying" => Some(Phase::Verifying),
             "switching" => Some(Phase::Switching),
             _ => None,
@@ -486,7 +519,7 @@ impl Storage {
             link.step(step, done, total)
         }
         let event = json!({
-            "phase": if phase=="settings"{"copying"}else{phase}, "done": done, "total": total, "message":message,
+            "phase": phase, "done": done, "total": total, "message":message,
             "cancellable": step.is_some_and(Phase::cancellable),
             "requestId":ss.request,
             "nativeWindow":ss.link.as_ref().is_some_and(|l|l.connected)

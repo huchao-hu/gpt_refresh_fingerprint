@@ -90,6 +90,9 @@ function database(initial) {
 function fixture({ boot = {}, commands = {}, saved = values, background, scripts = ["preferences", "background", "storage"] } = {}) {
   const calls = [], events = {}, controls = {};
   for (const [, id] of html.matchAll(/id="([^"]+)"/g)) controls[id] = element();
+  const pendingLabel = element("span");
+  controls.storagePending.append(pendingLabel, controls.storagePendingDetails);
+  controls.storagePending.querySelector = () => pendingLabel;
   const local = new Map(Object.entries(saved));
   const localStorage = {
     getItem: key => local.get(key) ?? null,
@@ -99,6 +102,7 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
   const indexedDB = database(background);
   const handlers = {
     storage_bootstrap: () => copy(boot),
+    storage_cleanup_status: () => copy(boot),
     storage_status: () => ({ phase: "idle" }),
     storage_ui_ready: () => true,
     storage_background: () => null,
@@ -115,7 +119,7 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
       calls.push({ name, args, options });
       return handlers[name]?.(args, options);
     } },
-    event: { async listen(name, fn) { events[name] = fn; }, async emit() {} },
+    event: { async listen(name, fn) { events[name] = fn; return () => { delete events[name]; }; }, async emit() {} },
   };
   const window = { __TAURI__: api, addEventListener() {} };
   const document = {
@@ -519,12 +523,24 @@ test("独立窗口失联回到内置进度，拒绝迟到的旧任务消息，�
   assert.match(f.ui.storageContent.textContent, /独立进度窗口/);
   report("copying", { done: 1, total: 1, cancellable: true });
   assert.match(f.ui.storageContent.textContent, /步骤 2 \/ 6/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /100%/);
+  assert.match(f.ui.storageContent.textContent, /等待确认/);
   assert(!f.button("取消迁移").hidden);
   const width = () => parseFloat(f.ui.storageContent.children[1].children[0].style.width);
   const copied = width();
   assert(copied > 0 && copied < 100);
+  const full = { done: 1, total: 1, cancellable: true };
+  report("settings", { ...full, message: "正在保存设置和背景" });
+  assert.match(f.ui.storageContent.textContent, /正在保存设置和背景/);
+  report("flushing", { ...full, message: "正在确认关键文件已写入磁盘" });
+  report("copying", { ...full, message: "过时的进度" });
+  assert.match(f.ui.storageContent.textContent, /步骤 2 \/ 6/);
+  assert.match(f.ui.storageContent.textContent, /正在确认关键文件已写入磁盘/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /100%|过时的进度/);
+  assert.equal(width(), copied);
   report("verifying", { done: 0, total: 2 });
   assert.equal(width(), copied);
+  assert.match(f.ui.storageContent.textContent, /复制应用数据已完成/);
   report("verifying", { done: 2, total: 2 });
   assert.match(f.ui.storageContent.textContent, /2 \/ 2 个文件/);
   const verified = width();
@@ -537,6 +553,26 @@ test("独立窗口失联回到内置进度，拒绝迟到的旧任务消息，�
   assert(!f.store.frozen);
 });
 
+test("重载后在第二步恢复磁盘确认，独立窗口掉线的旧消息不回退且允许取消", async () => {
+  const status = { phase: "flushing", nativeWindow: true, requestId: "flush",
+    done: 0, total: 0, cancellable: true, message: "正在确认关键文件已写入磁盘" };
+  const f = fixture({ boot: { migrationActive: true }, commands: { storage_status: () => status } });
+  const clock = progressClock(f);
+  await tick();
+  assert(f.store.frozen);
+  assert.match(f.ui.storageContent.textContent, /独立进度窗口/);
+  const report = payload => f.events["storage-progress"]({ payload: { requestId: "flush", ...payload } });
+  report({ phase: "settings", message: "过时的设置进度", nativeWindow: false });
+  assert.match(f.ui.storageContent.textContent, /步骤 2 \/ 6/);
+  assert.match(f.ui.storageContent.textContent, /正在确认关键文件已写入磁盘/);
+  assert(!f.button("取消迁移").hidden);
+  await f.button("取消迁移").onclick();
+  assert.equal(f.calls.find(call => call.name === "storage_cancel").args.requestId, "flush");
+  report({ phase: "idle" });
+  assert(!f.store.frozen);
+  assert.equal(clock.count, 0);
+});
+
 function migration() {
   return {
     id: "test-migration", elapsedMs: 17335, attempt: 2,
@@ -544,6 +580,144 @@ function migration() {
       .map((label, i) => ({ label, ms: [35, 2600, 200, 12400, 1200, 900][i], status: "已完成" })),
   };
 }
+
+function backgroundBoot() {
+  return { unified: true, migrationActive: false, migration: migration(), path: "D:\\新数据",
+    cleanupId: "new", migrationId: "new", cleanup: true, cleaning: true };
+}
+const cleaned = { migrationId: "new", cleanup: false, cleaning: false, success: true, notice: "旧数据已清理" };
+
+test("后台核对不阻塞界面交接，保留六步、允许修改设置，关闭结果后不再弹窗", async () => {
+  const f = fixture({ boot: backgroundBoot() });
+  const clock = progressClock(f);
+  await tick();
+  assert.equal(f.names().filter(name => name === "storage_ui_ready").length, 1);
+  assert.equal(f.names().filter(name => name === "storage_cleanup_status").length, 1);
+  assert.equal(clock.count, 0);
+  assert.match(f.ui.storageContent.textContent, /前台用时 17.3 秒/);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据后台处理中$/);
+  assert.match(f.ui.storagePending.textContent, /后台/);
+  assert.doesNotMatch(f.ui.storageActions.textContent, /重试/);
+  assert(!f.ui.storageClose.hidden && !f.store.frozen && !f.ui.appShell.inert);
+  f.button("继续使用").onclick();
+  f.store.setItem("cg_privacy", "0");
+  await f.store.flush();
+  assert(f.names().includes("storage_preferences"));
+  await f.ui.storagePick.onclick();
+  assert(!f.names().includes("storage_pick"));
+  const report = f.events["storage-cleanup-finished"];
+  report({ payload: { ...cleaned, migrationId: "old" } });
+  assert(f.ui.storagePick.disabled);
+  report({ payload: cleaned });
+  assert(!f.events["storage-cleanup-finished"]);
+  assert(!f.ui.storageDialog.open && f.ui.storagePending.hidden && !f.ui.storagePick.disabled);
+  assert(!f.names().includes("storage_info"));
+});
+
+test("后台完成通知早于页面订阅时补查状态，迟到的查询不能覆盖更新的完成结果", async () => {
+  for (const early of [true, false]) {
+    let resolve;
+    const boot = backgroundBoot();
+    const f = fixture({ boot, commands: {
+      storage_cleanup_status: () => early ? cleaned : new Promise(done => { resolve = done; }),
+    } });
+    await tick();
+    if (!early) {
+      f.events["storage-cleanup-finished"]({ payload: { ...cleaned, success: false, notice: "已保留 2 个文件" } });
+      resolve(boot);
+      await tick();
+    }
+    assert(!f.ui.storagePick.disabled && f.ui.storagePending.hidden);
+    assert.equal(f.ui.storageDialogTitle.textContent, early ? "旧数据清理完成" : "已保留部分旧文件");
+    assert.match(f.ui.storageContent.textContent, early ? /清理旧数据已完成/ : /已保留 2 个文件/);
+    assert.doesNotMatch(f.ui.storageContent.textContent, /后台处理中|待重试/);
+  }
+});
+
+test("后台任务早于启动配置读取结束，摘要残留的处理中状态也会核对", async () => {
+  const boot = { ...backgroundBoot(), ...cleaned, cleanupId: "" };
+  boot.migration.steps[5].status = "后台处理中";
+  const f = fixture({ boot });
+  await tick();
+  assert.equal(f.names().filter(name => name === "storage_cleanup_status").length, 1);
+  assert(!f.ui.storagePick.disabled);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已完成/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /后台处理中/);
+});
+
+test("完成事件丢失后进入设置，统计发现变化才补查一次轻量状态", async () => {
+  const boot = backgroundBoot();
+  const f = fixture({ boot });
+  await tick();
+  f.button("继续使用").onclick();
+  Object.assign(boot, cleaned, { cleanupId: "" });
+  const measure = f.handlers.storage_info;
+  f.handlers.storage_info = () => ({ ...measure(), ...cleaned });
+  f.window.StoragePanel.visible(true);
+  await tick();
+  assert.equal(f.names().filter(name => name === "storage_cleanup_status").length, 2);
+  assert(!f.ui.storagePick.disabled && !f.ui.storageDialog.open && f.ui.storagePending.hidden);
+  assert(!f.events["storage-cleanup-finished"]);
+});
+
+test("后台核对失败后允许重试，再次转入后台时旧按钮不能重复启动", async () => {
+  const boot = backgroundBoot();
+  const f = fixture({ boot, commands: { storage_retry_cleanup: () => "已启动后台清理" } });
+  await tick();
+  f.events["storage-cleanup-finished"]({ payload: { ...cleaned, cleanup: true, cleanupId: "new",
+    success: false, notice: "无法核对文件" } });
+  assert.match(f.ui.storageContent.textContent, /无法核对文件/);
+  assert(f.ui.storagePick.disabled);
+  const retry = f.button("重试清理");
+  await retry.onclick();
+  await retry.onclick();
+  assert.equal(f.names().filter(name => name === "storage_retry_cleanup").length, 1);
+  assert.match(f.ui.storageContent.textContent, /后台处理中/);
+  assert.doesNotMatch(f.ui.storageActions.textContent, /重试/);
+  f.events["storage-cleanup-finished"]({ payload: cleaned });
+  assert(!f.ui.storagePick.disabled);
+});
+
+test("后台文件核对完成不会掩盖旧偏好清理失败，重试只处理旧设置", async () => {
+  let retry = false;
+  const f = fixture({ boot: { ...backgroundBoot(), legacyCleanup: true }, commands: {
+    storage_legacy_done() { if (!retry) throw "配置被占用"; },
+  } });
+  await tick();
+  assert.match(f.ui.storageContent.textContent, /后台处理中/);
+  f.events["storage-cleanup-finished"]({ payload: cleaned });
+  assert(f.ui.storagePick.disabled);
+  assert.match(f.ui.storageContent.textContent, /旧版界面数据未清理/);
+  retry = true;
+  await f.button("重试清理").onclick();
+  assert(!f.names().includes("storage_retry_cleanup"));
+  assert.equal(f.ui.storageWarning.textContent, "");
+  assert(!f.ui.storagePick.disabled);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已完成/);
+});
+
+test("后台处理事件订阅失败才定时查轻量状态，清理完成后恢复明细操作并停止补查", async () => {
+  const boot = backgroundBoot();
+  let status = boot;
+  const f = fixture({ boot, commands: { storage_cleanup_status: () => status } });
+  const clock = progressClock(f);
+  const api = f.window.__TAURI__.event, listen = api.listen;
+  api.listen = (name, fn) => name === "storage-cleanup-finished" ? Promise.reject("暂不可用") : listen(name, fn);
+  await tick();
+  f.button("继续使用").onclick();
+  f.window.StoragePanel.visible(true);
+  await tick();
+  f.ui.storageDetails.onclick();
+  assert.doesNotMatch(f.ui.storageActions.textContent, /更改位置/);
+  assert.match(f.ui.storageContent.textContent, /后台处理中/);
+  status = cleaned;
+  clock.next();
+  await tick();
+  assert.equal(clock.count, 0);
+  assert.equal(f.ui.storageDialogTitle.textContent, "存储明细");
+  assert.match(f.ui.storageActions.textContent, /更改位置/);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已完成/);
+});
 
 test("结果页完成两帧绘制后才确认交接，正常启动和恢复页均不依赖仪表盘", async () => {
   for (const state of [

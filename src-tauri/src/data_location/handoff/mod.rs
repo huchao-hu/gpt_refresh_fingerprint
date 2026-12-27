@@ -18,6 +18,8 @@ pub(super) const LABELS: [&str; 6] = [
     "验证新数据目录",
     "清理旧数据",
 ];
+pub(super) const FLUSHING_MESSAGE: &str = "正在确认关键文件已写入磁盘";
+const BACKGROUND_STATUS: &str = "后台处理中";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Phase {
@@ -25,6 +27,7 @@ pub(super) enum Phase {
     Waiting,
     Copying,
     Settings,
+    Flushing,
     Verifying,
     Switching,
     Restarting,
@@ -40,7 +43,7 @@ impl Phase {
     fn index(self) -> usize {
         match self {
             Self::Preparing | Self::Waiting => 0,
-            Self::Copying | Self::Settings => 1,
+            Self::Copying | Self::Settings | Self::Flushing => 1,
             Self::Verifying => 2,
             Self::Switching | Self::Restarting => 3,
             Self::Activating | Self::Recovery | Self::Reverted => 4,
@@ -51,7 +54,7 @@ impl Phase {
     pub(super) fn cancellable(self) -> bool {
         matches!(
             self,
-            Self::Waiting | Self::Copying | Self::Settings | Self::Verifying
+            Self::Waiting | Self::Copying | Self::Settings | Self::Flushing | Self::Verifying
         )
     }
 }
@@ -63,6 +66,7 @@ pub(super) enum Cleanup {
     Kept(u64),
     Pending,
     Unneeded,
+    Background,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,8 +121,9 @@ impl Snapshot {
                 (4, Phase::Reverted) => "未通过，已回退".into(),
                 (4, Phase::Recovery) => "需要恢复".into(),
                 (5, Phase::Reverted | Phase::Recovery) => "未执行".into(),
-                (5, Phase::Legacy) => "正在清理设置".into(),
-                (5, Phase::Opening) => match self.cleanup {
+                (5, Phase::Opening | Phase::Legacy) => match self.cleanup {
+                    Cleanup::Background => BACKGROUND_STATUS.into(),
+                    _ if self.phase == Phase::Legacy => "正在清理设置".into(),
                     Cleanup::Pending => "待重试".into(),
                     Cleanup::Kept(n) => format!("已保留 {n} 个文件"),
                     Cleanup::Unneeded => "无需清理".into(),
@@ -127,7 +132,9 @@ impl Snapshot {
                 _ if self.times[i].is_some() => "已完成".to_owned(),
                 _ => "未记录".into(),
             };
-            steps.push(json!({"label":label,"ms":self.times[i],"status":status}));
+            let ms =
+                self.times[i].filter(|_| i != 5 || !matches!(self.cleanup, Cleanup::Background));
+            steps.push(json!({"label":label,"ms":ms,"status":status}));
         }
         json!({"id":self.id,"attempt":self.attempt,"elapsedMs":self.elapsed,
                "retryWaitMs":self.retry_wait,"steps":steps})
@@ -254,8 +261,13 @@ impl Link {
     }
     pub fn legacy_done(&mut self, ok: bool, ms: Option<u64>) {
         if self.snapshot.phase == Phase::Legacy {
-            // 待清理的旧设置由 legacyCleanup 单独提示，不能覆盖已保留的文件数。
-            if !ok && !matches!(self.snapshot.cleanup, Cleanup::Kept(_)) {
+            // 旧设置由 legacyCleanup 单独提示，不能覆盖已保留的文件数或后台清理状态。
+            if !ok
+                && !matches!(
+                    self.snapshot.cleanup,
+                    Cleanup::Kept(_) | Cleanup::Background
+                )
+            {
                 self.snapshot.cleanup = Cleanup::Pending
             }
             // 旧版偏好需等 WebView2 创建后才能处理，不能将整个界面加载时间计入文件清理。

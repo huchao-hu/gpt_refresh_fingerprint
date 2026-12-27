@@ -35,6 +35,24 @@ impl Runtime {
         }
         Ok(())
     }
+    /// 短暂固定邮箱打开状态，防止核验和删除之间首次打开数据库。
+    pub(super) fn with_idle_database<T>(
+        &self,
+        action: impl FnOnce(bool) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let slot = self.slot.try_lock().map_err(|_| "邮箱正忙，请稍后重试")?;
+        self.ensure_available()?;
+        match slot.as_ref() {
+            Some(mail) => mail.with_idle_writer(|| action(true)),
+            None => action(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_mailbox(&self, mailbox: Arc<Mailbox>) {
+        *self.slot.lock().unwrap() = Some(mailbox);
+    }
+
     fn get(&self, app: &AppHandle, primary: bool) -> Result<Arc<Mailbox>, String> {
         // 迁移中立即拒绝新命令，避免阻塞到恢复后才执行；拿锁后再检查一次并发暂停。
         self.ensure_available()?;
@@ -260,6 +278,34 @@ pub(super) async fn mail_command(
 
 #[cfg(test)]
 mod tests {
+    use super::{Mailbox, Runtime};
+
+    #[test]
+    fn cleanup_pins_cold_or_open_database_and_rejects_a_busy_or_read_only_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        for expected in [false, true] {
+            if expected {
+                runtime.set_test_mailbox(Mailbox::open(dir.path(), true, |_| {}).unwrap());
+            }
+            runtime
+                .with_idle_database(|open| {
+                    assert_eq!(open, expected);
+                    assert!(runtime.slot.try_lock().is_err());
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let must_skip =
+            |_| -> Result<(), String> { panic!("打开中或只读的邮箱不应执行清理") };
+        {
+            let _opening = runtime.slot.lock().unwrap();
+            assert!(runtime.with_idle_database(must_skip).is_err());
+        }
+        runtime.set_test_mailbox(Mailbox::open(dir.path(), false, |_| {}).unwrap());
+        assert!(runtime.with_idle_database(must_skip).is_err());
+    }
+
     #[test]
     fn safe_default_name() {
         use super::suggested_name;

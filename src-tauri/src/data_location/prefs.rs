@@ -224,16 +224,23 @@ pub(crate) fn storage_background_save(
     Ok(())
 }
 #[tauri::command]
-pub(crate) fn storage_legacy_done(state: State<'_, Arc<AppRuntimeState>>) -> R<()> {
-    let _guard = writing(&state)?;
-    let s = &state.storage;
-    let mut r = s.home.record()?;
-    if s.root.is_some() && r.active == s.root && r.legacy_cleanup {
-        r.legacy_cleanup = false;
-        s.home.save(&r)?;
-        for file in [LEGACY_PREFS, LEGACY_BG] {
-            let _ = fs::remove_file(s.paths.settings.join(file));
+pub(crate) async fn storage_legacy_done(state: State<'_, Arc<AppRuntimeState>>) -> R<()> {
+    let state = Arc::clone(&state);
+    // 检查点正在落盘时，在工作线程等记录锁，避免阻塞界面。
+    commands::work(move || {
+        let _guard = writing(&state)?;
+        let s = &state.storage;
+        let record = s.lock_record()?;
+        let mut r = s.home.record()?;
+        if s.root.is_some() && r.active == s.root && r.legacy_cleanup {
+            r.legacy_cleanup = false;
+            s.home.save(&r)?;
+            drop(record);
+            for file in [LEGACY_PREFS, LEGACY_BG] {
+                let _ = fs::remove_file(s.paths.settings.join(file));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
+    .await
 }

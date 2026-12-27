@@ -210,10 +210,66 @@ pub(super) fn local(p: &Path) -> R<()> {
     clean_path(p)
 }
 pub(super) fn clean_path(p: &Path) -> R<()> {
+    #[cfg(windows)]
+    if let Some(result) = check_disk_attributes(p) {
+        return result;
+    }
     for part in p.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         check_link(part)?;
     }
     Ok(())
+}
+
+const LINK_ERROR: &str = "发现符号链接或目录联接，已停止操作";
+
+// 常规盘符路径只编码一次。仍逐级查询当前属性，不跨文件缓存检查结果。
+// 长路径、特殊前缀及不明确的属性错误均交给原有文件系统检查。
+#[cfg(windows)]
+fn check_disk_attributes(path: &Path) -> Option<R<()>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesW, FILE_ATTRIBUTE_REPARSE_POINT, INVALID_FILE_ATTRIBUTES,
+    };
+    let mut buf = [0u16; 260];
+    let mut len = 0;
+    for c in path.as_os_str().encode_wide() {
+        if len == buf.len() - 1 || c == 0 {
+            return None;
+        }
+        buf[len] = if c == b'/' as u16 { b'\\' as u16 } else { c };
+        len += 1;
+    }
+    if len < 3
+        || !u8::try_from(buf[0]).ok()?.is_ascii_alphabetic()
+        || buf[1] != b':' as u16
+        || buf[2] != b'\\' as u16
+    {
+        return None;
+    }
+    for i in 3..=len {
+        if i != len && buf[i] != b'\\' as u16 {
+            continue;
+        }
+        if i > 3
+            && (buf[i - 1] == b'.' as u16
+                || buf[i - 1] == b' ' as u16
+                || buf[i - 1] == b'\\' as u16)
+        {
+            return None;
+        }
+        let saved = std::mem::replace(&mut buf[i], 0);
+        // SAFETY: buf 在调用期间存活，此次检查的前缀以 NUL 结尾。
+        let attributes = unsafe { GetFileAttributesW(buf.as_ptr()) };
+        buf[i] = saved;
+        if attributes == INVALID_FILE_ATTRIBUTES {
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound {
+                return None;
+            }
+        } else if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Some(Err(LINK_ERROR.into()));
+        }
+    }
+    Some(Ok(()))
 }
 pub(super) fn check_link(p: &Path) -> R<()> {
     let m = match fs::symlink_metadata(p) {
@@ -221,6 +277,50 @@ pub(super) fn check_link(p: &Path) -> R<()> {
         Err(e) => return Err(io(e)),
         Ok(m) => m,
     };
+    reject_link(&m)
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn attribute_walk_checks_every_parent_and_falls_back_for_long_paths() {
+    use std::os::windows::process::CommandExt;
+    let root = tempfile::tempdir().unwrap();
+    let real = root.path().join("真实目录");
+    let link = root.path().join("linked");
+    fs::create_dir(&real).unwrap();
+    let missing = real.join("文件夹").join("还未创建.txt");
+    clean_path(&missing).unwrap();
+    assert!(check_disk_attributes(&missing).unwrap().is_ok());
+    let long = real.join("a".repeat(170)).join("b".repeat(120));
+    assert!(check_disk_attributes(&long).is_none());
+    clean_path(&long).unwrap();
+    // 在隔离目录建立普通用户也能创建的目录联接，覆盖目标文件尚不存在的情形。
+    let result = std::process::Command::new("powershell.exe")
+        .creation_flags(0x08000000)
+        .args(["-NoProfile","-NonInteractive","-Command",
+          "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_TARGET -ErrorAction Stop | Out-Null"])
+        .env("TEST_LINK", &link)
+        .env("TEST_TARGET", &real)
+        .output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(clean_path(&link).unwrap_err(), LINK_ERROR);
+    assert_eq!(
+        clean_path(&link.join("missing/child")).unwrap_err(),
+        LINK_ERROR
+    );
+    assert_eq!(
+        clean_path(&link.join("a".repeat(160)).join("b".repeat(150))).unwrap_err(),
+        LINK_ERROR
+    );
+    fs::remove_dir(link).unwrap();
+    assert!(real.is_dir());
+}
+
+fn reject_link(m: &fs::Metadata) -> R<()> {
     #[cfg(windows)]
     let link = {
         use std::os::windows::fs::MetadataExt;
@@ -229,7 +329,7 @@ pub(super) fn check_link(p: &Path) -> R<()> {
     #[cfg(not(windows))]
     let link = m.file_type().is_symlink();
     if link {
-        return Err("发现符号链接或目录联接，已停止操作".into());
+        return Err(LINK_ERROR.into());
     }
     Ok(())
 }
@@ -329,10 +429,8 @@ fn list_dir(
             2 => p == Path::new("images"),
             _ => false,
         };
-        if nested {
-            check_link(&e.path())?;
-        }
         if nested && is_dir {
+            check_link(&e.path())?;
             // 旧位置与其他程序共用。以档案标记确认归属，规则与卸载器一致。
             if legacy
                 && kind == 1
@@ -345,9 +443,14 @@ fn list_dir(
                 continue;
             }
             list_dir(root, &p, kind, legacy, visit, stop)?
-        } else if allowed(kind, &p) {
-            check_link(&e.path())?;
+        } else if nested || allowed(kind, &p) {
+            // DirEntry::metadata 不跟随链接。Windows 枚举已返回属性，避免在每一轮扫描
+            // 为每份档案再查一次元数据。实际读写及删除前依旧重新检查整条路径。
             let m = e.metadata().map_err(io)?;
+            reject_link(&m)?;
+            if nested && !allowed(kind, &p) {
+                continue;
+            }
             if !m.is_file() {
                 return Err("数据项不是常规文件".into());
             }
@@ -417,7 +520,14 @@ pub(super) fn scan(paths: &Paths, stop: &AtomicBool) -> R<Scan> {
 }
 
 pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
+    enumerate_sized(paths, stop, 0)
+}
+
+pub(super) fn enumerate_sized(paths: &Paths, stop: &AtomicBool, count: usize) -> R<Vec<Item>> {
+    // 预览和源清单只用于预留空间。仍然重新遍历，发现新增文件时正常扩容。
     let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| "无法为迁移文件列表分配内存")?;
     visit_files(paths, stop, |item| out.push(item))?;
     out.sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     Ok(out)

@@ -177,6 +177,412 @@ fn full_roundtrip_keeps_external_files_and_only_cleans_after_restart() {
     assert!(f.pick().join("private.txt").is_file());
     assert!(!again.home.record().unwrap().legacy_cleanup);
 }
+fn large_archive() -> Fixture {
+    let f = fixture();
+    let base = f
+        .home
+        .legacy
+        .profiles
+        .join("account_profiles/demo/web_Codex");
+    for index in 0..128 {
+        write(
+            base.join(format!("浏览器/{index:03}.bin")),
+            &format!("test-{index:03}"),
+        );
+    }
+    f
+}
+
+fn sandbox_runtime(f: &Fixture, storage: Storage) -> AppRuntimeState {
+    let root = f.tmp.path();
+    let paths = crate::GuardPaths::custom(
+        root.join("user/.codex"),
+        root.join("test-web"),
+        root.join("config.json"),
+    )
+    .with_data_root(storage.root());
+    AppRuntimeState {
+        storage,
+        mail: crate::mail::Runtime::default(),
+        engine: Arc::new(crate::FingerprintGuardEngine::new(
+            paths,
+            crate::WindowsProcessController,
+        )),
+        watcher_enabled: Arc::new(AtomicBool::new(false)),
+        shutdown_flag: Arc::new(AtomicBool::new(false)),
+        mutex_holder: Mutex::new(None),
+        singleton_conflict: AtomicBool::new(false),
+        legacy_python_pid: Mutex::new(None),
+    }
+}
+
+#[test]
+fn interrupted_live_cleanup_retains_manifest_and_never_replays_legacy_cleanup() {
+    let f = large_archive();
+    stage(&f);
+    {
+        let state = sandbox_runtime(&f, f.open());
+        let mut rec = f.home.record().unwrap();
+        state.storage.access.exclusive().unwrap();
+        let err = cleanup_running(
+            &f.home,
+            &mut rec,
+            |_, _| state.storage.exiting.store(true, Ordering::SeqCst),
+            Some(&state),
+        );
+        assert_eq!(err.unwrap_err(), STOP);
+        assert!(f.home.record().unwrap().cleanup.is_some());
+        state.storage.access.downgrade().unwrap();
+    }
+    let state = sandbox_runtime(&f, f.open());
+    assert!(state.storage.cleaning.load(Ordering::Acquire));
+    let mut rec = f.home.record().unwrap();
+    state.storage.access.exclusive().unwrap();
+    let kept = cleanup_running(
+        &f.home,
+        &mut rec,
+        |done, _| {
+            if done == 0 {
+                finish_web(&state.storage);
+                assert!(state.storage.enter().is_ok());
+                assert!(state.storage.cleanup_activity.load(Ordering::Relaxed));
+            }
+        },
+        Some(&state),
+    )
+    .unwrap();
+    state.storage.access.downgrade().unwrap();
+    assert_eq!(kept, 0);
+    assert!(!state.storage.cleanup_activity.load(Ordering::Relaxed));
+    let latest = f.home.record().unwrap();
+    assert!(!latest.legacy_cleanup);
+    assert!(latest.cleanup.is_none());
+    assert_eq!(latest.active, state.storage.root);
+    assert!(state
+        .storage
+        .paths
+        .profiles
+        .join("account_profiles/demo/web_Codex/浏览器/001.bin")
+        .exists());
+}
+
+#[test]
+fn bulk_handoff_preserves_source_and_resumes_before_cleanup() {
+    let f = large_archive();
+    let dest = stage(&f);
+    let file = Path::new("account_profiles/demo/web_Codex/浏览器/063.bin");
+    let source = f.home.legacy.profiles.join(file);
+    let active = f.open();
+    assert_eq!(active.root(), Some(dest));
+    assert!(active.cleaning.load(Ordering::Acquire));
+    assert_eq!(active.cleanup_status().unwrap()["cleaning"], true);
+    assert!(active.enter().is_ok());
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        fs::read(active.paths.profiles.join(file)).unwrap()
+    );
+    finish_web(&active);
+    drop(active);
+    // 模拟新实例启用后、清理前退出。重启后仍保留旧文件与原清单。
+    let reopened = f.open();
+    let mut record = reopened.home.record().unwrap();
+    assert!(record.cleanup.as_ref().unwrap().background);
+    assert!(!record.legacy_cleanup);
+    assert!(reopened.cleaning.load(Ordering::Acquire));
+    assert!(source.exists());
+    assert_eq!(cleanup(&f.home, &mut record).unwrap(), 0);
+    assert!(!source.exists());
+    assert_eq!(
+        fs::read(reopened.paths.profiles.join(file)).unwrap(),
+        b"test-063"
+    );
+    assert!(reopened.home.record().unwrap().cleanup.is_none());
+}
+
+#[test]
+fn bulk_corruption_with_identical_length_reverts_before_activation() {
+    let f = large_archive();
+    let dest = stage(&f);
+    let file = Path::new("account_profiles/demo/web_Codex/浏览器/095.bin");
+    fs::write(dest.join("profiles").join(file), b"xxxx-095").unwrap();
+    let active = f.open();
+    assert!(active.root().is_none());
+    assert!(!active.cleaning.load(Ordering::Acquire));
+    assert!(active.home.record().unwrap().cleanup.is_none());
+    assert_eq!(
+        fs::read(active.paths.profiles.join(file)).unwrap(),
+        b"test-095"
+    );
+}
+
+#[test]
+fn incomplete_archive_stops_cleanup_and_reopen_before_any_original_is_deleted() {
+    let f = large_archive();
+    stage(&f);
+    let active = f.open();
+    let file = Path::new("account_profiles/demo/web_Codex/浏览器/001.bin");
+    fs::write(active.paths.profiles.join(file), b"new-data").unwrap();
+    let mut rec = active.home.record().unwrap();
+    assert!(cleanup(&f.home, &mut rec).is_err());
+    assert!(f.home.record().unwrap().cleanup.is_some());
+    assert!(f
+        .home
+        .legacy
+        .profiles
+        .join("account_profiles/demo/profile_meta.json")
+        .is_file());
+    assert!(f
+        .home
+        .legacy
+        .profiles
+        .join("account_profiles/demo/web_Codex/浏览器/000.bin")
+        .is_file());
+    assert_eq!(
+        fs::read(f.home.legacy.profiles.join(file)).unwrap(),
+        b"test-001"
+    );
+    assert_eq!(
+        fs::read(active.paths.profiles.join(file)).unwrap(),
+        b"new-data"
+    );
+    drop(active);
+    let blocked = f.open();
+    assert!(blocked.recovery);
+    assert!(!blocked.cleaning.load(Ordering::Acquire));
+    assert!(blocked.enter().is_err());
+    fs::write(blocked.paths.profiles.join(file), b"test-001").unwrap();
+    drop(blocked);
+    let resumed = f.open();
+    assert!(!resumed.recovery);
+    assert!(resumed.cleaning.load(Ordering::Acquire));
+    // 已经修复但时间戳不同的目标同样不会触发旧件误删。
+    assert!(cleanup(&f.home, &mut rec).is_ok());
+}
+
+#[test]
+fn consumed_web_directory_preserves_the_entire_original_profile() {
+    let f = large_archive();
+    stage(&f);
+    let active = f.open();
+    let profile = Path::new("account_profiles/demo");
+    fs::rename(
+        active.paths.profiles.join(profile).join("web_Codex"),
+        f.tmp.path().join("moved"),
+    )
+    .unwrap();
+    drop(active);
+    let resumed = f.open();
+    assert!(!resumed.recovery);
+    let mut rec = f.home.record().unwrap();
+    assert!(cleanup(&f.home, &mut rec).unwrap() >= 130);
+    let retained = f.home.legacy.profiles.join(profile);
+    assert!(retained.join("profile_meta.json").exists());
+    assert!(retained.join("web_Codex/浏览器/000.bin").exists());
+    assert!(retained.join("web_Codex/浏览器/127.bin").exists());
+    assert!(f.home.record().unwrap().cleanup.is_none());
+}
+
+#[test]
+fn failed_archive_sync_can_retry_without_losing_the_first_source_file() {
+    let f = large_archive();
+    stage(&f);
+    let active = f.open();
+    let mut rec = f.home.record().unwrap();
+    let missing = active
+        .paths
+        .profiles
+        .join("account_profiles/demo/web_Codex/浏览器/127.bin");
+    let spare = f.tmp.path().join("aside");
+    fs::rename(&missing, &spare).unwrap();
+    assert!(cleanup(&f.home, &mut rec).is_err());
+    assert!(f
+        .home
+        .legacy
+        .profiles
+        .join("account_profiles/demo/web_Codex/浏览器/000.bin")
+        .is_file());
+    assert!(f
+        .home
+        .record()
+        .unwrap()
+        .cleanup
+        .unwrap()
+        .archived
+        .is_empty());
+    fs::rename(spare, missing).unwrap();
+    assert_eq!(cleanup(&f.home, &mut rec).unwrap(), 0);
+}
+
+#[test]
+#[cfg(windows)]
+fn temporary_sharing_conflict_keeps_the_background_task_retryable() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let f = large_archive();
+    stage(&f);
+    let s = f.open();
+    let file = Path::new("account_profiles/demo/web_Codex/浏览器/102.bin");
+    let original = f.home.legacy.profiles.join(file);
+    let busy = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(s.paths.profiles.join(file))
+        .unwrap();
+    let mut record = f.home.record().unwrap();
+    assert!(cleanup(&f.home, &mut record).is_err());
+    assert!(original.exists());
+    assert!(f.home.record().unwrap().cleanup.is_some());
+    drop(busy);
+    assert_eq!(cleanup(&f.home, &mut record).unwrap(), 0);
+    assert!(!original.exists());
+    assert!(f.home.record().unwrap().cleanup.is_none());
+}
+
+#[test]
+fn bulk_does_not_defer_critical_file_failures() {
+    let f = large_archive();
+    f.init();
+    let storage = f.open();
+    let pv = preview(&storage, f.pick(), false);
+    flush::FAIL_FINAL_SYNC.with(|flag| flag.set(true));
+    let error = run(&storage, pv, |phase, _, _| assert_ne!(phase, "switching")).unwrap_err();
+    assert_eq!(error, "最后一次写盘确认失败");
+    assert!(f.home.record().unwrap().pending.is_none());
+    assert!(empty(&f.pick()).unwrap());
+    assert!(f
+        .home
+        .legacy
+        .profiles
+        .join("account_profiles/demo/web_Codex/浏览器/000.bin")
+        .exists());
+}
+
+#[test]
+fn final_flush_failure_cannot_publish_even_after_all_writes_were_accepted() {
+    let f = fixture();
+    f.init();
+    let storage = f.open();
+    let pv = preview(&storage, f.pick(), false);
+    let source = enumerate(&storage.paths, &storage.stop).unwrap();
+    flush::FAIL_FINAL_SYNC.with(|flag| flag.set(true));
+    let err = run(&storage, pv, |stage, _, _| {
+        assert!(!matches!(stage, "switching" | "verifying"));
+    })
+    .unwrap_err();
+    assert_eq!(err, "最后一次写盘确认失败");
+    assert!(storage.home.record().unwrap().pending.is_none());
+    assert!(empty(&f.pick()).unwrap());
+    drop(storage);
+    let reopened = f.open();
+    assert_eq!(reopened.root(), None);
+    assert_eq!(enumerate(&reopened.paths, &reopened.stop).unwrap(), source);
+}
+
+#[test]
+fn backups_are_confirmed_before_database_snapshot_and_profiles_follow_it() {
+    use rusqlite::Connection;
+    let f = fixture();
+    let dir = &f.home.legacy.mail;
+    drop(mail_core::Mailbox::open(dir, true, |_| {}).unwrap());
+    let db = Connection::open(dir.join(DB)).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        CREATE TABLE copy_test(data TEXT);
+        INSERT INTO copy_test VALUES ('已提交的内容');",
+    )
+    .unwrap();
+    assert!(dir.join("mail.sqlite3-wal").metadata().unwrap().len() > 0);
+    let backups = (0..8)
+        .map(|i| format!("mail.before-v10-{i:064x}.sqlite3"))
+        .collect::<Vec<_>>();
+    for name in &backups {
+        write(dir.join(name), name);
+    }
+    stage(&f);
+    drop(db);
+    let active = f.open();
+    assert!(active.session().success, "{}", active.session().notice);
+    let new = &active.paths.mail;
+    for name in &backups {
+        assert_eq!(fs::read_to_string(new.join(name)).unwrap(), *name);
+        assert!(!dir.join(name).exists());
+    }
+    let moved =
+        Connection::open_with_flags(new.join(DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let value: String = moved
+        .query_row("SELECT data FROM copy_test", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(value, "已提交的内容");
+    assert_eq!(
+        fs::read(
+            active
+                .paths
+                .profiles
+                .join("account_profiles/demo/web_Codex/nested/blob")
+        )
+        .unwrap(),
+        b"fixture"
+    );
+}
+
+#[test]
+fn live_cleanup_with_open_mailbox_preserves_business_access() {
+    let f = large_archive();
+    drop(mail_core::Mailbox::open(&f.home.legacy.mail, true, |_| {}).unwrap());
+    stage(&f);
+    let state = sandbox_runtime(&f, f.open());
+    let mut record = f.home.record().unwrap();
+    let active = mail_core::Mailbox::open(&state.storage.paths.mail, true, |_| {}).unwrap();
+    state.mail.set_test_mailbox(Arc::clone(&active));
+    state.storage.access.exclusive().unwrap();
+    // 在写连接正忙时清理应保留原件，释放后复用同一个连接重试。
+    active
+        .with_idle_writer(|| {
+            assert!(cleanup_running(&f.home, &mut record, |_, _| {}, Some(&state)).is_err());
+            assert!(f.home.legacy.mail.join(DB).exists());
+            assert!(state.storage.enter().is_ok());
+            Ok(())
+        })
+        .unwrap();
+    let mut record = f.home.record().unwrap();
+    assert!(record
+        .cleanup
+        .as_ref()
+        .is_some_and(|t| !t.archived.is_empty()));
+    let outcome = cleanup_running(&f.home, &mut record, |_, _| {}, Some(&state));
+    state.storage.access.downgrade().unwrap();
+    assert!(state.storage.enter().is_ok());
+    assert!(!active.read_only());
+    assert!(state.storage.paths.mail.join(DB).exists());
+    assert_eq!(outcome, Ok(0));
+    assert!(!f.home.legacy.mail.join(DB).exists());
+    mail_core::migration::verify(&state.storage.paths.mail.join(DB), false).unwrap();
+    assert!(f.home.record().unwrap().cleanup.is_none());
+}
+
+#[test]
+fn source_recheck_rejects_missing_and_unexpected_paths_of_the_same_size() {
+    let f = fixture();
+    let pv = f.open();
+    f.init();
+    let source = pv
+        .paths
+        .profiles
+        .join("account_profiles/demo/web_Codex/nested/blob");
+    let mut renamed = false;
+    let result = run(&pv, preview(&pv, f.pick(), false), |phase, _, _| {
+        if !renamed && phase == "verifying" {
+            fs::rename(&source, source.with_file_name("other")).unwrap();
+            renamed = true;
+        }
+    });
+    assert!(renamed);
+    assert!(result.unwrap_err().contains("原目录内容发生变化"));
+    assert!(source.with_file_name("other").exists());
+    assert!(f.home.record().unwrap().pending.is_none());
+    assert!(empty(&f.pick()).unwrap());
+}
+
 #[test]
 fn snapshot_is_readable_from_new_location_before_removing_original() {
     let f = fixture();
@@ -224,7 +630,7 @@ fn cancellation_and_changes_while_copying_leave_source_intact() {
     let f = fixture();
     let s = f.open();
     f.init();
-    for phase in ["copying", "settings", "verifying", "switching"] {
+    for phase in ["copying", "settings", "flushing", "verifying", "switching"] {
         let err = run(&s, preview(&s, f.pick(), false), |p, _, _| {
             if phase == p {
                 s.stop.store(true, Ordering::SeqCst)
@@ -374,7 +780,10 @@ fn fast_migration_retains_each_phase_and_checks_files_before_cleanup() {
         }
     })
     .unwrap();
-    assert_eq!(stages, ["copying", "settings", "verifying", "switching"]);
+    assert_eq!(
+        stages,
+        ["copying", "settings", "flushing", "verifying", "switching"]
+    );
     drop(storage);
     let mut rec = f.home.record().unwrap();
     let op = rec.pending.as_ref().unwrap();
