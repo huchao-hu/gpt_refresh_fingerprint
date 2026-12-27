@@ -384,10 +384,14 @@
         refresh(load, summaryOnly, accounts);
         return;
       }
-      if (!ui.data || ui.freshInbox)
-        work().innerHTML = blank("warn", "无法读取本机邮箱", errorText(e), btn("重新加载", "reload", "sync"));
-      else fail(e);
+      if (!ui.data || ui.freshInbox) {
+        if (ui.freshInbox) ui.freshInbox.failed = true;
+        showMailboxLoadError(e);
+      } else fail(e);
     }
+  }
+  function showMailboxLoadError(error) {
+    work().innerHTML = blank("warn", "无法读取本机邮箱", errorText(error), btn("重新加载", "reload", "sync"));
   }
   function samePage(previous, next) {
     if (!previous?.items || previous.total !== next.total || previous.unread !== next.unread ||
@@ -458,6 +462,11 @@
     ui.filters.term = "";
     ui.filters.match = "";
     choose(ui.selected);
+    // 清空筛选后若刷新失败，不能因隐藏旧错误详情而丢失重试入口。
+    if (ui.freshInbox?.failed) {
+      showMailboxLoadError();
+      return;
+    }
     if (ui.data) {
       reconcile();
       render();
@@ -839,6 +848,20 @@
     for (const box of $("aliasList").querySelectorAll("[data-alias-pick]"))
       box.checked = ui.aliasPicked.has(box.dataset.aliasPick);
   }
+  const maskedAliasType = a => service(a) + (isDirect(a) ? " · 主邮箱直收" : " · 隐私邮箱");
+  // 仅列表和收件标题沿用房卡柜 mask_email_hint 的显示规则，转发目标等仍用 addr 全遮。
+  function aliasAddress(a) {
+    if (a.directIssue) return "待确认收件地址";
+    if (!a.email) return "未知邮箱";
+    if (!ui.mask) return esc(a.email);
+    const parts = /^([^\s@]+)@([^\s@.]+)((?:\.[^\s@.]+)*)$/.exec(a.email.trim());
+    if (!parts) return "未知邮箱";
+    // 按 Unicode 码点取字符，与 Rust 的 chars() 一致。
+    const local = [...parts[1]], host = [...parts[2]];
+    const user = local.length <= 2 ? local[0] + "***" : local[0] + local[1] + "***" + local.at(-1);
+    const domain = host[0] + "***" + (host.length <= 2 ? "" : host.at(-1));
+    return esc(user + "@" + domain + parts[3]);
+  }
   function addressRow(a, i) {
     const active = a.id === ui.selected && !ui.single;
     const locked = isDirect(a);
@@ -855,10 +878,10 @@
     return `<div class="alias-entry" data-address-id="${esc(a.id)}">${box}
       <button class="alias-row ${active ? "active" : ""}" data-mail="alias:${i}" aria-pressed="${active}">
         ${badge(logo(a), false, !!a.deletedAt || a.state === "DISABLED")}<span class="alias-body">
-        <span class="line"><span class="alias-name clip">${redact(
-          a.label || service(a) + (locked ? " 直收" : " 隐私邮箱")
+        <span class="line"><span class="alias-name clip">${esc(
+          ui.mask ? maskedAliasType(a) : a.label || service(a) + (locked ? " 直收" : " 隐私邮箱")
         )}</span><span class="mail-counter" id="mailBadge${i}">${addressCounter(a)}</span></span>
-        <span class="alias-address clip">${a.directIssue ? "待确认收件地址" : addr(a.email)}</span></span></button>${action}</div>`;
+        <span class="alias-address clip">${aliasAddress(a)}</span></span></button>${action}</div>`;
   }
   function addresses() {
     const { status, service: provider, owner: id, term, match } = ui.filters;
@@ -1056,8 +1079,8 @@
       ? mini("edit", "manage:" + a.accountId, "管理" + service(a) + " 邮箱", !writable() || !!a.deletedAt)
       : mini("edit", "editAlias", "编辑隐私地址", !writable() || !!a.deletedAt);
     const strip = ui.single
-      ? `<div class="narrow-strip">${link("地址列表", "aliases", "back")}<span class="muted-t clip">${redact(
-          a.label
+      ? `<div class="narrow-strip">${link("地址列表", "aliases", "back")}<span class="muted-t clip">${esc(
+          ui.mask ? maskedAliasType(a) : a.label
         )}</span>${edit}</div>`
       : "";
     const waitButton = waiting
@@ -1072,9 +1095,9 @@
     const head = `<article class="inbox paper">${strip}
       <div class="content-head"><div class="line spread">
         <div class="grow"><div class="line"><div class="address${
-          !ui.mask && a.email.length > 50 ? " long" : ""
-        }">${a.directIssue ? "待确认收件地址" : addr(a.email)}</div>
-          ${ui.mask || a.directIssue ? "" : mini("copy", "copy", "复制地址")}${!ui.single ? edit : ""}</div>
+          !ui.mask && a.email?.length > 50 ? " long" : ""
+        }">${aliasAddress(a)}</div>
+          ${ui.mask || a.directIssue || !a.email ? "" : mini("copy", "copy", "复制地址")}${!ui.single ? edit : ""}</div>
           <div class="line muted-t"><span class="clip">${service(a)} · ${
             isDirect(a) ? "主邮箱直收" : m?.id === a.accountId ? "转发至 " + addr(receiptAddress(m))
               : "当前由 " + addr(receiptAddress(m)) + " 收件"

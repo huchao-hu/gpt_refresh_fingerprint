@@ -249,9 +249,28 @@
 
         <!-- 2. 账号房卡柜 -->
         <section class="tab-panel" id="panel-accounts">
-          <div class="info-callout">
-            <span class="callout-dot"></span>
-            <span><strong>房卡柜机制：</strong>正常账号的专属指纹<strong>永不过期</strong>，无论隔多久切回都稳定复用老设备；<strong>未出现在列表中的账号本机无旧指纹</strong>，下次登录自动分配全新指纹。如某号确认降智，点击其右侧「作废旧指纹」即可零误伤隔离。</span>
+          <div class="info-callout switch-summary" role="group" aria-label="本机切换统计">
+            <div class="switch-line">
+              <span class="switch-period">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5M12 7v5l3 2"/></svg>
+                本机近 30 分钟
+              </span>
+              <div class="switch-stats" role="status" aria-atomic="true">
+                <span id="switchNumbers" hidden>
+                  <span>切入 <b id="switchAccounts"></b> 个账号</span>
+                  <span>共切换 <strong id="switchCount"></strong> 次</span>
+                </span>
+                <span id="switchNotice">统计中…</span>
+              </div>
+              <button type="button" id="btnSwitchHelp" aria-expanded="false" aria-controls="switchHelp">
+                <span>查看说明</span>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+            </div>
+            <div id="switchHelp" hidden>
+              <p><strong>统计口径</strong>　只统计本机成功切入的账号。同一账号多次切入，账号数只计一次，切换次数逐次累计。搜索与翻页不影响统计。</p>
+              <p><strong>房卡柜机制：</strong>正常账号的专属指纹<strong>永不过期</strong>，无论隔多久切回都稳定复用老设备；<strong>未出现在列表中的账号本机无旧指纹</strong>，下次登录自动分配全新指纹。如某号确认降智，点击其右侧「作废旧指纹」即可零误伤隔离。</p>
+            </div>
           </div>
           <div class="accounts-container grid" id="accountsContainer"></div>
         </section>

@@ -56,6 +56,51 @@ function copyButton() {
   };
 }
 
+test("房卡柜独立更新两项本机统计，数据不全或不可用时不显示旧值或假零值", () => {
+  const { page, document } = dashboard();
+  const nodes = new Map();
+  document.getElementById = id => {
+    if (!nodes.has(id)) nodes.set(id, { hidden: false, textContent: "" });
+    return nodes.get(id);
+  };
+  const get = document.getElementById;
+  vm.runInContext(`
+    uiState.tab = "accounts";
+    uiState.search = "找不到的账号";
+    uiState.snapshot = { accounts: [] };
+    renderAccounts = () => { throw Error("仅统计更新时不应重绘列表"); };
+  `, page);
+  const set = vm.runInContext(`summary => {
+    const previous = uiState.snapshot;
+    uiState.snapshot = { ...previous, switchSummary: summary };
+    renderTab(previous);
+  }`, page);
+  set({ status: "ready", accounts: 2, switches: 3 });
+  assert.equal(get("switchAccounts").textContent, "2");
+  assert.equal(get("switchCount").textContent, "3");
+  set({ status: "ready", accounts: 2, switches: 2 });
+  assert.equal(get("switchCount").textContent, "2");
+  for (const [summary, expected] of [
+    [{ status: "incomplete" }, /记录不全/],
+    [{ status: "unavailable" }, /暂不可用/],
+    [undefined, /暂不可用/],
+    [{ status: "ready", accounts: 2 }, /暂不可用/],
+  ]) {
+    set(summary);
+    assert.equal(get("switchNumbers").hidden, true);
+    assert.equal(get("switchAccounts").textContent, "");
+    assert.equal(get("switchCount").textContent, "");
+    assert.equal(get("switchNotice").hidden, false);
+    assert.match(get("switchNotice").textContent, expected);
+  }
+  set({ status: "ready", accounts: 0, switches: 0 });
+  assert.equal(get("switchNumbers").hidden, false);
+  assert.equal(get("switchNotice").hidden, true);
+  assert.equal(get("switchAccounts").textContent, "0");
+  assert.equal(get("switchCount").textContent, "0");
+  assert.equal(vm.runInContext("uiState.search", page), "找不到的账号");
+});
+
 test("卡片复制成功后独立显示两秒对勾，重复点击重新计时", async () => {
   const { page } = dashboard();
   const timers = new Set();
@@ -154,6 +199,26 @@ test("合并重叠读取，旧请求不能覆盖较新的推送", async () => {
   requests[0]({ recentLogs: ["old"] });
   await Promise.all([a, b]);
   assert.deepEqual(renders, [{ recentLogs: ["fresh"] }]);
+});
+
+test("读取失败后清除过期统计，恢复时重取相同版本，迟到失败不清掉新推送", async () => {
+  const { page, renders, requests, versions } = dashboard();
+  const summary = { status: "ready", accounts: 2, switches: 3 };
+  page.applySnapshot({ switchSummary: summary }, "v1");
+  const failed = page.fetchSnapshot();
+  requests[0](Promise.reject(Error("offline")));
+  await failed;
+  assert.equal(renders.at(-1).switchSummary.status, "unavailable");
+  const retry = page.fetchSnapshot();
+  requests[1]({ snapshotVersion: "v1", switchSummary: summary });
+  await retry;
+  assert.deepEqual(versions, ["v1", null]);
+  assert.deepEqual(renders.at(-1).switchSummary, summary);
+  const stale = page.fetchSnapshot();
+  page.applySnapshot({ switchSummary: { ...summary, switches: 4 } });
+  requests[2](Promise.reject(Error("stale")));
+  await stale;
+  assert.equal(renders.at(-1).switchSummary.switches, 4);
 });
 
 test("相同快照跳过渲染，列表内容变化时即使长度不变也更新", () => {

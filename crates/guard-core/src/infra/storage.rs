@@ -168,6 +168,7 @@ pub struct DashboardSnapshot {
     pub retired: Vec<RetiredCardDto>,
     pub env_checks: Vec<EnvCheckItem>,
     pub recent_logs: Vec<String>,
+    pub switch_summary: super::logger::SwitchSummary,
     pub codex_dir_display: String,
 }
 

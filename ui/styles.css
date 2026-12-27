@@ -961,6 +961,79 @@ code, .mono {
   background: var(--danger);
 }
 
+/* 统计条独立于虚拟列表，窄窗按内容区宽度换行。 */
+.switch-summary {
+  display: block;
+  container: switch-summary / inline-size;
+  font-size: 13px;
+}
+
+.switch-line, .switch-period, #switchNumbers:not([hidden]), #btnSwitchHelp {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.switch-line { min-height: 34px; flex-wrap: wrap; column-gap: 18px; }
+.switch-period { color: var(--text-placeholder); font-weight: 500; }
+.switch-summary svg {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  stroke: var(--text-info);
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.switch-stats {
+  padding-left: 18px;
+  border-left: 1px solid var(--border-strong);
+  font-variant-numeric: tabular-nums;
+}
+
+#switchNumbers:not([hidden]) { flex-wrap: wrap; column-gap: 14px; }
+#switchNumbers > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+#switchAccounts { font-size: 22px; line-height: 26px; color: var(--text-info); }
+#switchCount { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+
+#btnSwitchHelp {
+  margin-left: auto;
+  min-height: 30px;
+  gap: 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-info);
+  font-size: 12px;
+  cursor: pointer;
+}
+#btnSwitchHelp:hover { color: var(--text-primary); }
+#btnSwitchHelp:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+#btnSwitchHelp svg { width: 16px; height: 16px; stroke: currentColor; }
+#btnSwitchHelp[aria-expanded="true"] svg { transform: rotate(180deg); }
+#switchHelp {
+  margin-top: 9px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+#switchHelp strong { color: var(--text-primary); }
+#switchHelp p + p { margin-top: 6px; }
+
+@container switch-summary (max-width: 500px) {
+  .switch-line { gap: 4px 12px; }
+  .switch-stats { order: 3; flex-basis: 100%; padding: 0; border: none; }
+}
+
 /* 账号房卡柜：网格与列表双视图 */
 .accounts-container {
   overflow-anchor: none;

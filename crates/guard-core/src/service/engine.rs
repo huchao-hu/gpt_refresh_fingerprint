@@ -557,6 +557,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             SlotOwner::FreshPending | SlotOwner::FreshForced => (String::new(), String::new()),
         };
 
+        let (recent_logs, switch_summary) = self.logger.dashboard_logs();
         DashboardSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             watcher_running,
@@ -572,7 +573,8 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             accounts: storage::list_account_cards(&self.paths),
             retired: storage::list_retired_cards(&self.paths),
             env_checks: storage::inspect_environment(&self.paths),
-            recent_logs: self.logger.read_recent_lines(80),
+            recent_logs,
+            switch_summary,
             codex_dir_display: self.paths.codex_dir.display().to_string(),
         }
     }

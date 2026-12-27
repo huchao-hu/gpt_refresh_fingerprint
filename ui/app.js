@@ -209,6 +209,9 @@ function renderTab(previous) {
   }
   if (!snap || uiState.tab === "settings") return;
   if (uiState.tab === "accounts") {
+    if (!previous || !sameSnapshot(snap.switchSummary, previous.switchSummary)) {
+      renderSwitchSummary(snap.switchSummary);
+    }
     if (snap.accounts !== previous?.accounts) renderAccounts(snap.accounts);
     return;
   }
@@ -490,6 +493,22 @@ function renderCards(items, box, markup, empty) {
   activeList.update(pageItems);
 }
 
+function renderSwitchSummary(summary) {
+  // 旧版快照缺少统计时不能当作零次。搜索、翻页时也不重复播报相同的数字。
+  const ready = summary?.status === "ready" &&
+    [summary.accounts, summary.switches].every(n => Number.isSafeInteger(n) && n >= 0);
+  const notice = summary?.status === "incomplete" ? "记录不全，暂不统计" : "统计暂不可用";
+  const setText = (id, text) => {
+    const node = $(id);
+    if (node.textContent !== text) node.textContent = text;
+  };
+  setText("switchAccounts", ready ? String(summary.accounts) : "");
+  setText("switchCount", ready ? String(summary.switches) : "");
+  setText("switchNotice", ready ? "" : notice);
+  $("switchNumbers").hidden = !ready;
+  $("switchNotice").hidden = ready;
+}
+
 function renderAccounts(accounts) {
   renderCards(accounts, $("accountsContainer"), accountsMarkup, `
       <div class="empty-state">
@@ -674,6 +693,15 @@ async function fetchSnapshot(silent = true) {
         if (startedAt !== revision || !reply) return;
         const { snapshotVersion: version, ...snapshot } = reply;
         applySnapshot(snapshot, version);
+      }, err => {
+        if (startedAt !== revision) return;
+        // 失败后不能沿用旧窗口的数字。清掉版本，恢复时即使内容没变也重新取数。
+        if (uiState.snapshot) {
+          applySnapshot({ ...uiState.snapshot, switchSummary: { status: "unavailable" } });
+        } else {
+          renderSwitchSummary(null);
+        }
+        throw err;
       })
       .finally(() => { pendingFetch = null; });
   }
@@ -719,6 +747,15 @@ function bindEvents() {
   });
   $("btnToggleSidebar").addEventListener("click", () => {
     $("appShell").classList.toggle("collapsed");
+  });
+
+  $("btnSwitchHelp").addEventListener("click", ({ currentTarget: button }) => {
+    const help = $("switchHelp");
+    help.hidden = !help.hidden;
+    button.setAttribute("aria-expanded", String(!help.hidden));
+    button.querySelector("span").textContent = help.hidden ? "查看说明" : "收起说明";
+    // 收放说明会改变列表起点，容器本身的尺寸可能不变。
+    activeList?.paint();
   });
 
   // 隐私切换

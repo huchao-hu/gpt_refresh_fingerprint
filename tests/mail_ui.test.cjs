@@ -381,6 +381,73 @@ test("账号联动只认唯一的完整地址，打码不泄露地址、标签�
   view.api.close();
 });
 
+test("打码只在隐私邮箱列表及标题显示地址提示，往返切换保留选中地址", async () => {
+  const view = fixture();
+  await view.openInbox({ privacy: true });
+  assert.match(view.body(), /class="alias-name clip">Duck · 隐私邮箱</);
+  assert.match(view.body(), /class="alias-address clip">fi\*\*\*t@e\*\*\*e\.test</);
+  assert.match(view.body(), /class="address">fi\*\*\*t@e\*\*\*e\.test</);
+  assert.match(view.body(), /转发至 ••••••@••••\.•••/);
+  assert.doesNotMatch(view.body(), /开发|example\.test|ow\*\*\*r|data-mail="copy"/);
+  await view.click("alias:1");
+  assert.match(view.body(), /class="address">se\*\*\*d@e\*\*\*e\.test</);
+  view.api.context({ privacy: false });
+  await tick();
+  assert.match(view.body(), /class="alias-name clip">开发</);
+  assert.match(view.body(), /class="address">second@example\.test</);
+  assert.match(view.body(), /转发至 owner@example\.test/);
+  assert.match(view.body(), /data-mail="copy"/);
+  view.api.context({ privacy: true });
+  await tick();
+  assert.match(view.body(), /class="address">se\*\*\*d@e\*\*\*e\.test</);
+  await view.click("masters");
+  assert.doesNotMatch(view.body(), /ow\*\*\*r|example\.test|本机主邮箱/);
+  view.api.close();
+});
+
+test("窄窗打码返回栏保留服务类型，短名、复合域名和无效地址安全显示", async () => {
+  const rows = ["a@b.co", "XY@AB.co.uk", "𠮷星光@abc.com.cn", "地址异常"].map((email, i) =>
+    ({ ...aliases[0], email, id: "alias-" + i }));
+  const view = fixture({ data: { aliases: rows } });
+  view.root.clientWidth = 664;
+  await view.openInbox({ privacy: true });
+  assert.deepEqual([...view.body().matchAll(/class="alias-address clip">([^<]*)</g)].map(m => m[1]),
+    ["a***@b***.co", "X***@A***.co.uk", "𠮷星***光@a***c.com.cn", "未知邮箱"]);
+  await view.click("alias:1");
+  assert.match(view.body(), /narrow-strip.*Duck · 隐私邮箱/s);
+  assert.match(view.body(), /class="address">X\*\*\*@A\*\*\*\.co\.uk</);
+  assert.doesNotMatch(view.body(), /开发|XY@|地址异常/);
+  view.api.close();
+});
+
+test("清除筛选读取失败后开启隐私打码，隐藏失败详情并保留手动重试入口", async () => {
+  const handle = {};
+  const view = fixture({ handle });
+  await view.openInbox();
+  handle.snapshot = () => { throw Error("读取 first@example.test 失败"); };
+  await view.click("clearFilters");
+  assert.match(view.body(), /重新加载/);
+  view.api.context({ privacy: true });
+  await tick();
+  assert.match(view.body(), /重新加载/);
+  assert.doesNotMatch(view.body(), /first@example/);
+  delete handle.snapshot;
+  await view.click("reload");
+  assert.match(view.body(), /fi\*\*\*t@e\*\*\*e\.test/);
+  view.api.close();
+});
+
+test("缺失地址时切换隐私打码保留收件页面且不提供复制", async () => {
+  const view = fixture({ data: { aliases: [{ ...aliases[0], email: null }] } });
+  await view.openInbox({ privacy: true });
+  assert.match(view.body(), /未知邮箱/);
+  view.api.context({ privacy: false });
+  await tick();
+  assert.doesNotMatch(view.body(), /data-mail="copy"/);
+  assert.match(view.body(), /未知邮箱/);
+  view.api.close();
+});
+
 test("联动只保留双方唯一的地址，增量同名、移除、打码和账号变更后重新核对", async () => {
   const view = fixture({ data: { aliases: [...aliases] } });
   const first = { email: aliases[0].email.toUpperCase() };
@@ -2283,6 +2350,8 @@ test("163 直收与 Duck 共用主邮箱，打码隐藏关联", async () => {
   assert.match(view.body(), /新增 4 封，其中 GPT 相关 2 封/);
   view.api.context({ privacy: true, accounts: [netease] });
   await tick();
+  assert.match(view.body(), /class="alias-name clip">网易 163 · 主邮箱直收</);
+  assert.match(view.body(), /class="address">st\*\*\*o@1\*\*\*3\.com</);
   assert.doesNotMatch(view.body() + view.letters(), /studio@|工作室|已匹配账号|报价单/);
   view.api.close();
 });

@@ -5,6 +5,9 @@ use std::sync::Mutex;
 
 use chrono::Local;
 
+mod summary;
+pub use summary::SwitchSummary;
+
 /// 单日志文件最大体积（2MB 自动轮转）
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -82,7 +85,16 @@ pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
 }
 
 fn tail(file: &mut (impl Read + Seek), max_lines: usize) -> io::Result<Vec<String>> {
-    if max_lines == 0 {
+    tail_through(file, max_lines, None)
+}
+
+// 展示只需固定行数。汇总另需覆盖完整时间窗，按块向前扩展到边界，不把额外日志传给前端。
+fn tail_through(
+    file: &mut (impl Read + Seek),
+    min_lines: usize,
+    cutoff: Option<&str>,
+) -> io::Result<Vec<String>> {
+    if min_lines == 0 {
         return Ok(Vec::new());
     }
     let end = file.seek(SeekFrom::End(0))?;
@@ -100,14 +112,23 @@ fn tail(file: &mut (impl Read + Seek), max_lines: usize) -> io::Result<Vec<Strin
             bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default()
         };
         let text = String::from_utf8_lossy(complete);
-        let mut lines: Vec<_> = text
+        let mut lines = Vec::new();
+        let mut done = false;
+        for line in text
             .lines()
             .rev()
             .map(str::trim_end)
             .filter(|s| !s.is_empty())
-            .take(max_lines)
-            .collect();
-        if start == 0 || lines.len() == max_lines {
+        {
+            lines.push(line);
+            if lines.len() >= min_lines
+                && cutoff.map_or(true, |end| line.get(..21).is_some_and(|ts| ts <= end))
+            {
+                done = true;
+                break;
+            }
+        }
+        if start == 0 || done {
             lines.reverse();
             return Ok(lines.into_iter().map(str::to_owned).collect());
         }
