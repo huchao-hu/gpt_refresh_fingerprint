@@ -15,14 +15,12 @@
   };
   const phases = [
     ["waiting", "暂停后台任务"], ["copying", "复制应用数据"], ["verifying", "校验数据库与文件"],
-    ["switching", "重启并验证新目录"], ["cleaning", "自动删除已迁移的旧数据"],
+    ["switching", "重启 Codex Aegis"], ["activating", "验证新数据目录"], ["cleaning", "清理旧数据"],
   ];
   const boot = () => store.boot;
   const current = () => boot().unified ? boot().path : "分散存储";
   let info, showing = false, measuring = false, generation = 0, busy = false;
-  let moving = false, progress, cancelRequested = false;
-  let statusTimer;
-  let openDetailsAfterMeasure = false;
+  let progress, listening, subscribed = false, confirming = false, openDetailsAfterMeasure = false;
 
   function size(bytes) {
     const units = ["B", "KB", "MB", "GB", "TB"];
@@ -43,7 +41,7 @@
   }
   const path = value => node("p", value, "storage-path");
   const box = (...rows) => group("storage-box", ...rows);
-  const row = (...children) => group("storage-row", ...children);
+  const pathRow = (value, action) => group("storage-row storage-path-row", path(value), action);
   function item(label, detail, end = "") {
     const text = group("", node("strong", label));
     if (detail) text.append(typeof detail === "string" ? node("p", detail) : detail);
@@ -75,6 +73,29 @@
     if (!dialog.open) dialog.showModal();
     title.focus();
   }
+  function duration(ms) {
+    if (!Number.isFinite(ms) || ms < 0) return "";
+    return ms < 100 ? "不足 0.1 秒" : Math.round(ms / 100) / 10 + " 秒";
+  }
+  // 明细来自本次交接。缺少耗时或状态时不根据后续阶段推断成功。
+  function historyRows() {
+    const summary = boot().migration;
+    if (!summary?.steps?.length) return [];
+    const elapsed = duration(summary.elapsedMs);
+    const attempt = summary.attempt > 1 ? "第 " + summary.attempt + " 次启动" : "";
+    const wait = summary.retryWaitMs > 0 && duration(summary.retryWaitMs);
+    const detail = [elapsed && "含主界面启动时间", wait && "等待手动重试 " + wait].filter(Boolean).join(" · ");
+    const heading = item("本次迁移记录", detail,
+      [attempt, elapsed && "总用时 " + elapsed].filter(Boolean).join(" · "));
+    const steps = summary.steps.map(({ label, status, ms }, i) => {
+      if (i === phases.length - 1 && (status === "已完成" || status === "正在清理设置")
+          && (boot().legacyCleanup || boot().cleanupId)) status = "待清理";
+      const entry = item(label, "", [status || "未记录", duration(ms)].filter(Boolean).join(" · "));
+      if (status === "已完成") entry.lastElementChild.className = "done";
+      return entry;
+    });
+    return [group("storage-box storage-history", heading, ...steps)];
+  }
   close.onclick = () => dialog.close();
   dialog.oncancel = event => { if (close.hidden || busy) event.preventDefault(); };
 
@@ -84,9 +105,10 @@
   }
   function controls() {
     const pending = !!(boot().cleanupId || boot().legacyCleanup);
-    pickButton.disabled = !!(busy || moving || pending || boot().readonly || boot().failed);
-    detailsButton.disabled = busy || moving || !info;
-    measureButton.disabled = busy || moving;
+    const locked = busy || !!progress;
+    pickButton.disabled = !!(locked || confirming || pending || boot().readonly || boot().failed);
+    detailsButton.disabled = locked || !info;
+    measureButton.disabled = locked;
     el("storagePending").hidden = !pending;
   }
   function paintUsage() {
@@ -107,16 +129,19 @@
       bar.append(segment);
     }
   }
-  async function extraBytes() {
+  async function extraBytes(migrating = false) {
     if (boot().unified) return 0;
     const metadata = await window.BackgroundLibrary.snapshot();
     const values = store.snapshot();
-    return new Blob([JSON.stringify(values), metadata ? JSON.stringify(metadata) : ""]).size
+    // 首次迁移需要暂存两份设置和图库元数据，实际图片只复制一次。
+    const gallery = (metadata || migrating) ? JSON.stringify(metadata) : "";
+    const jsonSize = new Blob([JSON.stringify(values), gallery]).size;
+    return jsonSize * (migrating ? 2 : 1)
       + (metadata?.skins.reduce((sum, s) => sum + s.size, 0) ?? 0);
   }
   // 只在打开设置时计算占用。离开页面或取消统计后忽略旧结果。
   async function measure() {
-    if (measuring || moving || boot().failed) return;
+    if (measuring || progress || boot().failed) return;
     const request = ++generation;
     measuring = true;
     warning();
@@ -147,7 +172,7 @@
     }
   }
   async function stopMeasuring() {
-    if (!measuring || moving) return;
+    if (!measuring || progress) return;
     generation++;
     openDetailsAfterMeasure = false;
     measuring = false;
@@ -171,6 +196,7 @@
     if (!pickButton.disabled) buttons.push(main("更改位置", pick));
     sheet("存储明细", [
       item("当前存储", path(current())), box(...rows),
+      ...historyRows(),
       note("仅迁移 Codex Aegis 管理的数据。官方 Codex、Cockpit Tools 和手动另存的附件、导出文件留在原位。"),
     ], buttons);
   }
@@ -215,18 +241,18 @@
   }
 
   async function preview(selected) {
-    if (moving || busy) return;
+    if (progress || busy) return;
     busy = true;
     controls();
     sheet("检查数据位置", [path(selected.path), node("p", "正在检查目录、磁盘空间与应用数据…")], [], true);
     try {
       const result = await invoke("storage_preview", {
-        path: selected.path, subfolder: selected.nonEmpty, extraBytes: await extraBytes(),
+        path: selected.path, subfolder: selected.nonEmpty, extraBytes: await extraBytes(true),
       });
       sheet("确认迁移应用数据", [
         item("当前位置", path(current())),
         group("", node("strong", selected.nonEmpty ? "新数据目录（确认后创建）" : "新数据目录"),
-          row(path(result.path), button("更改", pick, "storage-link"))),
+          pathRow(result.path, button("更改", pick, "storage-link"))),
         box(item("空间充足", "含校验空间，预计需要 " + size(result.requiredBytes), "可用 " + size(result.freeBytes)),
           item("全部应用数据", "邮箱、账号与作废档案、设置、背景、日志和历史备份")),
         note("应用将暂停后台任务，复制并校验数据。从新目录启动成功后，应用会自动删除旧数据。核对不一致的文件将保留。", "warning"),
@@ -238,99 +264,156 @@
       controls();
     }
   }
-  function showProgress(target) {
+  function subscribe() {
+    listening ??= tauri.event.listen("storage-progress", event => updateProgress(event.payload))
+      .then(() => { subscribed = true; }, err => { listening = null; warning(String(err)); });
+  }
+  async function readProgress(operation) {
+    try {
+      const status = await invoke("storage_status");
+      if (operation === progress && !operation.handoff) updateProgress(status);
+    } catch { /* 保留已确认的进度 */ }
+  }
+  // 正常独立窗口只接收事件。页面重载、订阅不可用或窗口失联时才定时核对。
+  function followStatus(operation) {
+    if (operation !== progress || operation.handoff || operation.timer) return;
+    if (operation.nativeWindow && subscribed && !operation.resumed) return;
+    operation.timer = setTimeout(async () => {
+      await readProgress(operation);
+      operation.timer = null;
+      followStatus(operation);
+    }, 1500);
+  }
+  function showProgress(operation, nativeWindow) {
+    operation.nativeWindow = nativeWindow;
+    followStatus(operation);
+    if (nativeWindow) {
+      const instruction = "请在独立进度窗口查看当前步骤。";
+      const hint = node("p", instruction);
+      hint.setAttribute("role", "status");
+      const active = () => operation === progress && operation.nativeWindow;
+      const focus = main("显示进度窗口", async () => {
+        if (focus.disabled || !active()) return;
+        focus.disabled = true;
+        const shown = await invoke("storage_focus_window", { requestId: operation.requestId }).catch(() => false);
+        if (!shown && active()) await readProgress(operation);
+        if (active()) hint.textContent = shown ? instruction : "暂时无法显示进度窗口，请稍后重试。";
+        focus.disabled = false;
+      });
+      sheet("正在迁移应用数据", [hint], [focus], true);
+      return;
+    }
     const fill = node("span", "");
     const percent = node("strong", "");
-    const message = node("p", "正在保存应用设置…");
+    const message = node("p", "正在准备迁移…");
     message.setAttribute("role", "status");
     const rows = phases.map(([, label]) => item(label, "", "等待中"));
     const cancel = button("取消迁移", async () => {
-      if (cancelRequested || !moving || cancel.hidden) return;
-      cancelRequested = cancel.disabled = true;
+      if (operation !== progress || cancel.disabled || cancel.hidden) return;
+      cancel.disabled = true;
       message.textContent = "正在取消迁移…";
-      try { await invoke("storage_cancel"); }
+      try { await invoke("storage_cancel", { requestId: operation.requestId }); }
       catch (err) {
-        cancelRequested = cancel.disabled = false;
+        if (operation !== progress) return;
+        cancel.disabled = false;
         message.textContent = String(err);
       }
     });
     cancel.hidden = true;
     sheet("正在迁移应用数据", [
-      row(path(target), percent), group("storage-meter", fill), box(...rows), message,
+      pathRow(operation.target, percent), group("storage-meter", fill), box(...rows), message,
     ], [node("p", "切换目录期间请勿退出。"), cancel], true);
-    progress = { rows, fill, percent, message, cancel };
+    Object.assign(operation, { rows, fill, percent, message, cancel });
+  }
+  function releaseProgress() {
+    clearTimeout(progress.timer);
+    progress = null;
+    store.freeze(false);
+    controls();
   }
   function updateProgress(status) {
-    if (!moving || !progress || !status) return;
-    if (status.phase === "idle" && progress.resumed) {
-      clearTimeout(statusTimer);
-      moving = false;
-      progress = null;
-      store.freeze(false);
-      controls();
+    if (!progress || progress.preparing || !status?.phase) return;
+    if (progress.requestId && status.requestId && status.requestId !== progress.requestId) return;
+    if (status.phase === "idle") {
+      if (!progress.resumed) return;
+      releaseProgress();
       sheet("迁移已停止", [
         item("当前位置", path(current())), note("应用仍使用原位置，请重新选择要迁移的目录。", "warning"),
       ], [button("返回设置", settings), main("重新选择", pick)]);
       return;
     }
-    const index = phases.findIndex(([key]) => key === status.phase);
-    if (index < 0 || index < progress.index) return;
-    const { rows, fill, percent, message, cancel } = progress;
-    const amount = status.total > 0 ? Math.min(100, Math.floor(status.done * 100 / status.total)) : 0;
-    if (progress.index === index && status.done < progress.done && status.total === progress.total) return;
-    progress.done = status.done;
-    progress.total = status.total;
-    percent.textContent = status.total > 0 ? "当前阶段 " + amount + "%" : "";
-    fill.style.width = amount + "%";
-    if (!cancelRequested || index >= 3) message.textContent = status.message || phases[index][1];
-    cancel.hidden = !status.cancellable || index >= 3;
-    if (progress.index === index) return;
+    // 窗口失联时即使最后一次通知带的是旧计数，也先恢复页面，再使用最新的进度。
+    const fallback = progress.nativeWindow && status.nativeWindow === false;
+    const last = progress.lastStatus;
+    const same = last?.phase === status.phase;
+    let index = same ? progress.index : phases.findIndex(([key]) => key === status.phase);
+    const olderCount = same && status.done < last.done && status.total === last.total;
+    if (index < 0 || index < progress.index || olderCount) {
+      if (!fallback || !last) return;
+      status = last;
+      index = progress.index;
+    }
+    if (fallback) showProgress(progress, false);
+    else if (same && last.done === status.done && last.total === status.total
+      && last.message === status.message && last.cancellable === status.cancellable) return;
     progress.index = index;
+    progress.lastStatus = status;
+    if (progress.nativeWindow) return;
+    const { rows, fill, percent, message, cancel } = progress;
+    // 无总量的阶段保留已经完成的分段，避免重启时退回空条。
+    const counted = status.total > 0 && status.done >= 0;
+    const ratio = counted ? Math.min(1, status.done / status.total) : 0;
+    progress.fraction = Math.max(progress.fraction || 0, index + ratio);
+    fill.style.width = (progress.fraction / phases.length * 100) + "%";
+    let detail = "进行中";
+    if (counted) {
+      const amount = status.phase === "copying" ? size(status.done) + " / " + size(status.total)
+        : status.done + " / " + status.total + " 个文件";
+      detail = amount + " · " + Math.floor(ratio * 100) + "%";
+    }
+    rows[index].lastElementChild.textContent = detail;
+    const text = status.message || phases[index][1];
+    if ((!cancel.disabled || index >= 3) && message.textContent !== text) message.textContent = text;
+    cancel.hidden = !status.cancellable || index >= 3;
+    if (same && !fallback) return;
+    percent.textContent = "步骤 " + (index + 1) + " / " + phases.length;
     rows.forEach((entry, i) => {
-      entry.lastElementChild.textContent = i < index ? "已完成" : i === index ? "进行中" : "等待中";
-      entry.lastElementChild.className = i < index ? "done" : "";
+      if (i >= index) return;
+      entry.lastElementChild.textContent = "已完成";
+      entry.lastElementChild.className = "done";
     });
   }
-  // 事件用于即时进度，低频查询用于补回窗口恢复时遗漏的状态。
-  function followStatus() {
-    const operation = progress;
-    async function poll() {
-      try {
-        const status = await invoke("storage_status");
-        if (operation === progress) updateProgress(status);
-      } catch { /* 保留上一次已确认的状态，继续等待原生任务结果。 */ }
-      if (operation === progress && moving && !operation.handoff) statusTimer = setTimeout(poll, 1500);
-    }
-    statusTimer = setTimeout(poll, 1500);
-  }
   async function start(selected, preview) {
-    if (busy || moving) return;
-    moving = true;
-    cancelRequested = false;
+    if (busy || progress) return;
+    const requestId = crypto.randomUUID(), previewId = preview.previewId;
+    progress = { target: preview.path, requestId, preparing: true };
     controls();
     store.freeze(true);
-    showProgress(preview.path);
+    sheet("正在准备迁移", [node("p", "正在打开独立进度窗口…")], [], true);
+    let started = false;
     try {
+      subscribe();
+      const nativeWindow = await invoke("storage_prepare_window", { previewId, requestId });
+      progress.preparing = false;
+      showProgress(progress, !!nativeWindow);
       await store.flush();
       const background = boot().unified ? null : await window.BackgroundLibrary.snapshot(true);
-      followStatus();
-      await invoke("storage_start", {
-        previewId: preview.previewId, requestId: crypto.randomUUID(), values: store.snapshot(), background,
-      });
+      started = true;
+      await invoke("storage_start", { previewId, requestId, values: store.snapshot(), background });
       // 返回表示已交给重启流程。新实例完成验证后才会展示最后结果。
       progress.handoff = true;
+      clearTimeout(progress.timer);
       updateProgress({ phase: "switching", message: "正在切换目录并重启应用，请勿退出。" });
     } catch (err) {
-      moving = false;
-      progress = null;
-      store.freeze(false);
-      controls();
-      interrupted(err, selected, preview.path, true);
-    } finally { clearTimeout(statusTimer); }
+      // 原生端仅释放编号匹配且尚未交接的进度窗，已保存的迁移记录由启动流程恢复。
+      try { await invoke("storage_abort_window", { requestId }); } catch { /* 保留初始错误 */ }
+      releaseProgress();
+      interrupted(err, selected, preview.path, started);
+    }
   }
 
   async function pending(retry = false) {
-    if (busy || moving) return;
+    if (busy || progress) return;
     let message = boot().noticeKind === "warning" ? boot().notice : "部分旧数据暂时无法清理。下次启动会重试，期间更改过的文件将保留。";
     if (retry) {
       busy = true;
@@ -345,7 +428,14 @@
         const refreshed = await invoke("storage_bootstrap");
         boot().cleanupId = refreshed.cleanupId;
         if (!boot().cleanupId && !boot().legacyCleanup) {
-          sheet("旧数据清理完成", [note(message || "已完成核对，当前目录不受影响。", "success")], [main("完成", () => dialog.close())]);
+          // 进度窗口已经退出，保留本次各阶段耗时，仅更新已重新核对的清理结果。
+          const cleanup = boot().migration?.steps?.[phases.length - 1];
+          if (cleanup && !cleanup.status?.includes("已保留")) {
+            cleanup.status = message?.includes("已保留") ? "已保留有变化的文件" : "已完成";
+          }
+          sheet("旧数据清理完成", [
+            note(message || "已完成核对，当前目录不受影响。", "success"), ...historyRows(),
+          ], [main("完成", () => dialog.close())]);
           return;
         }
       } catch (err) { message = String(err); }
@@ -356,6 +446,7 @@
     sheet("部分旧数据待清理", [
       box(item("已启用新目录", path(current()))), note(message, "warning"),
       node("p", "已完成迁移，无需重新迁移。稍后可再次清理未完成的项目，期间更改过的文件会保留。"),
+      ...historyRows(),
     ], buttons);
   }
   el("storagePendingDetails").onclick = () => pending();
@@ -375,43 +466,109 @@
       box(item("上次使用的数据目录", path(boot().path || "无法读取路径"))),
       note(error || "应用已暂停写入，没有创建空数据库。", "warning"),
       node("p", "请重新连接磁盘后重试，或定位同一份应用数据。核对通过后才会继续启动。"),
+      ...historyRows(),
     ], [button("退出", () => invoke("storage_exit")), button("重新定位", () => relocate(true)), main("重试", () => relocate(false))], true);
   }
 
+  // 不依赖仪表盘的预加载事件。恢复页、待清理页和正常结果都必须完成绘制才能接手。
+  async function confirmVisible(id) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (document.hidden) await new Promise(resolve => document.addEventListener("visibilitychange", resolve, { once: true }));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      if (id !== boot().migration?.id) return;
+      if (!document.hidden) {
+        try { if (await invoke("storage_ui_ready", { id })) return; }
+        catch { /* 启动通信暂时不可用，重新确认当前窗口 */ }
+      }
+      if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 300));
+    }
+    if (id !== boot().migration?.id || progress) return;
+    const warningText = "进度窗口未收到启动确认。";
+    if (!dialog.open) return warning(warningText);
+    const retry = button("重新确认", () => {
+      message.remove();
+      confirmVisible(id);
+    });
+    const message = group("storage-row", note(warningText, "warning"), retry);
+    content.append(message);
+  }
+  async function refreshSummary(legacyFailed = false, legacyMs = 0) {
+    const id = boot().migration?.id;
+    try {
+      const summary = await invoke("storage_summary", { id, legacyFailed, legacyMs });
+      if (summary?.id && (!id || id === summary.id)) boot().migration = summary;
+    } catch { /* 摘要只用于展示，沿用启动时已确认的记录 */ }
+  }
   async function initialize() {
     await store.ready;
-    if (boot().recovery) return recovery(boot().notice);
+    confirming = !!boot().migration?.id;
+    if (boot().recovery) {
+      if (confirming) await refreshSummary();
+      recovery(boot().notice);
+      return;
+    }
     el("storageLayout").textContent = boot().failed ? "位置未知" : boot().unified ? "统一存储" : "分散存储";
     el("storagePath").textContent = boot().unified ? current() : "邮箱、账号档案和设置存放在不同位置，可统一迁移到一个文件夹。";
     el("storagePath").classList.toggle("mono", !!boot().unified);
     controls();
     warning();
-    if (boot().failed) return;
-    await tauri.event.listen("storage-progress", event => updateProgress(event.payload));
-    const status = await invoke("storage_status");
-    if (!moving && phases.some(([phase]) => phase === status?.phase)) {
-      // WebView 重载时只接续已存在的原生任务，无需重新提交迁移。
-      moving = true;
-      store.freeze(true);
-      controls();
-      showProgress("正在处理应用数据");
-      progress.resumed = true;
-      updateProgress(status);
-      followStatus();
+    if (boot().failed) {
+      // 启动信息读取失败时只取进度，不确认旧设置已经清理。
+      await refreshSummary(null);
+      if (boot().migration?.id) {
+        sheet("未能读取应用数据位置", [
+          note("请重启应用以核对迁移记录，无需重新复制数据。", "error"), ...historyRows(),
+        ], [back("关闭")]);
+      }
       return;
     }
+    // 普通启动无需进度订阅。旧版本未携带标记时仍核对一次任务状态。
+    if (!confirming && boot().migrationActive !== false) {
+      subscribe();
+      let status = await invoke("storage_status");
+      if (progress) return updateProgress(status);
+      if (status?.phase === "preparing" && status.requestId) {
+        // 页面重载会中断准备阶段的 JS 调用。原生仅撤销尚未开始的同一请求。
+        busy = true;
+        controls();
+        try {
+          await invoke("storage_abort_window", { requestId: status.requestId });
+          status = await invoke("storage_status");
+        } finally {
+          busy = false;
+          controls();
+        }
+      }
+      if (phases.some(([phase]) => phase === status?.phase)) {
+        progress = { target: "正在处理应用数据", requestId: status.requestId, resumed: true };
+        store.freeze(true);
+        controls();
+        showProgress(progress, !!status.nativeWindow);
+        updateProgress(status);
+        return;
+      }
+    }
+    let legacyFailed = false, legacyMs = 0;
     if (boot().legacyCleanup && !boot().readonly) {
       busy = true;
       controls();
+      const startedAt = performance.now();
       try { await store.cleanupLegacy(); }
-      catch { warning("旧版界面数据未清理，请重试。"); }
+      catch { legacyFailed = true; warning("旧版界面数据未清理，请重试。"); }
       finally { busy = false; controls(); }
+      legacyMs = Math.round(performance.now() - startedAt);
     }
-    if (boot().notice && !dialog.open) {
-      if (boot().cleanupId || boot().legacyCleanup) return pending();
+    if (confirming) await refreshSummary(legacyFailed, legacyMs);
+    const id = boot().migration?.id;
+    if (!boot().notice && !id) return;
+    if (boot().cleanupId || boot().legacyCleanup) {
+      await pending();
+    } else if (!dialog.open || id) {
       const ok = boot().noticeKind === "success";
       sheet(ok ? "迁移完成" : "应用数据位置", [
-        box(item("当前数据目录", path(current()))), note(boot().notice, ok ? "success" : "warning"),
+        box(item("当前数据目录", path(current()))),
+        ...(boot().notice ? [note(boot().notice, ok ? "success" : "warning")] : []),
+        ...historyRows(),
       ], [button("查看存储明细", () => {
         openDetailsAfterMeasure = true;
         settings();
@@ -419,5 +576,12 @@
       }), main("完成", () => dialog.close())]);
     }
   }
-  initialize().catch(err => warning(String(err)));
+  initialize().then(() => {
+    const id = boot().migration?.id;
+    if (id) return confirmVisible(id);
+  }).catch(err => warning(String(err))).finally(() => {
+    if (!confirming) return;
+    confirming = false;
+    if (!boot().recovery) controls();
+  });
 })();

@@ -304,7 +304,7 @@ fn list_dir(
     rel: &Path,
     kind: usize,
     legacy: bool,
-    out: &mut Vec<Item>,
+    visit: &mut dyn FnMut(Item),
     stop: &AtomicBool,
 ) -> R<()> {
     let dir = root.join(rel);
@@ -315,7 +315,8 @@ fn list_dir(
     for e in fs::read_dir(dir).map_err(io)? {
         check_stop(stop)?;
         let e = e.map_err(io)?;
-        let p = rel.join(e.file_name());
+        let name = e.file_name();
+        let p = rel.join(&name);
         let is_dir = e.file_type().map_err(io)?.is_dir();
         let nested = match kind {
             1 if rel.as_os_str().is_empty() => p == Path::new("account_profiles"),
@@ -324,7 +325,7 @@ fn list_dir(
             {
                 true
             }
-            1 => e.file_name() == "web_Codex" || rel.iter().any(|s| s == "web_Codex"),
+            1 => name == "web_Codex" || rel.iter().any(|s| s == "web_Codex"),
             2 => p == Path::new("images"),
             _ => false,
         };
@@ -343,14 +344,14 @@ fn list_dir(
             {
                 continue;
             }
-            list_dir(root, &p, kind, legacy, out, stop)?
+            list_dir(root, &p, kind, legacy, visit, stop)?
         } else if allowed(kind, &p) {
             check_link(&e.path())?;
             let m = e.metadata().map_err(io)?;
             if !m.is_file() {
                 return Err("数据项不是常规文件".into());
             }
-            out.push(Item {
+            visit(Item {
                 kind,
                 name: p,
                 size: m.len(),
@@ -367,10 +368,10 @@ pub(super) fn stamp(m: &fs::Metadata) -> u128 {
         .map(|v| v.as_nanos())
         .unwrap_or_default()
 }
-pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
-    let mut out = vec![];
+pub(super) fn visit_files(paths: &Paths, stop: &AtomicBool, mut visit: impl FnMut(Item)) -> R<()> {
     let legacy = paths.profiles == paths.logs;
     for (i, p) in paths.dirs().into_iter().enumerate() {
+        check_stop(stop)?;
         clean_path(p)?;
         if i == 2 && legacy {
             // 旧版界面偏好和图库由 WebView 导出，漫游目录只归属关闭行为这一项。
@@ -381,7 +382,7 @@ pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
                 if !m.is_file() {
                     return Err("关闭行为配置项不是文件".into());
                 }
-                out.push(Item {
+                visit(Item {
                     kind: i,
                     name: PathBuf::from("close-behavior.json"),
                     size: m.len(),
@@ -390,8 +391,34 @@ pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
             }
             continue;
         }
-        list_dir(p, Path::new(""), i, legacy, &mut out, stop)?;
+        list_dir(p, Path::new(""), i, legacy, &mut visit, stop)?;
     }
+    Ok(())
+}
+
+// 预览只需要容量和邮箱库名称。长时间停留在确认页时不保留整份档案目录树。
+#[derive(Default)]
+pub(super) struct Scan {
+    pub count: usize,
+    pub bytes: u64,
+    pub mail: Vec<PathBuf>,
+}
+
+pub(super) fn scan(paths: &Paths, stop: &AtomicBool) -> R<Scan> {
+    let mut stats = Scan::default();
+    visit_files(paths, stop, |item| {
+        stats.count += 1;
+        stats.bytes = stats.bytes.saturating_add(item.size);
+        if item.kind == 0 {
+            stats.mail.push(item.name);
+        }
+    })?;
+    Ok(stats)
+}
+
+pub(super) fn enumerate(paths: &Paths, stop: &AtomicBool) -> R<Vec<Item>> {
+    let mut out = Vec::new();
+    visit_files(paths, stop, |item| out.push(item))?;
     out.sort_unstable_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
     Ok(out)
 }

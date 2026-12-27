@@ -1,6 +1,7 @@
 //! 启动时先选择且只选择一份数据。迁移过程中旧位置保持有效，
 //! 只有新进程验证通过并持久化 active 后，才允许清理上一份。
 mod commands;
+mod handoff;
 mod paths;
 mod prefs;
 #[cfg(test)]
@@ -10,6 +11,8 @@ mod transfer;
 use super::AppRuntimeState;
 pub(crate) use commands::*;
 use fs2::FileExt;
+pub(crate) use handoff::{handoff_active, run_progress_window};
+use handoff::{Cleanup, Link, Phase};
 use paths::*;
 pub(crate) use prefs::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -74,11 +77,14 @@ fn load<T: DeserializeOwned>(path: &Path) -> R<T> {
     serde_json::from_reader(reader).map_err(|_| "应用数据记录损坏，请检查存储目录".into())
 }
 fn atomic(path: &Path, bytes: &[u8]) -> R<()> {
+    atomic_write(path, |file| file.write_all(bytes).map_err(io))
+}
+fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> R<()>) -> R<()> {
     let parent = path.parent().ok_or("文件路径无效")?;
     clean_path(path)?;
     fs::create_dir_all(parent).map_err(io)?;
     let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(io)?;
-    tmp.write_all(bytes).map_err(io)?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().sync_all().map_err(io)?;
     tmp.persist(path).map_err(|e| io(e.error))?;
     Ok(())
@@ -115,12 +121,18 @@ impl Access {
         Ok(Self(f))
     }
     fn exclusive(&self) -> R<()> {
+        self.try_exclusive()?
+            .then_some(())
+            .ok_or_else(|| BUSY.into())
+    }
+    // Ok(false) 表示独占失败但共享锁已经恢复，只有这个分支可以安全地继续使用。
+    fn try_exclusive(&self) -> R<bool> {
         FileExt::unlock(&self.0).map_err(io)?;
         if FileExt::try_lock_exclusive(&self.0).is_ok() {
-            return Ok(());
+            return Ok(true);
         }
         FileExt::lock_shared(&self.0).map_err(io)?;
-        Err(BUSY.into())
+        Ok(false)
     }
     fn downgrade(&self) -> R<()> {
         FileExt::unlock(&self.0).map_err(io)?;
@@ -221,7 +233,7 @@ impl Home {
         }
         Ok(())
     }
-    fn activate(&self, rec: &mut Record) -> R<(String, bool)> {
+    fn activate(&self, rec: &mut Record, progress: impl FnMut(u64, u64)) -> R<(String, bool)> {
         let Some(op) = rec.pending.clone() else {
             return Ok((String::new(), true));
         };
@@ -229,7 +241,7 @@ impl Home {
             return Err("迁移位置记录不一致".into());
         }
         let valid = if op.ready {
-            verify_target(self, &op)
+            verify_target(self, &op, progress)
         } else {
             Err("复制未完成".to_string())
         };
@@ -260,7 +272,7 @@ struct Preview {
     pick: PathBuf,
     directory_id: String,
     sub: bool,
-    files: Vec<Item>,
+    scan: Scan,
     uploads: Option<tempfile::TempDir>,
 }
 #[derive(Default)]
@@ -271,6 +283,9 @@ struct Session {
     progress: Value,
     notice: String,
     success: bool,
+    // 原进程和接手进程先后占用同一进度通道。普通启动不创建窗口和线程。
+    link: Option<Link>,
+    preparing: Option<String>,
 }
 pub(crate) struct Storage {
     pub paths: Paths,
@@ -285,9 +300,16 @@ pub(crate) struct Storage {
     root: Option<Location>,
     session: Mutex<Session>,
     stop: AtomicBool,
+    measure_stop: AtomicBool,
     pub flush: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
 }
 impl Storage {
+    pub(crate) fn resuming(&self) -> bool {
+        self.session()
+            .link
+            .as_ref()
+            .is_some_and(|l| l.request.is_empty())
+    }
     pub fn begin(primary: bool) -> R<Self> {
         Self::open(Home::system()?, primary)
     }
@@ -314,6 +336,13 @@ impl Storage {
             }
         };
         let mut session = Session::default();
+        if primary {
+            session.link = Link::resume(&home, &rec);
+            if let Some(link) = &mut session.link {
+                link.step(Phase::Activating, 0, 0)
+            }
+        }
+        let mut status = Cleanup::Unneeded;
         let mut watcher = true;
         let mut recovery = false;
         if rec.pending.is_some() {
@@ -321,7 +350,11 @@ impl Storage {
                 return Err(BUSY.into());
             }
             access.exclusive()?;
-            let (message, enabled) = home.activate(&mut rec)?;
+            let (message, enabled) = home.activate(&mut rec, |done, total| {
+                if let Some(link) = &mut session.link {
+                    link.step(Phase::Activating, done, total)
+                }
+            })?;
             watcher = enabled;
             session.success = rec.cleanup.is_some();
             session.notice = message;
@@ -336,26 +369,56 @@ impl Storage {
                 session.notice = format!("无法访问数据目录。{e}");
                 recovery = true;
             } else if primary && rec.cleanup.is_some() {
-                let result = access.exclusive().and_then(|_| {
-                    let res = cleanup(&home, &mut rec);
+                if let Some(link) = &mut session.link {
+                    link.step(Phase::Cleaning, 0, 0)
+                }
+                let result = if access.try_exclusive()? {
+                    let res = cleanup_progress(&home, &mut rec, |done, total| {
+                        if let Some(link) = &mut session.link {
+                            link.step(Phase::Cleaning, done, total)
+                        }
+                    });
                     access.downgrade()?;
                     res
-                });
+                } else {
+                    Err(BUSY.into())
+                };
                 match result {
                     Ok(0) => {
+                        status = Cleanup::Done;
                         session.success = true;
                         session.notice.push_str("已自动删除本次迁移的旧数据。")
                     }
                     Ok(n) => {
+                        status = Cleanup::Kept(n as u64);
                         session.success = false;
                         session.notice = format!("迁移成功。因源文件或目标文件变更，已保留 {n} 个旧文件，不会再自动删除。")
                     }
                     Err(e) => {
+                        status = Cleanup::Pending;
                         session.success = false;
                         session.notice = format!("迁移成功，部分旧数据待清理。{e}")
                     }
                 }
             }
+        }
+        if let Some(link) = &mut session.link {
+            let phase = if recovery {
+                Phase::Recovery
+            } else if !rec.active.as_ref().is_some_and(|loc| link.matches(&loc.id)) {
+                Phase::Reverted
+            } else {
+                if session.notice.is_empty() {
+                    session.success = true;
+                    session.notice = "已从新位置重新打开，迁移记录已核对。".into();
+                }
+                if rec.legacy_cleanup {
+                    Phase::Legacy
+                } else {
+                    Phase::Opening
+                }
+            };
+            link.finish(phase, status);
         }
         Ok(Self {
             paths: home.layout(rec.active.as_ref()),
@@ -370,6 +433,7 @@ impl Storage {
             exiting: AtomicBool::new(false),
             gate: RwLock::new(()),
             stop: AtomicBool::new(false),
+            measure_stop: AtomicBool::new(false),
             flush: Mutex::new(None),
         })
     }
@@ -409,12 +473,34 @@ impl Storage {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn progress(&self, app: &AppHandle, phase: &str, done: u64, total: u64, message: &str) {
+        let mut ss = self.session();
+        let step = match phase {
+            "waiting" => Some(Phase::Waiting),
+            "copying" => Some(Phase::Copying),
+            "settings" => Some(Phase::Settings),
+            "verifying" => Some(Phase::Verifying),
+            "switching" => Some(Phase::Switching),
+            _ => None,
+        };
+        if let (Some(link), Some(step)) = (&mut ss.link, step) {
+            link.step(step, done, total)
+        }
         let event = json!({
-            "phase": phase, "done": done, "total": total, "message":message,
-            "cancellable": matches!(phase,"waiting"|"copying"|"verifying")
+            "phase": if phase=="settings"{"copying"}else{phase}, "done": done, "total": total, "message":message,
+            "cancellable": step.is_some_and(Phase::cancellable),
+            "requestId":ss.request,
+            "nativeWindow":ss.link.as_ref().is_some_and(|l|l.connected)
         });
-        self.session().progress = event.clone();
-        let _ = app.emit_to("main", "storage-progress", event);
+        // 独立窗口负责刷新计数。原窗口仅接收阶段变化和失联通知，可随时查询最新进度。
+        let notify = event["nativeWindow"] != true
+            || event["phase"] != ss.progress["phase"]
+            || event["message"] != ss.progress["message"];
+        ss.progress = event;
+        let event = notify.then(|| ss.progress.clone());
+        drop(ss);
+        if let Some(event) = event {
+            let _ = app.emit_to("main", "storage-progress", event);
+        }
     }
 }
 impl AppRuntimeState {

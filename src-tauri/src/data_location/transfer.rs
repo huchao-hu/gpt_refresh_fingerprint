@@ -31,7 +31,7 @@ fn covers(files: &Inventory) -> R<()> {
 }
 
 #[cfg(windows)]
-fn identity(f: &File) -> R<String> {
+fn identity_and_len(f: &File) -> R<(String, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -43,16 +43,20 @@ fn identity(f: &File) -> R<String> {
     }
     // SAFETY: GetFileInformationByHandle 成功后填充了输出结构。
     let i = unsafe { i.assume_init() };
-    Ok(format!(
+    let id = format!(
         "{}:{}:{}",
         i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow
+    );
+    Ok((
+        id,
+        (u64::from(i.nFileSizeHigh) << 32) | u64::from(i.nFileSizeLow),
     ))
 }
 #[cfg(not(windows))]
-fn identity(f: &File) -> R<String> {
+fn identity_and_len(f: &File) -> R<(String, u64)> {
     use std::os::unix::fs::MetadataExt;
     let i = f.metadata().map_err(io)?;
-    Ok(format!("{}:{}", i.dev(), i.ino()))
+    Ok((format!("{}:{}", i.dev(), i.ino()), i.len()))
 }
 
 pub(super) fn directory_id(path: &Path) -> R<String> {
@@ -64,7 +68,7 @@ pub(super) fn directory_id(path: &Path) -> R<String> {
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
         options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
     }
-    identity(&options.open(path).map_err(io)?)
+    identity_and_len(&options.open(path).map_err(io)?).map(|(id, _)| id)
 }
 
 fn read_file(
@@ -75,8 +79,11 @@ fn read_file(
 ) -> R<(String, String)> {
     clean_path(file)?;
     let mut input = File::open(file).map_err(io)?;
-    let id = identity(&input)?;
-    let mut buf = vec![0; 256 * 1024];
+    let (id, length) = identity_and_len(&input)?;
+    // 档案和设置多为小文件，无需每次校验都申请 256 KiB。长度仅用于选择缓冲区，
+    // 读取仍持续到 EOF，文件内容变化交由后面的清单核对。
+    let size = length.clamp(4096, 128 * 1024);
+    let mut buf = vec![0; size as usize];
     let mut hash = Sha256::new();
     loop {
         check_stop(stop)?;
@@ -127,13 +134,12 @@ fn database_quiet(dir: &Path) -> R<()> {
     }
     Ok(())
 }
-pub(super) fn budget(files: &[Item], extra: u64, source: &Paths) -> R<u64> {
-    let bytes = files
-        .iter()
-        .fold(extra.saturating_add(2 * 1024 * 1024), |n, f| {
-            n.saturating_add(f.size).saturating_add(4096)
-        });
-    Ok(bytes.saturating_add(wal_size(source)?))
+pub(super) fn budget(bytes: u64, count: usize, extra: u64, source: &Paths) -> R<u64> {
+    Ok(bytes
+        .saturating_add(extra)
+        .saturating_add(2 * 1024 * 1024)
+        .saturating_add((count as u64).saturating_mul(4096))
+        .saturating_add(wal_size(source)?))
 }
 pub(super) fn wal_size(paths: &Paths) -> R<u64> {
     let wal = paths.mail.join("mail.sqlite3-wal");
@@ -147,18 +153,82 @@ pub(super) fn wal_size(paths: &Paths) -> R<u64> {
 pub(super) fn available(p: &Path) -> R<u64> {
     fs2::available_space(p).map_err(io)
 }
-pub(super) fn put_file(
+pub(super) fn copy_file(
     src: &Path,
     dst: &Path,
     stop: &AtomicBool,
     progress: impl FnMut(u64),
+    flush: &mut dyn FnMut(File) -> R<()>,
 ) -> R<(String, String)> {
     clean_path(dst)?;
     fs::create_dir_all(dst.parent().ok_or("缺少目标目录")?).map_err(io)?;
     let mut out = File::create_new(dst).map_err(io)?;
     let result = read_file(src, Some(&mut out), stop, progress)?;
-    out.sync_all().map_err(io)?;
+    flush(out)?;
     Ok(result)
+}
+
+// 只并行等待普通文件落盘。读取、复制、散列和 SQLite 备份仍然串行。
+// 每个工作线程至多在处理一个文件并排队一个句柄；不复制文件内容到队列。
+fn with_flushes(count: usize, copy: impl FnOnce(&mut dyn FnMut(File) -> R<()>) -> R<()>) -> R<()> {
+    if count < 8 {
+        return copy(&mut |file| file.sync_all().map_err(io));
+    }
+    std::thread::scope(|scope| {
+        let mut workers = Vec::with_capacity(3);
+        for _ in 0..3 {
+            let (send, recv) = std::sync::mpsc::sync_channel::<File>(1);
+            let Ok(handle) = std::thread::Builder::new()
+                .name("migration-flush".into())
+                .spawn_scoped(scope, move || -> R<()> {
+                    for file in recv {
+                        file.sync_all().map_err(io)?;
+                    }
+                    Ok(())
+                })
+            else {
+                break;
+            };
+            workers.push((send, handle));
+        }
+        let mut i = 0;
+        let result = copy(&mut |file| {
+            if workers.is_empty() {
+                return file.sync_all().map_err(io);
+            }
+            let tx = &workers[i].0;
+            i = (i + 1) % workers.len();
+            tx.send(file).map_err(|_| "写入目标文件失败".into())
+        });
+        // 取消和出错也要等待所有句柄关闭，才允许验证、发布或清除暂存区。
+        let mut synced = Ok(());
+        for (sender, worker) in workers {
+            drop(sender);
+            let done = worker
+                .join()
+                .unwrap_or_else(|_| Err("数据写入线程异常".into()));
+            synced = synced.and(done);
+        }
+        synced.and(result)
+    })
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn flush_error_is_reported_before_the_stage_can_be_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("read-only-handle");
+    fs::write(&path, b"test").unwrap();
+    for count in [1, 32] {
+        let result = with_flushes(count, |send| {
+            for _ in 0..count {
+                // Windows 禁止在只读句柄上执行 FlushFileBuffers。
+                send(File::open(&path).unwrap())?;
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+    }
 }
 
 pub(super) struct Job<'a> {
@@ -169,8 +239,86 @@ pub(super) struct Job<'a> {
     pub background: Value,
     pub watcher: bool,
 }
+impl Transfer {
+    fn prepare_stage(&self) -> R<Paths> {
+        if self.created {
+            fs::create_dir(&self.to.root).map_err(io)?
+        }
+        clean_path(&self.to.root)?;
+        if !empty(&self.to.root)? {
+            return Err("目标目录已有其他文件".into());
+        }
+        let stage = self.stage();
+        fs::create_dir(&stage).map_err(io)?;
+        let dst = Paths::unified(&stage);
+        store(&stage.join(".owner"), &self.to.id)?;
+        for dir in dst.dirs() {
+            fs::create_dir(dir).map_err(io)?
+        }
+        Ok(dst)
+    }
+
+    fn publish(&self, stage: &Path) -> R<()> {
+        for name in BUCKETS.into_iter().chain([MARK]) {
+            let dest = self.to.root.join(name);
+            clean_path(&dest)?;
+            if exists(&dest)? {
+                return Err("目标位置已被占用，请重试".into());
+            }
+            fs::rename(stage.join(name), dest).map_err(io)?;
+        }
+        fs::remove_file(stage.join(".owner")).map_err(io)?;
+        fs::remove_dir(stage).map_err(io)
+    }
+}
+
+impl Inventory {
+    // 在发布前重新读取目标，复核源文件没有变化，并持久化清单。
+    fn verify_and_save(
+        mut self,
+        source: &Paths,
+        dst: &Paths,
+        manifest: &Path,
+        stop: &AtomicBool,
+        progress: &mut impl FnMut(&str, u64, u64),
+    ) -> R<(String, u64)> {
+        let mut tick = Instant::now();
+        let generated = enumerate(dst, stop)?;
+        let count = generated.len() as u64;
+        self.destination.reserve_exact(generated.len());
+        progress("verifying", 0, count);
+        for (index, item) in generated.into_iter().enumerate() {
+            let (identity, hash) = digest(&dst.file(&item)?, stop)?;
+            self.destination.push(Entry {
+                item,
+                identity,
+                hash,
+            });
+            if tick.elapsed() >= Duration::from_millis(100) {
+                progress("verifying", index as u64 + 1, count);
+                tick = Instant::now()
+            }
+        }
+        covers(&self)?;
+        if enumerate(source, stop)?
+            .iter()
+            .ne(self.source.iter().map(|s| &s.item))
+        {
+            return Err("复制期间原目录内容发生变化，请重试".into());
+        }
+        // 大清单直接分块写到临时文件，避免再构造一份与清单等大的 JSON 字节数组。
+        atomic_write(manifest, |file| {
+            let mut writer = std::io::BufWriter::new(file);
+            serde_json::to_writer(&mut writer, &self).map_err(|_| "无法保存迁移清单")?;
+            writer.flush().map_err(io)
+        })?;
+        drop(self);
+        Ok((digest(manifest, stop)?.1, count))
+    }
+}
+
 impl Job<'_> {
-    pub fn perform(&self, mut progress: impl FnMut(&str, u64, u64)) -> R<()> {
+    pub fn perform(self, mut progress: impl FnMut(&str, u64, u64)) -> R<()> {
         let s = self.storage;
         let stop = &s.stop;
         let home = &s.home;
@@ -196,20 +344,21 @@ impl Job<'_> {
             .map_err(|_| "设置无效")?
             .len() as u64
             * 2;
-        if let Some(temp) = &pv.uploads {
-            for file in fs::read_dir(temp.path()).map_err(io)? {
-                extra += file.map_err(io)?.metadata().map_err(io)?.len()
-            }
+        if s.root.is_none() {
+            extra = extra.saturating_add(prefs::background_bytes(
+                &self.background,
+                pv.uploads.as_ref(),
+            )?);
         }
-        let required = budget(&files, extra, &s.paths)?;
+        let total = files.iter().fold(0u64, |n, f| n.saturating_add(f.size));
+        let required = budget(total, files.len(), extra, &s.paths)?;
         if available(&pv.pick)? < required {
             return Err("目标磁盘空间不足，请释放空间后重试".into());
         }
-        if pv.files.iter().any(|i| {
-            i.kind == 0
-                && files
-                    .binary_search_by(|f| (f.kind, &f.name).cmp(&(i.kind, &i.name)))
-                    .is_err()
+        if pv.scan.mail.iter().any(|name| {
+            files
+                .binary_search_by(|f| (f.kind, &f.name).cmp(&(0, name)))
+                .is_err()
         }) {
             return Err("原邮箱库或备份已变化，请重新检查".into());
         }
@@ -217,7 +366,8 @@ impl Job<'_> {
             from: s.root.clone(),
             to: Location {
                 root: target,
-                id: mail_core::id(),
+                // 预览标识由后端生成且只能消费一次，跨进程重启后用它核对同一份副本。
+                id: pv.id.clone(),
             },
             ready: false,
             created: pv.sub,
@@ -227,117 +377,25 @@ impl Job<'_> {
         rec.pending = Some(op.clone());
         home.save(&rec)?;
         let copy = (|| {
-            if op.created {
-                fs::create_dir(&op.to.root).map_err(io)?
-            }
-            clean_path(&op.to.root)?;
-            if !empty(&op.to.root)? {
-                return Err("目标目录已有其他文件".into());
-            }
+            let dst = op.prepare_stage()?;
             let stage = op.stage();
-            fs::create_dir(&stage).map_err(io)?;
-            let dst = Paths::unified(&stage);
-            store(&stage.join(".owner"), &op.to.id)?;
-            for dir in dst.dirs() {
-                fs::create_dir(dir).map_err(io)?
-            }
-            let mut total = files.iter().map(|v| v.size).sum::<u64>();
-            let mut bytes = 0;
-            let mut tick = Instant::now();
-            let mut result = Inventory::default();
-            let mut db = false;
-            progress("copying", 0, total);
-            for item in files {
-                check_stop(stop)?;
-                let src = s.paths.file(&item)?;
-                let to = dst.file(&item)?;
-                let mut item = item;
-                let (identity, hash) = if is_database(&item) {
-                    db = true;
-                    let mut copied = 0;
-                    self.mail.snapshot(&s.paths.mail, &to, stop, |done, size| {
-                        copied = size;
-                        if tick.elapsed() >= Duration::from_millis(100) {
-                            progress("copying", bytes + done, total - item.size + size);
-                            tick = Instant::now();
-                        }
-                    })?;
-                    File::options()
-                        .write(true)
-                        .open(&to)
-                        .map_err(io)?
-                        .sync_all()
-                        .map_err(io)?;
-                    total = total - item.size + copied;
-                    bytes += copied;
-                    database_quiet(&s.paths.mail)?;
-                    let m = src.metadata().map_err(io)?;
-                    item.size = m.len();
-                    item.modified = stamp(&m);
-                    digest(&src, stop)?
-                } else {
-                    put_file(&src, &to, stop, |n| {
-                        bytes += n;
-                        if tick.elapsed() >= Duration::from_millis(100) {
-                            progress("copying", bytes, total);
-                            tick = Instant::now();
-                        }
-                    })?
-                };
-                result.source.push(Entry {
-                    item,
-                    identity,
-                    hash,
-                });
-            }
-            progress("copying", total, total);
-            if s.root.is_none() {
-                prefs::import(
-                    &dst,
-                    &self.values,
-                    &self.background,
-                    pv.uploads.as_ref(),
-                    stop,
-                )?
-            } else {
-                store(&dst.settings.join(PREFS), &self.values)?;
-            }
-            prefs::verify(&dst)?;
-            let generated = enumerate(&dst, stop)?;
-            progress("verifying", 0, generated.len() as u64);
-            for (index, item) in generated.iter().enumerate() {
-                let (identity, hash) = digest(&dst.file(item)?, stop)?;
-                result.destination.push(Entry {
-                    item: item.clone(),
-                    identity,
-                    hash,
-                });
-                if tick.elapsed() >= Duration::from_millis(100) {
-                    progress("verifying", index as u64 + 1, generated.len() as u64);
-                    tick = Instant::now()
-                }
-            }
-            covers(&result)?;
-            if enumerate(&s.paths, stop)?
-                .iter()
-                .ne(result.source.iter().map(|s| &s.item))
-            {
-                return Err("复制期间原目录内容发生变化，请重试".into());
-            }
-            store(&op.file(home), &result)?;
-            op.digest = digest(&op.file(home), stop)?.1;
+            let inventory = self.copy_files(files, total, &dst, &mut progress)?;
+            let has_mail = inventory.source.iter().any(|e| is_database(&e.item));
+            let (hash, count) =
+                inventory.verify_and_save(&s.paths, &dst, &op.file(home), stop, &mut progress)?;
+            op.digest = hash;
             store(
                 &stage.join(MARK),
                 &Marker {
                     version: 1,
                     id: op.to.id.clone(),
-                    mail: db,
+                    mail: has_mail,
                     profiles: true,
                 },
             )?;
             rec.pending = Some(op.clone());
             home.save(&rec)?;
-            progress("verifying", generated.len() as u64, generated.len() as u64);
+            progress("verifying", count, count);
             check_stop(stop)?;
             if directory_id(&pv.pick)? != pv.directory_id
                 || fs::read_dir(&op.to.root)
@@ -349,16 +407,7 @@ impl Job<'_> {
             progress("switching", 0, 0);
             // 与取消命令共享进度状态锁，防止最后一条已被确认的取消请求被遗漏。
             check_stop(stop)?;
-            for name in BUCKETS.into_iter().chain([MARK]) {
-                let dest = op.to.root.join(name);
-                clean_path(&dest)?;
-                if exists(&dest)? {
-                    return Err("目标位置已被占用，请重试".into());
-                }
-                fs::rename(stage.join(name), dest).map_err(io)?;
-            }
-            fs::remove_file(stage.join(".owner")).map_err(io)?;
-            fs::remove_dir(stage).map_err(io)?;
+            op.publish(&stage)?;
             op.ready = true;
             rec.pending = Some(op.clone());
             home.save(&rec)
@@ -370,6 +419,91 @@ impl Job<'_> {
         }
         copy
     }
+
+    fn copy_files(
+        &self,
+        files: Vec<Item>,
+        mut total: u64,
+        dst: &Paths,
+        progress: &mut impl FnMut(&str, u64, u64),
+    ) -> R<Inventory> {
+        let s = self.storage;
+        let stop = &s.stop;
+        let mut bytes = 0;
+        let mut tick = Instant::now();
+        let mut result = Inventory {
+            source: Vec::with_capacity(files.len()),
+            destination: Vec::new(),
+        };
+        progress("copying", 0, total);
+        let first_move = s.root.is_none();
+        // 首次迁移还会生成偏好、图库及它们的旧版备份，复用同一批落盘线程。
+        with_flushes(files.len() + if first_move { 4 } else { 0 }, |flush| {
+            for item in files {
+                check_stop(stop)?;
+                let src = s.paths.file(&item)?;
+                let to = dst.file(&item)?;
+                let mut item = item;
+                let (identity, hash) = if is_database(&item) {
+                    let mut copied = 0;
+                    // mail_core::migration::snapshot 在完成数据库校验后已对目标执行
+                    // sync_all，后续只归并源库 WAL。此处无需重开并再次刷写同一文件。
+                    self.mail.snapshot(&s.paths.mail, &to, stop, |done, size| {
+                        copied = size;
+                        if tick.elapsed() >= Duration::from_millis(100) {
+                            progress("copying", bytes + done, total - item.size + size);
+                            tick = Instant::now();
+                        }
+                    })?;
+                    total = total - item.size + copied;
+                    bytes += copied;
+                    database_quiet(&s.paths.mail)?;
+                    let m = src.metadata().map_err(io)?;
+                    item.size = m.len();
+                    item.modified = stamp(&m);
+                    digest(&src, stop)?
+                } else {
+                    copy_file(
+                        &src,
+                        &to,
+                        stop,
+                        |n| {
+                            bytes += n;
+                            if tick.elapsed() >= Duration::from_millis(100) {
+                                progress("copying", bytes, total);
+                                tick = Instant::now();
+                            }
+                        },
+                        flush,
+                    )?
+                };
+                result.source.push(Entry {
+                    item,
+                    identity,
+                    hash,
+                });
+            }
+            check_stop(stop)?;
+            progress("settings", total, total);
+            if first_move {
+                prefs::import(
+                    dst,
+                    &self.values,
+                    &self.background,
+                    self.preview.uploads.as_ref(),
+                    stop,
+                    flush,
+                )?;
+            }
+            Ok(())
+        })?;
+        check_stop(stop)?;
+        if !first_move {
+            store(&dst.settings.join(PREFS), &self.values)?;
+        }
+        prefs::verify(dst)?;
+        Ok(result)
+    }
 }
 
 fn unchanged(path: &Path, e: &Entry) -> bool {
@@ -379,16 +513,29 @@ fn unchanged(path: &Path, e: &Entry) -> bool {
         && digest(path, &AtomicBool::new(false))
             .is_ok_and(|(id, h)| id == e.identity && h == e.hash)
 }
-pub(super) fn verify_target(home: &Home, op: &Transfer) -> R<()> {
+pub(super) fn verify_target(
+    home: &Home,
+    op: &Transfer,
+    mut progress: impl FnMut(u64, u64),
+) -> R<()> {
     let marker = home.check(&op.to)?;
     let dst = Paths::unified(&op.to.root);
     let inventory = op.inventory(home)?;
     covers(&inventory)?;
-    for entry in &inventory.destination {
+    let total = inventory.destination.len() as u64;
+    let mut tick = Instant::now();
+    progress(0, total);
+    for (index, entry) in inventory.destination.iter().enumerate() {
         if !unchanged(&dst.file(&entry.item)?, entry) {
             return Err("新目录文件缺失或内容已变化".into());
         }
+        if tick.elapsed() >= Duration::from_millis(100) {
+            progress(index as u64 + 1, total);
+            tick = Instant::now();
+        }
     }
+    drop(inventory);
+    progress(total, total);
     for dir in dst.dirs() {
         tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     }
@@ -466,6 +613,13 @@ pub(super) fn discard(home: &Home, op: &Transfer) {
     let _ = fs::remove_file(op.file(home));
 }
 pub(super) fn cleanup(home: &Home, rec: &mut Record) -> R<usize> {
+    cleanup_progress(home, rec, |_, _| {})
+}
+pub(super) fn cleanup_progress(
+    home: &Home,
+    rec: &mut Record,
+    mut progress: impl FnMut(u64, u64),
+) -> R<usize> {
     let Some(op) = rec.cleanup.as_ref() else {
         return Ok(0);
     };
@@ -490,7 +644,10 @@ pub(super) fn cleanup(home: &Home, rec: &mut Record) -> R<usize> {
     let stop = AtomicBool::new(false);
     let mut remaining = 0;
     let mut changed = 0;
-    for e in items.source {
+    let total = items.source.len() as u64;
+    let mut tick = Instant::now();
+    progress(0, total);
+    for (index, e) in items.source.into_iter().enumerate() {
         let p = old.file(&e.item)?;
         let mut delete = || -> R<()> {
             clean_path(&p)?;
@@ -541,6 +698,10 @@ pub(super) fn cleanup(home: &Home, rec: &mut Record) -> R<usize> {
         };
         if delete().is_err() {
             remaining += 1
+        }
+        if tick.elapsed() >= Duration::from_millis(100) || index as u64 + 1 == total {
+            progress(index as u64 + 1, total);
+            tick = Instant::now();
         }
     }
     if remaining > 0 {

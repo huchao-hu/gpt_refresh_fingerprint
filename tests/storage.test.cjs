@@ -100,6 +100,7 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
   const handlers = {
     storage_bootstrap: () => copy(boot),
     storage_status: () => ({ phase: "idle" }),
+    storage_ui_ready: () => true,
     storage_background: () => null,
     storage_image_read: args => bytes(args.id),
     storage_pick: () => ({ path: "D:\\数据 文件", nonEmpty: false }),
@@ -114,7 +115,7 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
       calls.push({ name, args, options });
       return handlers[name]?.(args, options);
     } },
-    event: { async listen(name, fn) { events[name] = fn; } },
+    event: { async listen(name, fn) { events[name] = fn; }, async emit() {} },
   };
   const window = { __TAURI__: api, addEventListener() {} };
   const document = {
@@ -124,8 +125,8 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
     documentElement: { classList: { toggle() {} } },
   };
   const ctx = vm.createContext({
-    window, document, localStorage, indexedDB, Blob, URL, Uint8Array, crypto: { randomUUID }, Option: class {},
-    setTimeout, clearTimeout, setInterval() {}, clearInterval() {}, requestAnimationFrame() {},
+    window, document, localStorage, indexedDB, Blob, URL, Uint8Array, performance, crypto: { randomUUID }, Option: class {},
+    setTimeout, clearTimeout, setInterval() {}, clearInterval() {}, requestAnimationFrame: queueMicrotask,
   });
   for (const name of scripts) vm.runInContext(source(name + ".js"), ctx, { filename: name + ".js" });
   const names = () => calls.map(call => call.name);
@@ -136,6 +137,22 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
   };
   return { local, indexedDB, ctx, window, document, calls, names, button, handlers, events,
     ui: controls, store: window.AppPreferences };
+}
+
+// 手动推进进度查询，覆盖断连及过时回调，不让测试依赖实际的 1.5 秒延时。
+function progressClock(f) {
+  const pending = new Set();
+  f.ctx.setTimeout = fn => { pending.add(fn); return fn; };
+  f.ctx.clearTimeout = fn => pending.delete(fn);
+  return {
+    get count() { return pending.size; },
+    next() {
+      assert.equal(pending.size, 1);
+      const [fn] = pending;
+      pending.delete(fn);
+      return fn();
+    },
+  };
 }
 
 test("旧布局只带入九个键，便携版也保留更新项。取消选择不改变界面，非空目录需额外确认", async () => {
@@ -198,6 +215,10 @@ test("迁移前保存最后一次防抖参数，背景图片按顺序逐张传�
   assert.equal(args.background.selected, "second");
   assert.equal(args.background.skins[0].image, undefined);
   assert.equal(args.background.skins[0].type, "image/webp");
+  const preview = f.calls.find(call => call.name === "storage_preview").args;
+  const metadata = new Blob([JSON.stringify(args.values), JSON.stringify(args.background)]).size;
+  const images = writes.reduce((sum, entry) => sum + entry.args.byteLength, 0);
+  assert.equal(preview.extraBytes, metadata * 2 + images);
 });
 
 test("快速重复确认只发一个任务，进度只更新值，取消后恢复保存能力", async () => {
@@ -217,12 +238,15 @@ test("快速重复确认只发一个任务，进度只更新值，取消后恢�
   const report = payload => f.events["storage-progress"]({ payload });
   report({ phase: "copying", done: 3, total: 4, cancellable: true, message: "正在复制" });
   assert.equal(f.ui.storageContent.children[1], meter);
-  assert.equal(meter.children[0].style.width, "75%");
+  assert.equal(parseFloat(meter.children[0].style.width), (1 + 0.75) / 6 * 100);
+  assert.match(f.ui.storageContent.textContent, /3 B \/ 4 B · 75%/);
   assert.match(f.ui.storageContent.textContent, /正在复制/);
   const cancel = f.button("取消迁移");
   assert(!cancel.hidden);
   await cancel.onclick();
   await result;
+  assert.equal(f.calls.find(c => c.name === "storage_cancel").args.requestId,
+    f.calls.find(c => c.name === "storage_start").args.requestId);
   assert.equal(f.ui.storageDialogTitle.textContent, "迁移已取消");
   assert(!f.store.frozen);
   f.store.setItem("cg_privacy", "0");
@@ -412,6 +436,8 @@ test("背景未保存时不启动迁移，退出请求收到失败反馈，重�
   await f.ui.storagePick.onclick();
   await f.button("一键迁移并重启").onclick();
   assert(!f.names().includes("storage_start"));
+  assert.equal(f.calls.find(c => c.name === "storage_abort_window").args.requestId,
+    f.calls.find(c => c.name === "storage_prepare_window").args.requestId);
   assert(!f.store.frozen);
   assert.match(f.ui.storageContent.textContent, /背景未保存/);
   await f.events["storage-flush"]();
@@ -436,4 +462,393 @@ test("页面重新加载只订阅已有迁移，切换目录后禁止取消", as
   f.events["storage-progress"]({ payload: { phase: "idle" } });
   assert.equal(f.ui.storageDialogTitle.textContent, "迁移已停止");
   assert(!f.store.frozen);
+});
+
+test("独立窗确认可见后才保存和提交，连续点击沿用一个请求号", async () => {
+  let ready;
+  const f = fixture({ commands: {
+    storage_prepare_window: () => new Promise(resolve => { ready = resolve; }),
+  } });
+  await tick();
+  await f.ui.storagePick.onclick();
+  const start = f.button("一键迁移并重启");
+  let flushed = false;
+  f.store.flush = async () => { flushed = true; };
+  const result = start.onclick();
+  await start.onclick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "正在准备迁移");
+  assert(f.store.frozen && f.ui.storagePick.disabled);
+  assert(!flushed && !f.names().includes("storage_start"));
+  ready(true);
+  await result;
+  assert(flushed);
+  assert.equal(f.names().filter(x => x === "storage_prepare_window").length, 1);
+  const prepare = f.calls.find(c => c.name === "storage_prepare_window").args;
+  const submit = f.calls.find(c => c.name === "storage_start").args;
+  assert.equal(prepare.requestId, submit.requestId);
+  assert.equal(prepare.previewId, submit.previewId);
+  assert(!f.names().includes("storage_abort_window"));
+  assert.match(f.ui.storageContent.textContent, /独立进度窗口/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /复制应用数据/);
+});
+
+test("窗口创建失败不会开始迁移，解除锁定后允许重新预览", async () => {
+  const f = fixture({ commands: {
+    storage_prepare_window() { throw "无法打开进度窗口"; },
+  } });
+  await tick();
+  await f.ui.storagePick.onclick();
+  await f.button("一键迁移并重启").onclick();
+  assert(!f.names().includes("storage_start"));
+  assert(!f.store.frozen && !f.ui.storagePick.disabled);
+  assert.match(f.ui.storageContent.textContent, /无法打开进度窗口/);
+  assert.match(f.ui.storageContent.textContent, /尚未执行迁移/);
+  await f.button("重试").onclick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "确认迁移应用数据");
+});
+
+test("独立窗口失联回到内置进度，拒绝迟到的旧任务消息，切换时进度不归零", async () => {
+  const f = fixture({ commands: {
+    storage_status: () => ({ phase: "waiting", requestId: "current", nativeWindow: true }),
+  } });
+  await tick();
+  const report = (phase, args) => f.events["storage-progress"]({ payload: {
+    requestId: "current", phase, nativeWindow: false, ...args,
+  } });
+  report("switching", { requestId: "other" });
+  assert.match(f.ui.storageContent.textContent, /独立进度窗口/);
+  report("copying", { done: 1, total: 1, cancellable: true });
+  assert.match(f.ui.storageContent.textContent, /步骤 2 \/ 6/);
+  assert(!f.button("取消迁移").hidden);
+  const width = () => parseFloat(f.ui.storageContent.children[1].children[0].style.width);
+  const copied = width();
+  assert(copied > 0 && copied < 100);
+  report("verifying", { done: 0, total: 2 });
+  assert.equal(width(), copied);
+  report("verifying", { done: 2, total: 2 });
+  assert.match(f.ui.storageContent.textContent, /2 \/ 2 个文件/);
+  const verified = width();
+  report("switching");
+  assert(f.button("取消迁移").hidden);
+  assert.equal(width(), verified);
+  report("idle", { requestId: "other" });
+  assert(f.store.frozen);
+  report("idle");
+  assert(!f.store.frozen);
+});
+
+function migration() {
+  return {
+    id: "test-migration", elapsedMs: 17335, attempt: 2,
+    steps: ["暂停后台任务", "复制应用数据", "校验数据库与文件", "重启应用", "验证新数据目录", "清理旧数据"]
+      .map((label, i) => ({ label, ms: [35, 2600, 200, 12400, 1200, 900][i], status: "已完成" })),
+  };
+}
+
+test("结果页完成两帧绘制后才确认交接，正常启动和恢复页均不依赖仪表盘", async () => {
+  for (const state of [
+    { notice: "核对通过", noticeKind: "success" }, { notice: "" }, { recovery: true },
+    { notice: "仍使用原位置", noticeKind: "warning" }, { cleanupId: "retry" },
+  ]) {
+    const f = fixture({ boot: { ...state, path: "D:\\测试目录", unified: true, migration: migration() } });
+    const frames = [];
+    f.ctx.requestAnimationFrame = fn => frames.push(fn);
+    await tick();
+    assert(f.ui.storageDialog.open);
+    assert.match(f.ui.storageContent.textContent, /本次迁移记录/);
+    assert.match(f.ui.storageContent.textContent, /第 2 次启动 · 总用时 17.3 秒/);
+    assert.match(f.ui.storageContent.textContent, /不足 0.1 秒/);
+    assert.match(f.ui.storageContent.textContent, /清理旧数据/);
+    assert(!f.names().includes("storage_status"));
+    assert(!f.names().includes("storage_ui_ready"));
+    frames.shift()();
+    assert(!f.names().includes("storage_ui_ready"));
+    frames.shift()();
+    await tick();
+    assert.equal(f.calls.filter(c => c.name === "storage_ui_ready").length, 1);
+    assert.equal(f.calls.at(-1).args.id, "test-migration");
+    if (state.recovery) assert(f.ui.appShell.inert);
+    if (state.cleanupId) assert(f.button("重试清理"));
+  }
+});
+
+test("旧偏好清理完后刷新本次记录再交接，拒绝无关迁移的耗时", async () => {
+  for (const same of [true, false]) {
+    let finish;
+    const updated = migration();
+    updated.id = same ? "test-migration" : "other";
+    updated.elapsedMs = 19000;
+    const f = fixture({ boot: { unified: true, legacyCleanup: true, migration: migration() }, commands: {
+      storage_legacy_done: () => new Promise(resolve => { finish = resolve; }),
+      storage_summary: () => updated, storage_ui_ready: () => true,
+    } });
+    await tick();
+    assert(!f.names().includes("storage_ui_ready"));
+    finish();
+    await tick();
+    assert.deepEqual(f.names().slice(-2), ["storage_summary", "storage_ui_ready"]);
+    assert.match(f.ui.storageContent.textContent, same ? /总用时 19 秒/ : /总用时 17.3 秒/);
+  }
+});
+
+test("迁移后的配置读取异常时，显示恢复说明后才向进度窗口确认", async () => {
+  const f = fixture({ commands: {
+    storage_bootstrap() { throw "无法读取设置"; },
+    storage_summary: () => migration(), storage_ui_ready: () => true,
+  } });
+  await tick();
+  assert(f.ui.storagePick.disabled);
+  assert.match(f.ui.storageDialogTitle.textContent, /未能读取/);
+  assert.match(f.ui.storageContent.textContent, /重启应用/);
+  assert.equal(f.calls.find(c => c.name === "storage_summary").args.legacyFailed, null);
+  assert.equal(f.calls.at(-1).name, "storage_ui_ready");
+});
+
+test("隐藏窗口不会提早确认交接，显示后重试失败的首次确认", async () => {
+  let attempts = 0;
+  const f = fixture({ boot: { migration: migration() }, commands: {
+    storage_ui_ready: () => ++attempts > 1,
+  } });
+  f.document.hidden = true;
+  f.ctx.setTimeout = queueMicrotask;
+  await tick();
+  assert(f.ui.storageDialog.open);
+  assert.equal(attempts, 0);
+  f.document.hidden = false;
+  f.document.visibilitychange();
+  await tick();
+  assert.equal(attempts, 2);
+  assert(!f.names().includes("storage_start"));
+});
+
+test("中断后保留实际步骤结果，不为未完成的校验虚构时间", async () => {
+  const summary = migration();
+  summary.steps[4] = { label: "验证新数据目录", status: "未通过", ms: null };
+  summary.steps[5] = { label: "清理旧数据", status: "未执行", ms: null };
+  const f = fixture({ boot: { migration: summary, noticeKind: "warning", notice: "仍使用原位置" } });
+  await tick();
+  assert.match(f.ui.storageContent.textContent, /仍使用原位置/);
+  assert.match(f.ui.storageContent.textContent, /验证新数据目录未通过清理旧数据未执行/);
+  assert.doesNotMatch(f.ui.storageDialogTitle.textContent, /迁移完成/);
+  assert(!f.names().includes("storage_retry_cleanup"));
+});
+
+test("页面重载只释放准备状态的旧请求，若同时开始迁移则接续已有任务", async () => {
+  for (const running of [false, true]) {
+    let status = { phase: "preparing", requestId: "old", nativeWindow: true };
+    const f = fixture({ commands: {
+      storage_status: () => status,
+      storage_abort_window({ requestId }) {
+        assert.equal(requestId, "old");
+        status = running ? { ...status, phase: "waiting" } : { phase: "idle" };
+      },
+    } });
+    await tick();
+    assert.equal(f.names().filter(c => c === "storage_abort_window").length, 1);
+    assert(!f.names().includes("storage_start"));
+    assert.equal(f.store.frozen, running);
+    assert.equal(f.ui.storagePick.disabled, running);
+    if (running) f.events["storage-progress"]({ payload: { phase: "idle", requestId: "old" } });
+  }
+});
+
+test("当前页面已确认迁移时，迟到的准备状态不会中断正在保存的设置", async () => {
+  let status, flush;
+  const f = fixture({ commands: {
+    storage_status: () => new Promise(resolve => { status = resolve; }),
+    storage_prepare_window: () => true,
+  } });
+  await tick();
+  await f.ui.storagePick.onclick();
+  f.store.flush = () => new Promise(resolve => { flush = resolve; });
+  const start = f.button("一键迁移并重启").onclick();
+  await tick();
+  const requestId = f.calls.find(c => c.name === "storage_prepare_window").args.requestId;
+  status({ phase: "preparing", requestId, nativeWindow: true });
+  await tick();
+  assert(!f.names().includes("storage_abort_window"));
+  assert(f.store.frozen);
+  flush();
+  await start;
+});
+
+test("原生窗口掉线时使用最新计数恢复内置进度", async () => {
+  const f = fixture({ commands: { storage_status: () => ({
+    phase: "copying", requestId: "current", nativeWindow: true, done: 7, total: 10, cancellable: true,
+  }) } });
+  await tick();
+  f.events["storage-progress"]({ payload: {
+    phase: "copying", requestId: "current", nativeWindow: false, done: 2, total: 10, cancellable: true,
+  } });
+  assert.match(f.ui.storageContent.textContent, /70%/);
+  assert(!f.button("取消迁移").hidden);
+  f.events["storage-progress"]({ payload: { phase: "idle", requestId: "current" } });
+});
+
+test("空闲启动不订阅或查询进度，独立窗口正常时不轮询，失联后恢复且相同进度不重绘", async () => {
+  let finish;
+  const status = { phase: "copying", done: 2, total: 5, nativeWindow: true, cancellable: true };
+  const f = fixture({ boot: { migrationActive: false }, commands: {
+    storage_prepare_window: () => true,
+    storage_start: () => new Promise(resolve => { finish = resolve; }),
+    storage_status: () => ({ ...status }),
+  } });
+  await tick();
+  assert(!f.events["storage-progress"]);
+  const clock = progressClock(f);
+  await f.ui.storagePick.onclick();
+  const start = f.button("一键迁移并重启").onclick();
+  await tick();
+  f.events["storage-progress"]({ payload: { ...status } });
+  assert.equal(clock.count, 0);
+  assert(!f.names().includes("storage_status"));
+  status.nativeWindow = false;
+  f.events["storage-progress"]({ payload: { ...status } });
+  assert.match(f.ui.storageContent.textContent, /40%/);
+  let writes = 0;
+  Object.defineProperty(f.ui.storageContent.children[1].children[0].style, "width", { set() { writes++; } });
+  await clock.next();
+  assert.equal(writes, 0);
+  status.done++;
+  await clock.next();
+  assert.equal(writes, 1);
+  assert.match(f.ui.storageContent.textContent, /60%/);
+  finish();
+  await start;
+  assert.equal(clock.count, 0);
+  assert(f.button("取消迁移").hidden);
+});
+
+test("首次操作遇到订阅延迟或失败时仍可核对进度，补上订阅后停止独立窗轮询", async () => {
+  for (const failed of [true, false]) {
+    let subscribe, abort;
+    const status = { phase: "copying", nativeWindow: true, done: 1, total: 2 };
+    const f = fixture({ boot: { migrationActive: false }, commands: {
+      storage_prepare_window: () => true,
+      storage_start: () => new Promise((_, reject) => { abort = reject; }),
+      storage_status: () => ({ ...status }),
+    } });
+    await tick();
+    const clock = progressClock(f);
+    const api = f.window.__TAURI__.event;
+    const listen = api.listen;
+    api.listen = (...args) => new Promise((resolve, reject) => {
+      subscribe = () => failed ? reject("暂时无法订阅") : resolve(listen(...args));
+    });
+    await f.ui.storagePick.onclick();
+    const start = f.button("一键迁移并重启").onclick();
+    await tick();
+    await clock.next();
+    subscribe();
+    await tick();
+    status.nativeWindow = !failed;
+    await clock.next();
+    assert.equal(clock.count, failed ? 1 : 0);
+    assert.match(f.ui.storageContent.textContent, failed ? /50%/ : /独立进度窗口/);
+    abort("已取消数据迁移");
+    await start;
+    assert.equal(clock.count, 0);
+    assert(!f.store.frozen);
+  }
+});
+
+test("页面重载接续后收到停止通知，迟到的查询不恢复定时器或覆盖已停止页面", async () => {
+  let resolve;
+  const status = { phase: "copying", requestId: "existing", nativeWindow: true };
+  const f = fixture({ boot: { migrationActive: true }, commands: { storage_status: () => status } });
+  const clock = progressClock(f);
+  await tick();
+  f.handlers.storage_status = () => new Promise(done => { resolve = done; });
+  const request = clock.next();
+  f.events["storage-progress"]({ payload: { phase: "idle", requestId: status.requestId } });
+  resolve({ ...status, nativeWindow: false });
+  await request;
+  assert.equal(clock.count, 0);
+  assert.equal(f.ui.storageDialogTitle.textContent, "迁移已停止");
+  assert(!f.names().includes("storage_start"));
+});
+
+test("连续唤回独立进度窗口只发送一次匹配请求，唤回失败时按实际状态切回内置进度", async () => {
+  let resolveFocus;
+  const status = { phase: "copying", requestId: "native", nativeWindow: true, done: 1, total: 2, cancellable: true };
+  const f = fixture({ commands: {
+    storage_status: () => ({ ...status }),
+    storage_focus_window: () => new Promise(resolve => { resolveFocus = resolve; }),
+  } });
+  await tick();
+  const focus = f.button("显示进度窗口");
+  const pending = focus.onclick();
+  await focus.onclick();
+  assert(focus.disabled);
+  assert.deepEqual(f.calls.filter(c => c.name === "storage_focus_window").map(c => c.args.requestId), ["native"]);
+  resolveFocus(true);
+  await pending;
+  assert(!focus.disabled);
+  assert.equal(f.names().filter(c => c === "storage_status").length, 1);
+  f.handlers.storage_focus_window = () => false;
+  await focus.onclick();
+  assert.match(f.ui.storageContent.textContent, /暂时无法显示/);
+  status.nativeWindow = false;
+  await focus.onclick();
+  assert.match(f.ui.storageContent.textContent, /50%/);
+  assert(!f.button("取消迁移").hidden);
+  assert(f.store.frozen);
+  assert(!f.names().some(name => ["storage_start", "storage_prepare_window", "storage_cancel"].includes(name)));
+  f.events["storage-progress"]({ payload: { phase: "idle", requestId: "native" } });
+});
+
+test("等待用户重试的时长单独显示，保持原生总用时不变", async () => {
+  for (const retryWaitMs of [0, 2510]) {
+    const f = fixture({ boot: { migration: { ...migration(), retryWaitMs } } });
+    await tick();
+    const text = f.ui.storageContent.textContent;
+    assert.match(text, /总用时 17.3 秒/);
+    assert.match(text, /含主界面启动时间/);
+    if (retryWaitMs) assert.match(text, /等待手动重试 2.5 秒/);
+    else assert.doesNotMatch(text, /等待手动重试/);
+  }
+});
+
+test("启动明细在结果绘制前刷新，未确认时快速关闭结果也不提前允许下一次迁移", async () => {
+  const f = fixture({ boot: { migration: migration() }, commands: {
+    storage_summary: () => ({ ...migration(), elapsedMs: 25000 }),
+  } });
+  const frames = [];
+  f.ctx.requestAnimationFrame = fn => frames.push(fn);
+  await tick();
+  const args = f.calls.find(c => c.name === "storage_summary").args;
+  assert.deepEqual(copy(args), { id: "test-migration", legacyFailed: false, legacyMs: 0 });
+  assert.match(f.ui.storageContent.textContent, /总用时 25 秒/);
+  f.button("完成").onclick();
+  await f.ui.storagePick.onclick();
+  assert(!f.names().includes("storage_pick"));
+  frames.shift()();
+  frames.shift()();
+  await tick();
+  assert.equal(f.calls.at(-1).name, "storage_ui_ready");
+  assert(!f.ui.storagePick.disabled);
+});
+
+test("旧设置清理失败上报实际耗时，重试成功保留六步明细并清掉旧警告", async () => {
+  let retry = false;
+  const f = fixture({ boot: { migration: migration(), legacyCleanup: true, unified: true }, commands: {
+    storage_legacy_done() { if (!retry) throw "配置被占用"; },
+    storage_summary: () => {
+      const summary = migration();
+      summary.steps[5].status = "待重试";
+      return summary;
+    },
+  } });
+  let at = 20;
+  f.ctx.performance = { now: () => (at += 155.9) };
+  await tick();
+  const args = f.calls.find(c => c.name === "storage_summary").args;
+  assert.deepEqual(copy(args), { id: "test-migration", legacyFailed: true, legacyMs: 156 });
+  assert.match(f.ui.storageContent.textContent, /待重试/);
+  retry = true;
+  await f.button("重试清理").onclick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "旧数据清理完成");
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已完成/);
+  assert.match(f.ui.storageContent.textContent, /本次迁移记录/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /待重试/);
 });

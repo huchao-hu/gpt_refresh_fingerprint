@@ -58,14 +58,27 @@ fn skins(v: &Value) -> R<Vec<(&str, u64)>> {
     }
     Ok(all)
 }
-fn validate_images(dir: &Path, meta: &Value) -> R<()> {
+fn validate_images(dir: &Path, meta: &Value) -> R<u64> {
+    let mut bytes = 0u64;
     for (id, size) in skins(meta)? {
-        let p = image(dir, id)?;
-        if !p.is_file() || p.metadata().map_err(io)?.len() != size {
+        let m = image(dir, id)?.metadata().map_err(io)?;
+        if !m.is_file() || m.len() != size {
             return Err("背景图片缺失或大小不符".into());
         }
+        bytes = bytes.saturating_add(m.len());
     }
-    Ok(())
+    Ok(bytes)
+}
+
+// 临时目录的直接子项是 images 目录。按实际引用的图片核对长度，不能将目录长度当作图片大小。
+pub(super) fn background_bytes(meta: &Value, uploads: Option<&tempfile::TempDir>) -> R<u64> {
+    let bytes = match uploads {
+        Some(tmp) => validate_images(tmp.path(), meta)?,
+        None if skins(meta)?.is_empty() => 0,
+        None => return Err("背景图片尚未导出".into()),
+    };
+    let metadata = serde_json::to_vec(meta).map_err(|_| "背景图库信息无效")?;
+    Ok(bytes.saturating_add(metadata.len() as u64 * 2))
 }
 pub(super) fn verify(paths: &Paths) -> R<()> {
     check_values(&get(&paths.settings, PREFS, json!({}))?)?;
@@ -85,22 +98,35 @@ pub(super) fn import(
     bg: &Value,
     uploads: Option<&tempfile::TempDir>,
     stop: &AtomicBool,
+    flush: &mut dyn FnMut(File) -> R<()>,
 ) -> R<()> {
     check_values(values)?;
     for (id, _) in skins(bg)? {
         let src = image(uploads.ok_or("背景图片尚未导出")?.path(), id)?;
         let target = image(&dst.settings, id)?;
-        let (_, hash) = put_file(&src, &target, stop, |_| {})?;
+        // 背景需要立即回读校验，不能在落盘前就开始核对。
+        let (_, hash) = copy_file(&src, &target, stop, |_| {}, &mut |file| {
+            file.sync_all().map_err(io)
+        })?;
         if digest(&target, stop)?.1 != hash {
             return Err("背景图片校验未通过".into());
         }
     }
     validate_images(&dst.settings, bg)?;
-    for file in [PREFS, LEGACY_PREFS] {
-        store(&dst.settings.join(file), values)?
-    }
-    for file in [BACKGROUND, LEGACY_BG] {
-        store(&dst.settings.join(file), bg)?
+    // 仅写入首次迁移的全新暂存目录。文件随整个目录发布，禁止覆盖意外出现的同名文件。
+    for (names, data) in [
+        ([PREFS, LEGACY_PREFS], values),
+        ([BACKGROUND, LEGACY_BG], bg),
+    ] {
+        let bytes = serde_json::to_vec(data).map_err(|_| "无法保存界面设置")?;
+        for name in names {
+            check_stop(stop)?;
+            let path = dst.settings.join(name);
+            clean_path(&path)?;
+            let mut file = File::create_new(path).map_err(io)?;
+            file.write_all(&bytes).map_err(io)?;
+            flush(file)?;
+        }
     }
     Ok(())
 }

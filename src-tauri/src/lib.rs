@@ -243,6 +243,9 @@ fn show_main_window(app: &AppHandle) {
 
 /// 应用主入口（配置单实例互斥、后台监听线程、系统托盘与窗口关闭行为）
 pub fn run() {
+    if data_location::run_progress_window() {
+        return;
+    }
     if let Err(error) = run_checked() {
         rfd::MessageDialog::new()
             .set_title("Codex Aegis")
@@ -263,8 +266,15 @@ fn run_checked() -> Result<(), String> {
                 (None, true, legacy_python_pid)
             }
         };
+    // 自动重启与手动双击可能同时到达。只让取得主实例的一方接手本次迁移。
+    if conflict
+        && (data_location::handoff_active() || std::env::args().any(|a| a == "--aegis-resume"))
+    {
+        return Ok(());
+    }
     let storage = data_location::Storage::begin(!conflict)?;
-    let start_minimized = !storage.recovery && std::env::args().any(|a| a == "--minimized");
+    let start_minimized =
+        !storage.recovery && !storage.resuming() && std::env::args().any(|a| a == "--minimized");
     let mut context = tauri::generate_context!();
     if start_minimized {
         // 照常预加载页面，但避免先显示再隐藏主窗口。
@@ -318,6 +328,11 @@ fn run_checked() -> Result<(), String> {
             data_location::storage_info,
             data_location::storage_preview,
             data_location::storage_start,
+            data_location::storage_prepare_window,
+            data_location::storage_focus_window,
+            data_location::storage_abort_window,
+            data_location::storage_summary,
+            data_location::storage_ui_ready,
             data_location::storage_status,
             data_location::storage_cancel,
             data_location::storage_relocate,

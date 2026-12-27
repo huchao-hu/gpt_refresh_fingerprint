@@ -77,7 +77,7 @@ fn preview(s: &Storage, pick: PathBuf, sub: bool) -> Preview {
         pick,
         sub,
         path,
-        files: enumerate(&s.paths, &s.stop).unwrap(),
+        scan: scan(&s.paths, &s.stop).unwrap(),
         uploads: None,
         id: mail_core::id(),
     }
@@ -224,7 +224,7 @@ fn cancellation_and_changes_while_copying_leave_source_intact() {
     let f = fixture();
     let s = f.open();
     f.init();
-    for phase in ["copying", "verifying"] {
+    for phase in ["copying", "settings", "verifying", "switching"] {
         let err = run(&s, preview(&s, f.pick(), false), |p, _, _| {
             if phase == p {
                 s.stop.store(true, Ordering::SeqCst)
@@ -245,6 +245,163 @@ fn cancellation_and_changes_while_copying_leave_source_intact() {
     assert!(run(&s, pv, |_, _, _| {}).is_err());
     assert!(f.pick().join("interloper").is_file());
 }
+
+#[test]
+fn cancellation_cannot_leak_between_requests_or_interrupt_switching() {
+    let f = fixture();
+    let storage = f.open();
+    storage.moving.store(true, Ordering::SeqCst);
+    {
+        let mut ss = storage.session();
+        ss.request = Some("current".into());
+        ss.progress = json!({"cancellable": true});
+    }
+    assert!(commands::cancel_request(&storage, "previous").is_err());
+    assert!(!storage.stop.load(Ordering::SeqCst));
+    commands::cancel_request(&storage, "current").unwrap();
+    assert!(storage.stop.load(Ordering::SeqCst));
+    assert!(!storage.measure_stop.load(Ordering::SeqCst));
+    storage.stop.store(false, Ordering::SeqCst);
+    storage.session().progress["cancellable"] = Value::Bool(false);
+    assert!(commands::cancel_request(&storage, "current").is_err());
+    assert!(!storage.stop.load(Ordering::SeqCst));
+}
+
+#[test]
+fn preview_counts_all_files_but_only_keeps_mail_names() {
+    let f = fixture();
+    let storage = f.open();
+    f.init();
+    for n in 0..128 {
+        write(
+            storage
+                .paths
+                .profiles
+                .join(format!("account_profiles/demo/web_Codex/{n}")),
+            "data",
+        );
+    }
+    let pv = preview(&storage, f.pick(), false);
+    let expected = enumerate(&storage.paths, &storage.stop).unwrap();
+    let bytes: u64 = expected.iter().map(|item| item.size).sum();
+    assert_eq!(pv.scan.count, expected.len());
+    assert_eq!(pv.scan.bytes, bytes);
+    assert_eq!(pv.scan.mail.len(), 1);
+    assert_eq!(
+        budget(bytes, pv.scan.count, 500, &storage.paths).unwrap(),
+        bytes + expected.len() as u64 * 4096 + 500 + 2 * 1024 * 1024
+    );
+    assert_eq!(
+        scan(&storage.paths, &AtomicBool::new(true))
+            .err()
+            .as_deref(),
+        Some(STOP)
+    );
+
+    fs::remove_file(storage.paths.mail.join(&pv.scan.mail[0])).unwrap();
+    let error = run(&storage, pv, |_, _, _| panic!("邮箱备份丢失不能启动复制")).unwrap_err();
+    assert!(error.contains("原邮箱库或备份已变化"));
+    assert!(empty(&f.pick()).unwrap());
+    assert!(storage.home.record().unwrap().pending.is_none());
+}
+
+#[test]
+fn migration_budget_counts_uploaded_images_once_and_both_metadata_files() {
+    let tmp = tempdir().unwrap();
+    let meta = json!({"skins":[{"id":"abc","size":8192}]});
+    assert!(prefs::background_bytes(&meta, None).is_err());
+    let path = tmp.path().join("images/abc.webp");
+    write(&path, "incomplete");
+    assert!(prefs::background_bytes(&meta, Some(&tmp)).is_err());
+    write(&path, &"x".repeat(8192));
+    assert_eq!(
+        prefs::background_bytes(&meta, Some(&tmp)).unwrap(),
+        8192 + 2 * serde_json::to_vec(&meta).unwrap().len() as u64
+    );
+    assert_eq!(prefs::background_bytes(&Value::Null, None).unwrap(), 8);
+}
+
+#[test]
+fn staged_preferences_require_all_four_files_and_never_overwrite() {
+    let values = json!({"cg_privacy":"1"});
+    for fail in [false, true] {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::unified(tmp.path());
+        fs::create_dir(&paths.settings).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut count = 0;
+        let result = prefs::import(&paths, &values, &Value::Null, None, &stop, &mut |file| {
+            count += 1;
+            if fail && count == 3 {
+                return Err("测试写入失败".into());
+            }
+            file.sync_all().map_err(io)
+        });
+        if fail {
+            assert_eq!(result.unwrap_err(), "测试写入失败");
+            assert!(!paths.settings.join(LEGACY_BG).exists());
+            continue;
+        }
+        result.unwrap();
+        assert_eq!(count, 4);
+        for (a, b) in [(PREFS, LEGACY_PREFS), (BACKGROUND, LEGACY_BG)] {
+            assert_eq!(
+                fs::read(paths.settings.join(a)).unwrap(),
+                fs::read(paths.settings.join(b)).unwrap()
+            );
+        }
+        assert!(
+            prefs::import(&paths, &json!({}), &Value::Null, None, &stop, &mut |_| Ok(
+                ()
+            ))
+            .is_err()
+        );
+        assert_eq!(load::<Value>(&paths.settings.join(PREFS)).unwrap(), values);
+    }
+}
+
+#[test]
+fn fast_migration_retains_each_phase_and_checks_files_before_cleanup() {
+    let f = fixture();
+    let storage = f.open();
+    f.init();
+    let pv = preview(&storage, f.pick(), false);
+    let id = pv.id.clone();
+    let mut stages = vec![];
+    run(&storage, pv, |phase, _, _| {
+        if stages.last().map(String::as_str) != Some(phase) {
+            stages.push(phase.to_owned());
+        }
+    })
+    .unwrap();
+    assert_eq!(stages, ["copying", "settings", "verifying", "switching"]);
+    drop(storage);
+    let mut rec = f.home.record().unwrap();
+    let op = rec.pending.as_ref().unwrap();
+    assert!(op.ready);
+    assert_eq!(op.to.id, id);
+    let mut counts = vec![];
+    f.home
+        .activate(&mut rec, |done, total| counts.push((done, total)))
+        .unwrap();
+    assert!(rec.cleanup.is_some());
+    assert_eq!(counts[0].0, 0);
+    let total = counts[0].1;
+    assert!(total > 0);
+    assert_eq!(counts.last(), Some(&(total, total)));
+    counts.clear();
+    assert_eq!(
+        cleanup_progress(&f.home, &mut rec, |d, t| counts.push((d, t))).unwrap(),
+        0
+    );
+    assert_eq!(counts[0].0, 0);
+    let total = counts[0].1;
+    assert!(total > 0);
+    assert_eq!(counts.last(), Some(&(total, total)));
+    assert!(rec.cleanup.is_none());
+    assert!(rec.pending.is_none());
+}
+
 #[test]
 fn source_change_and_target_failure_never_remove_the_last_good_copy() {
     let f = fixture();
@@ -342,7 +499,7 @@ fn retry_cleanup_rechecks_destination_and_preserves_unmatched_backups() {
     let f = fixture();
     let dst = stage(&f);
     let mut rec = f.home.record().unwrap();
-    f.home.activate(&mut rec).unwrap();
+    f.home.activate(&mut rec, |_, _| {}).unwrap();
     let backup = format!("mail.before-v10-{}.sqlite3", "a".repeat(64));
     fs::remove_file(dst.join("mail").join(&backup)).unwrap();
     assert_eq!(cleanup(&f.home, &mut rec).unwrap(), 1);

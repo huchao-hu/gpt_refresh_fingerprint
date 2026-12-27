@@ -6,6 +6,52 @@ use std::time::Instant;
 const PROFILES: usize = 32;
 const PROFILE_BYTES: usize = 256 * 1024;
 
+/// 比较同一目录的完整清单与轻量预览。容量仅指预览持有的容器及路径，不含分配器和进程开销。
+#[test]
+#[ignore = "offline: measure preview on 4096 synthetic profile files"]
+fn migration_preview_benchmark() {
+    let f = fixture();
+    let storage = f.open();
+    let dir = storage
+        .paths
+        .profiles
+        .join("account_profiles/demo/web_Codex/cache");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..4096 {
+        fs::write(dir.join(format!("entry-{i:05}.bin")), b"fixture").unwrap();
+    }
+    let full = || {
+        let start = Instant::now();
+        let items = enumerate(&storage.paths, &storage.stop).unwrap();
+        let elapsed = start.elapsed();
+        let retained = items.capacity() * std::mem::size_of::<Item>()
+            + items.iter().map(|i| i.name.capacity()).sum::<usize>();
+        let bytes = items.iter().map(|i| i.size).sum::<u64>();
+        (items.len(), bytes, retained, elapsed)
+    };
+    let preview = || {
+        let start = Instant::now();
+        let stats = scan(&storage.paths, &storage.stop).unwrap();
+        let elapsed = start.elapsed();
+        let retained = stats.mail.capacity() * std::mem::size_of::<PathBuf>()
+            + stats.mail.iter().map(|name| name.capacity()).sum::<usize>();
+        (stats.count, stats.bytes, retained, elapsed)
+    };
+    for round in 0..5 {
+        let (a, b) = if round % 2 == 0 {
+            (full(), preview())
+        } else {
+            let b = preview();
+            (full(), b)
+        };
+        assert_eq!((a.0, a.1), (b.0, b.1));
+        println!(
+            "preview_sample={round} items={} retained_bytes={}/{} time={:?}/{:?}",
+            a.0, a.2, b.2, a.3, b.3
+        );
+    }
+}
+
 fn seed(f: &Fixture) {
     let paths = &f.home.legacy;
     // 使用真实建库流程和触发器，只写合成的地址与邮件元数据。
@@ -65,8 +111,8 @@ fn migration_full_flow_benchmark() {
     let started = Instant::now();
     let pv = preview(&source, target.path().to_owned(), false);
     let scanned = started.elapsed();
-    let files = pv.files.len();
-    let bytes = pv.files.iter().map(|i| i.size).sum::<u64>();
+    let files = pv.scan.count;
+    let bytes = pv.scan.bytes;
     let mut verifying = None;
     let mut switching = None;
     // run 走真实的排空、Job::perform、快照和文件校验，计时不包含造数。
