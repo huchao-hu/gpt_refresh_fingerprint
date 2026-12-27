@@ -3,11 +3,11 @@ use super::*;
 fn file(index: usize, size: u64) -> Item {
     Item {
         kind: 1,
-        name: format!(
+        name: PathBuf::from(format!(
             "account_profiles/测试/web_Codex/{}/{index:04}.bin",
             index / 32
-        )
-        .into(),
+        ))
+        .into_boxed_path(),
         size,
         modified: 0,
     }
@@ -65,7 +65,21 @@ fn both_flush_modes_preserve_distinct_files_hashes_order_and_progress() {
 }
 
 #[test]
+fn rotating_reader_narrows_large_windows_and_restores_small_ones() {
+    assert_eq!(source_width(12, 12 * bulk::LARGE), 2);
+    assert_eq!(source_width(512, bulk::WINDOW_BYTES), 3);
+    assert_eq!(source_width(2, 8 * bulk::LARGE), 2);
+    assert_eq!(source_width(128, 0), 3);
+}
+
+#[test]
 fn parallel_windows_and_serial_files_share_one_ordered_inventory() {
+    for layout in [drive::Layout::SeparateHdd, drive::Layout::HddToSolid] {
+        check_parallel_windows(layout);
+    }
+}
+
+fn check_parallel_windows(layout: drive::Layout) {
     let tmp = tempfile::tempdir().unwrap();
     let src = Paths::unified(&tmp.path().join("source"));
     let dst = Paths::unified(&tmp.path().join("destination"));
@@ -87,7 +101,7 @@ fn parallel_windows_and_serial_files_share_one_ordered_inventory() {
     }
     let mut copier = Copier::new(&src, &dst, &stop);
     copier.written = Some(Vec::new());
-    copier.layout = drive::Layout::SeparateHdd;
+    copier.layout = layout;
     let mut entries = Vec::new();
     let mut report = |_: &str, _, _| {};
     let mut meter = Progress::new(items.iter().map(|i| i.size).sum(), &mut report);

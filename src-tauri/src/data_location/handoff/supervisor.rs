@@ -146,6 +146,7 @@ impl Snapshot {
                 if i == 5 {
                     match self.cleanup {
                         super::Cleanup::Pending => return "待重试".into(),
+                        super::Cleanup::Kept(0) => return "旧目录待核对".into(),
                         super::Cleanup::Kept(n) => return format!("已保留 {n} 个文件"),
                         super::Cleanup::Unneeded => return "无需清理".into(),
                         _ => {}

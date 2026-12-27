@@ -8,6 +8,15 @@ mod tests;
 type Copied = (String, FileHash, Box<str>);
 const PARALLEL_LIMIT: u64 = 16 * 1024 * 1024;
 
+// 机械源盘的小文件允许并发取件。大文件密集时收窄并发，不按大小重排源盘读取顺序。
+fn source_width(files: usize, bytes: u64) -> usize {
+    if bytes >= files as u64 * bulk::LARGE {
+        2
+    } else {
+        3
+    }
+}
+
 // 预留较大文件的数据区，减少几个文件交错增长时的碎片。不改变 EOF，
 // 不支持预分配的文件系统仍完整执行写入、长度和摘要校验。
 #[cfg(windows)]
@@ -85,8 +94,9 @@ pub(super) struct Output {
 impl Output {
     pub fn create(&mut self, path: &Path) -> R<File> {
         // 只跳过相邻文件的重复建目录操作。上一次检查不能替代当前文件的路径检查。
-        clean_path(path)?;
         let dir = path.parent().ok_or("缺少目标目录")?;
+        // create_new 原子拒绝任何已存在的叶节点（包括链接），逐级核对父目录。
+        clean_path(dir)?;
         if self.last_dir != dir {
             fs::create_dir_all(dir).map_err(io)?;
             self.last_dir.clear();
@@ -127,8 +137,9 @@ impl<'a> Copier<'a> {
         flush: &mut dyn FnMut(File) -> R<()>,
     ) -> R<()> {
         let (from, to, stop) = (self.from, self.to, self.stop);
+        let reuse_cache = files.size_hint().1.is_some_and(|n| n <= bulk::WINDOW);
         let count = if self.written.is_some() && files.size_hint().0 >= 32 {
-            self.layout.readers()
+            self.layout.copy_workers()
         } else {
             0
         };
@@ -137,6 +148,7 @@ impl<'a> Copier<'a> {
             false,
             |(reader, output): &mut (Reader, Output), item: &Item| {
                 check_stop(stop)?;
+                reader.reuse_cache = reuse_cache;
                 let mut out = output.create(&to.file(item)?)?;
                 #[cfg(windows)]
                 reserve_space(&out, item.size);
@@ -167,18 +179,34 @@ impl<'a> Copier<'a> {
         while let Some(item) = files.next() {
             check_stop(self.stop)?;
             if let Some(ids) = self.written.as_mut().filter(|_| parallel(&item)) {
-                let mut large_files = usize::from(item.size >= 1024 * 1024);
+                let mut bytes = item.size;
                 batch.push(item);
                 while batch.len() < bulk::WINDOW {
-                    let Some(next) = files.next_if(parallel) else {
+                    let Some(next) = files
+                        .next_if(|next| parallel(next) && bytes + next.size <= bulk::WINDOW_BYTES)
+                    else {
                         break;
                     };
-                    large_files += usize::from(next.size >= 1024 * 1024);
+                    bytes += next.size;
                     batch.push(next);
                 }
-                pool.limit(layout.copy_width(large_files));
                 let results;
-                (batch, results) = pool.run(batch, |item| meter.written(item.size))?;
+                if layout == drive::Layout::HddToSolid {
+                    pool.limit(source_width(batch.len(), bytes));
+                }
+                #[cfg(test)]
+                let started = Instant::now();
+                (batch, results) = pool.run_limited(
+                    batch,
+                    layout.large_writers(),
+                    |i| i.size >= bulk::LARGE,
+                    |item| meter.written(item.size),
+                )?;
+                #[cfg(test)]
+                if std::env::var_os("AEGIS_BENCH_SAMPLE").is_some() {
+                    let large = batch.iter().filter(|i| i.size >= bulk::LARGE).count();
+                    eprintln!("batch={} bytes={bytes} large={large} lanes={} large_limit={} elapsed_ms={:.2}", batch.len(), pool.width(), layout.large_writers(), started.elapsed().as_secs_f64()*1000.0);
+                }
                 for (item, (identity, hash, id)) in batch.drain(..).zip(results) {
                     ids.push(id);
                     entries.push(Entry::new(item, identity, hash));

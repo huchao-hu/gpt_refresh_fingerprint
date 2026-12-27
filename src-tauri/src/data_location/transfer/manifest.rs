@@ -115,7 +115,7 @@ mod tests {
             inventory.source.push(Entry::new(
                 Item {
                     kind: 1,
-                    name: format!("archive/{n}").into(),
+                    name: PathBuf::from(format!("archive/{n}")).into_boxed_path(),
                     size: n,
                     modified: 0,
                 },

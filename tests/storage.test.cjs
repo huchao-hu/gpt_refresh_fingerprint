@@ -586,6 +586,123 @@ function backgroundBoot() {
     cleanupId: "new", migrationId: "new", cleanup: true, cleaning: true };
 }
 const cleaned = { migrationId: "new", cleanup: false, cleaning: false, success: true, notice: "旧数据已清理" };
+const retainedReport = { state: "retained", count: 3, bytes: 1536, profiles: 2, changed: 1,
+  reason: "原文件已更改或无法核对，不会再自动删除。" };
+const pendingReport = { state: "pending", count: 0, bytes: 0, profiles: 0, changed: 0, reason: "文件暂时被占用。" };
+
+test("普通重启时保留上次清理结果供设置回查，不重复弹出迁移完成窗口", async () => {
+  for (const report of [retainedReport, { ...pendingReport, state: "done" }, { ...retainedReport, count: 0, bytes: 0 }]) {
+    const f = fixture({ boot: { unified: true, migrationActive: false, cleanupReport: report } });
+    await tick();
+    assert(!f.ui.storageDialog.open);
+    assert.equal(f.ui.storagePending.hidden, report.state === "done");
+    assert(!f.ui.storagePick.disabled);
+    if (!report.count) assert.doesNotMatch(f.ui.storagePending.textContent, /0 个旧文件/);
+    if (report.state === "retained" && !report.count) {
+      f.ui.storagePendingDetails.onclick();
+      assert.equal(f.ui.storageDialogTitle.textContent, "旧目录待核对");
+      assert.doesNotMatch(f.ui.storageActions.textContent, /重试|删除/);
+    }
+  }
+});
+
+test("启动结果和存储明细按原生报告展示保留数量、大小及原因，不回显通知中的文件路径", async () => {
+  const boot = { ...backgroundBoot(), ...cleaned, cleanupId: "", noticeKind: "success",
+    cleanupReport: retainedReport, notice: "已完成 D:\\旧文件\\私密档案.json" };
+  boot.migration.steps[5].status = "后台处理中";
+  const f = fixture({ boot });
+  await tick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "已保留部分旧文件");
+  assert(!f.ui.storagePick.disabled && !f.ui.storagePending.hidden);
+  assert.match(f.ui.storagePending.textContent, /3 个旧文件.*1.5 KB/);
+  assert.doesNotMatch(f.ui.storageActions.textContent, /重试|删除/);
+  assert(!f.names().includes("storage_cleanup_status"));
+  function checkDetails() {
+    const text = f.ui.storageContent.textContent;
+    assert.match(text, /清理旧数据已保留 3 个文件/);
+    assert.match(text, /1.5 KB/);
+    assert.match(text, /账号档案 2 个.*其他文件 1 个/);
+    assert(text.includes(retainedReport.reason));
+    assert.doesNotMatch(text, /私密档案|后台处理中|待重试/);
+  }
+  checkDetails();
+  f.button("完成").onclick();
+  f.window.StoragePanel.visible(true);
+  await tick();
+  f.ui.storageDetails.onclick();
+  checkDetails();
+});
+
+test("重试后最新报告替换过期的保留记录，临时占用时不显示未知的数量和大小", async () => {
+  const boot = { ...backgroundBoot(), cleaning: false, cleanupReport: pendingReport };
+  boot.migration.steps[5].status = "已保留 9 个文件";
+  const f = fixture({ boot, commands: {
+    storage_retry_cleanup: () => "已保留 9 个文件",
+    storage_cleanup_status: () => ({ ...cleaned, notice: "已保留 9 个文件",
+      cleanupReport: { ...pendingReport, state: "done", reason: "已清理全部旧文件。" } }),
+  } });
+  await tick();
+  assert.match(f.ui.storageContent.textContent, /文件暂时被占用/);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据待重试/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /已保留|0 个|0 B/);
+  await f.button("重试清理").onclick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "旧数据清理完成");
+  assert.match(f.ui.storageContent.textContent, /已清理全部旧文件/);
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已完成/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /占用|待重试|已保留/);
+  assert(!f.ui.storagePick.disabled && f.ui.storagePending.hidden);
+});
+
+test("清理重试报错后重新核对原生状态，查询失败也不泄露文件路径或解除限制", async () => {
+  for (const offline of [false, true]) {
+    const boot = { ...backgroundBoot(), cleaning: false, cleanupReport: pendingReport };
+    const f = fixture({ boot, commands: {
+      storage_retry_cleanup() { throw "无法打开 D:\\旧文件\\私密档案.json"; },
+      storage_cleanup_status() {
+        if (offline) throw "无法连接";
+        return { ...boot, cleanupReport: { ...pendingReport, reason: "原磁盘暂时不可用。" } };
+      },
+    } });
+    await tick();
+    await f.button("重试清理").onclick();
+    assert.equal(f.names().filter(name => name === "storage_cleanup_status").length, 1);
+    assert.match(f.ui.storageContent.textContent, offline ? /无法读取清理结果/ : /原磁盘暂时不可用/);
+    assert.doesNotMatch(f.ui.storageContent.textContent, /私密档案|文件暂时被占用/);
+    assert(f.ui.storagePick.disabled && f.button("重试清理"));
+  }
+});
+
+test("关闭后台进度后收到保留结果，可从设置回查且不能重试删除", async () => {
+  const f = fixture({ boot: backgroundBoot() });
+  await tick();
+  f.button("继续使用").onclick();
+  f.events["storage-cleanup-finished"]({ payload: { ...cleaned, success: false, notice: "核对结束",
+    cleanupReport: { ...retainedReport, profiles: 0, changed: 3 } } });
+  assert(!f.ui.storageDialog.open && !f.ui.storagePick.disabled && !f.ui.storagePending.hidden);
+  f.ui.storagePendingDetails.onclick();
+  assert.equal(f.ui.storageDialogTitle.textContent, "已保留部分旧文件");
+  assert.match(f.ui.storageContent.textContent, /其他文件 3 个/);
+  assert.doesNotMatch(f.ui.storageContent.textContent, /账号档案 0 个|后台处理中/);
+  assert.doesNotMatch(f.ui.storageActions.textContent, /重试|删除/);
+});
+
+test("旧版设置清理失败与文件保留并存，重试设置后仍可查看保留原因", async () => {
+  let retry = false;
+  const f = fixture({ boot: { ...backgroundBoot(), legacyCleanup: true }, commands: {
+    storage_legacy_done() { if (!retry) throw "被占用"; },
+  } });
+  await tick();
+  f.events["storage-cleanup-finished"]({ payload: { ...cleaned, success: false, cleanupReport: retainedReport } });
+  assert.match(f.ui.storageContent.textContent, /旧版界面数据未清理/);
+  assert.match(f.ui.storageContent.textContent, /重试只会清理旧版界面数据/);
+  assert(f.ui.storageContent.textContent.includes(retainedReport.reason));
+  retry = true;
+  await f.button("重试清理").onclick();
+  assert(!f.names().includes("storage_retry_cleanup"));
+  assert.equal(f.ui.storageDialogTitle.textContent, "已保留部分旧文件");
+  assert.match(f.ui.storageContent.textContent, /清理旧数据已保留 3 个文件/);
+  assert(f.ui.storageContent.textContent.includes(retainedReport.reason));
+});
 
 test("后台核对不阻塞界面交接，保留六步、允许修改设置，关闭结果后不再弹窗", async () => {
   const f = fixture({ boot: backgroundBoot() });

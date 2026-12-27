@@ -30,6 +30,7 @@ impl Storage {
             "migrationId": self.migration_id(),
             "cleanupId": record.cleanup.as_ref().map_or("", |op| op.to.id.as_str()),
             "cleanup": record.cleanup.is_some(),
+            "cleanupReport": record.cleanup_report(),
             "cleaning": cleaning,
             "success": ss.success,
             "notice": ss.notice,
@@ -63,7 +64,7 @@ impl Storage {
         Ok(())
     }
 
-    fn run_cleanup(&self, app: &AppHandle, state: &AppRuntimeState) -> R<usize> {
+    fn run_cleanup(&self, app: &AppHandle, state: &AppRuntimeState) -> R<Retained> {
         state.primary()?;
         if self.busy() {
             return Err(BUSY.into());
@@ -76,18 +77,23 @@ impl Storage {
             {
                 return Err("清理任务已变化，已停止操作".into());
             }
-            cleanup_running(&self.home, &mut record, |_, _| {}, Some(state))
+            cleanup_running(&self.home, &mut record, |_, _| {}, Some(state))?;
+            record.last_cleanup.ok_or_else(|| "无法确认清理结果".into())
         })();
         self.require_lock(app, self.access.downgrade())?;
         result
     }
 
-    fn finish_cleanup(&self, result: R<usize>) {
+    fn finish_cleanup(&self, result: R<Retained>) {
         let mut ss = self.session();
-        ss.success = matches!(result, Ok(0));
+        ss.success = result.as_ref().is_ok_and(|r| !r.directory && r.count == 0);
         ss.notice = match result {
-            Ok(0) => "迁移完成，已确认写入并清理旧数据。".into(),
-            Ok(n) => format!("因源文件或目标文件已变更，已保留 {n} 个旧文件，不会再自动删除。"),
+            Ok(r) if r.directory => "迁移成功，旧目录未能安全移除，请检查旧位置。".into(),
+            Ok(r) if r.count == 0 => "迁移完成，已确认写入并清理旧数据。".into(),
+            Ok(r) => format!(
+                "因源文件或目标文件已变更，已保留 {} 个旧文件，不会再自动删除。",
+                r.count
+            ),
             Err(message) => format!("新位置已启用，旧数据待清理。{message}"),
         };
         self.cleaning.store(false, SeqCst);

@@ -125,6 +125,7 @@ impl Snapshot {
                     Cleanup::Background => BACKGROUND_STATUS.into(),
                     _ if self.phase == Phase::Legacy => "正在清理设置".into(),
                     Cleanup::Pending => "待重试".into(),
+                    Cleanup::Kept(0) => "旧目录待核对".into(),
                     Cleanup::Kept(n) => format!("已保留 {n} 个文件"),
                     Cleanup::Unneeded => "无需清理".into(),
                     Cleanup::Done => "已完成".into(),

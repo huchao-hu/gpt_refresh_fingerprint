@@ -174,6 +174,11 @@ fn full_roundtrip_keeps_external_files_and_only_cleans_after_restart() {
     assert_eq!(again.root(), Some(third));
     assert!(again.paths.settings.join("images/test.webp").is_file());
     assert!(!dst.join(MARK).exists());
+    assert!(!dst.exists(), "应移除应用创建且已清空的子目录");
+    assert_eq!(
+        again.cleanup_status().unwrap()["cleanupReport"]["state"],
+        "done"
+    );
     assert!(f.pick().join("private.txt").is_file());
     assert!(!again.home.record().unwrap().legacy_cleanup);
 }
@@ -300,6 +305,81 @@ fn bulk_handoff_preserves_source_and_resumes_before_cleanup() {
 }
 
 #[test]
+fn live_cleanup_accepts_only_append_and_newer_badge_times_after_restart() {
+    let f = large_archive();
+    let first = stage(&f);
+    let s = f.open();
+    finish_web(&s);
+    let mut rec = f.home.record().unwrap();
+    assert_eq!(cleanup(&f.home, &mut rec).unwrap(), 0);
+    let prefs = |time| json!({"cg_privacy":"1", "cg_plan_badges_v1":json!([["demo","PLUS",time]]).to_string()});
+    store(&s.paths.settings.join(PREFS), &prefs(100)).unwrap();
+    let second = f.tmp.path().join("next");
+    fs::create_dir(&second).unwrap();
+    let mail = crate::mail::Runtime::default();
+    mail.drain(Duration::from_secs(1), &s.stop).unwrap();
+    Job {
+        storage: &s,
+        mail: &mail,
+        preview: preview(&s, second.clone(), false),
+        values: prefs(100),
+        background: Value::Null,
+        watcher: false,
+    }
+    .perform(|_, _, _| {})
+    .unwrap();
+    drop(s);
+    let active = f.open();
+    let log = active.paths.logs.join("fingerprint_guard.log");
+    OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(b"-new")
+        .unwrap();
+    store(&active.paths.settings.join(PREFS), &prefs(200)).unwrap();
+    drop(active);
+    let state = sandbox_runtime(&f, f.open());
+    let mut record = f.home.record().unwrap();
+    assert!(record.cleanup.is_some());
+    state.storage.access.exclusive().unwrap();
+    assert_eq!(
+        cleanup_running(&f.home, &mut record, |_, _| {}, Some(&state)).unwrap(),
+        0
+    );
+    assert_eq!(record.cleanup_report()["state"], "done");
+    assert!(first.is_dir());
+    assert!(fs::read_dir(first).unwrap().next().is_none());
+    assert_eq!(fs::read(log).unwrap(), b"fixture-new");
+    assert_eq!(
+        load::<Value>(&second.join("settings").join(PREFS)).unwrap(),
+        prefs(200)
+    );
+}
+
+#[test]
+fn last_missing_target_cannot_reuse_a_previous_success_report() {
+    let f = fixture();
+    let first = stage(&f);
+    let active = f.open();
+    finish_web(&active);
+    assert_eq!(
+        active.cleanup_status().unwrap()["cleanupReport"]["state"],
+        "done"
+    );
+    let next = f.tmp.path().join("second");
+    fs::create_dir(&next).unwrap();
+    run(&active, preview(&active, next.clone(), false), |_, _, _| {}).unwrap();
+    drop(active);
+    fs::remove_file(next.join("logs/fingerprint_guard.log.old")).unwrap();
+    let reverted = f.open();
+    assert_eq!(reverted.root(), Some(first.clone()));
+    assert!(first.join("logs/fingerprint_guard.log.old").is_file());
+    assert!(!reverted.session().success);
+    assert!(reverted.cleanup_status().unwrap()["cleanupReport"].is_null());
+}
+
+#[test]
 fn bulk_corruption_with_identical_length_reverts_before_activation() {
     let f = large_archive();
     let dest = stage(&f);
@@ -411,6 +491,36 @@ fn failed_archive_sync_can_retry_without_losing_the_first_source_file() {
         .is_empty());
     fs::rename(spare, missing).unwrap();
     assert_eq!(cleanup(&f.home, &mut rec).unwrap(), 0);
+}
+
+#[test]
+#[cfg(windows)]
+fn archive_checkpoint_does_not_authorize_removing_a_later_changed_file() {
+    let f = large_archive();
+    stage(&f);
+    let active = f.open();
+    let path = Path::new("account_profiles/demo/web_Codex/浏览器/102.bin");
+    let src = f.home.legacy.profiles.join(path);
+    let dst = active.paths.profiles.join(path);
+    let old_time = dst.metadata().unwrap().modified().unwrap();
+    let mut rec = active.home.record().unwrap();
+    // 目标完成整组落盘，原件仍有写者。确认之后和重试之前发生同长度改写。
+    let busy = File::options().write(true).open(&src).unwrap();
+    assert!(cleanup(&f.home, &mut rec).is_err());
+    drop(busy);
+    let mut rec = active.home.record().unwrap();
+    let archived = &rec.cleanup.as_ref().unwrap().archived;
+    assert!(!archived.is_empty() && archived.iter().all(|v| *v));
+    fs::write(&dst, b"edit-102").unwrap();
+    File::options()
+        .write(true)
+        .open(&dst)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    assert_eq!(cleanup(&f.home, &mut rec).unwrap(), 1);
+    assert_eq!(fs::read(src).unwrap(), b"test-102");
+    assert_eq!(fs::read(dst).unwrap(), b"edit-102");
 }
 
 #[test]
@@ -831,6 +941,34 @@ fn original_changes_after_copy_are_kept_and_do_not_block_future_moves() {
     assert!(s.session().notice.contains("变更"));
     assert!(s.home.record().unwrap().cleanup.is_none());
     assert_eq!(fs::read(&p).unwrap(), b"later");
+    drop(s);
+    let status = f.open().cleanup_status().unwrap();
+    assert_eq!(status["cleanupReport"]["state"], "retained");
+    assert_eq!(status["cleanupReport"]["count"], 1);
+    assert_eq!(status["cleanupReport"]["bytes"], 5);
+    assert_eq!(status["cleanupReport"]["profiles"], 0);
+}
+
+#[test]
+fn unlisted_managed_file_prevents_a_false_cleanup_success() {
+    let f = fixture();
+    let first = stage(&f);
+    let s = f.open();
+    finish_web(&s);
+    let next = f.tmp.path().join("new");
+    fs::create_dir(&next).unwrap();
+    run(&s, preview(&s, next, false), |_, _, _| {}).unwrap();
+    drop(s);
+    let late = first.join("mail/mail.sqlite3-wal");
+    write(&late, "late");
+    let active = f.open();
+    assert!(!active.session().success);
+    let status = active.cleanup_status().unwrap();
+    assert_eq!(status["cleanupReport"]["state"], "retained");
+    assert_eq!(status["cleanupReport"]["count"], 0);
+    assert_eq!(status["cleanup"], false);
+    assert_eq!(fs::read(late).unwrap(), b"late");
+    assert!(first.join(MARK).is_file());
 }
 #[test]
 fn missing_drive_or_wrong_marker_must_not_recreate_or_revert() {
@@ -875,6 +1013,7 @@ fn location_guards_and_two_windows() {
     let active = Location {
         root: f.pick(),
         id: mail_core::id(),
+        owned: false,
     };
     assert!(s.home.target(&f.pick(), false, Some(&active)).is_err());
     assert!(s.home.target(&f.pick(), true, Some(&active)).is_err());
@@ -883,7 +1022,7 @@ fn location_guards_and_two_windows() {
         .paths
         .file(&Item {
             kind: 1,
-            name: PathBuf::from("../user.txt"),
+            name: Path::new("../user.txt").into(),
             size: 0,
             modified: 0
         })

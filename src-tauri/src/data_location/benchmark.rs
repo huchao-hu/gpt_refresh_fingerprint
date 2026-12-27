@@ -25,7 +25,10 @@ fn migration_preview_benchmark() {
         let items = enumerate(&storage.paths, &storage.stop).unwrap();
         let elapsed = start.elapsed();
         let retained = items.capacity() * std::mem::size_of::<Item>()
-            + items.iter().map(|i| i.name.capacity()).sum::<usize>();
+            + items
+                .iter()
+                .map(|i| i.name.as_os_str().len())
+                .sum::<usize>();
         let bytes = items.iter().map(|i| i.size).sum::<u64>();
         (items.len(), bytes, retained, elapsed)
     };
@@ -207,6 +210,8 @@ fn distribution(sample: &str, base: &Scan) -> Vec<Band> {
         "one" => vec![fixed(1, 256 * MIB)],
         "small" => vec![fixed(4096, 64 * KIB)],
         "compact" => vec![fixed(256, 8 * KIB), fixed(32, 384 * KIB), fixed(2, 6 * MIB)],
+        "boundary2" => vec![fixed(384, 8 * KIB), fixed(2, 6 * MIB)],
+        "boundary3" => vec![fixed(384, 8 * KIB), fixed(3, 6 * MIB)],
         "large" => vec![fixed(128, 4 * KIB), fixed(24, 6 * MIB)],
         "dense" => vec![fixed(16_384, KIB)],
         "mixed" | "full" => {
@@ -233,7 +238,7 @@ fn distribution(sample: &str, base: &Scan) -> Vec<Band> {
                 },
             ]
         }
-        _ => panic!("AEGIS_BENCH_SAMPLE 必须为 full、small、one、mixed、compact、large 或 dense"),
+        _ => panic!("不支持的 AEGIS_BENCH_SAMPLE"),
     }
 }
 

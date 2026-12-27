@@ -102,14 +102,12 @@ fn check_file(
 ) -> R<()> {
     check_stop(stop)?;
     let path = paths.file(&entry.item)?;
-    clean_path(&path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(sync)
-        .open(path)
-        .map_err(io)?;
-    let (id, hash) = reader.read_open(&mut file, None, stop, |_| {})?;
-    if id != *entry.identity || hash != entry.hash {
+    // 清理前还要核实当前目标。保留系统默认缓存，身份或长度已变化时无需读取整件。
+    let (mut file, info) = open_for_check(&path, true, sync)?.ok_or("迁移档案缺失")?;
+    if info.identity != *entry.identity
+        || info.len != entry.item.size
+        || reader.stream(&mut file, info.len, None, stop, |_| {})? != entry.hash
+    {
         return Err("档案内容或标识已变化".into());
     }
     if sync {
@@ -130,7 +128,8 @@ pub(in crate::data_location) fn verify_resuming(home: &Home, op: Option<&Transfe
     }
     let stop = AtomicBool::new(false);
     let mut pressure = bulk::Pressure::new(None);
-    let workers = drive::layout(&home.layout(op.from.as_ref()).profiles, &paths.profiles).readers();
+    let workers =
+        drive::layout(&home.layout(op.from.as_ref()).profiles, &paths.profiles).verifiers();
     bulk::with_workers(
         workers,
         false,

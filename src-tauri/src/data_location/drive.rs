@@ -4,20 +4,31 @@ use std::path::Path;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Layout {
     Solid,
+    HddToSolid,
     SeparateHdd,
     SharedHdd,
     Unknown,
 }
 
 impl Layout {
-    pub(super) fn readers(self) -> usize {
-        let limit = self.copy_width(0);
+    pub(super) fn copy_workers(self) -> usize {
+        let limit = if self == Self::Solid { 5 } else { 3 };
+        std::thread::available_parallelism().map_or(3, |n| n.get().min(limit))
+    }
+
+    pub(super) fn solid_target(self) -> bool {
+        matches!(self, Self::Solid | Self::HddToSolid)
+    }
+
+    // 重启后只读目标盘，不必继续受源盘寻道速度限制。
+    pub(super) fn verifiers(self) -> usize {
+        let limit = if self.solid_target() { 5 } else { 3 };
         std::thread::available_parallelism().map_or(3, |n| n.get().min(limit))
     }
 
     pub(super) fn confirmations(self) -> usize {
         let limit = match self {
-            Self::Solid | Self::SeparateHdd => 12,
+            Self::Solid | Self::SeparateHdd | Self::HddToSolid => 12,
             Self::SharedHdd => 10,
             Self::Unknown => 8,
         };
@@ -28,15 +39,14 @@ impl Layout {
     pub(super) fn removals(self) -> usize {
         let limit = match self {
             Self::Solid | Self::SeparateHdd => 3,
-            Self::SharedHdd | Self::Unknown => 2,
+            Self::HddToSolid | Self::SharedHdd | Self::Unknown => 2,
         };
         std::thread::available_parallelism().map_or(2, |n| n.get().min(limit))
     }
 
-    pub(super) fn copy_width(self, large_files: usize) -> usize {
+    pub(super) fn large_writers(self) -> usize {
         match self {
-            // 不足三个大文件时不会出现三路大文件交错写入，保留小文件吞吐。
-            Self::SeparateHdd if large_files >= 3 => 2,
+            Self::SeparateHdd => 2,
             Self::Solid => 5,
             _ => 3,
         }
@@ -75,13 +85,11 @@ fn classify(src: u32, dst: u32, mut penalty: impl FnMut(u32) -> Option<bool>) ->
             None => Layout::Unknown,
         };
     }
-    if source != Some(false) {
-        return Layout::Unknown;
-    }
-    match penalty(dst) {
-        Some(false) => Layout::Solid,
-        Some(true) => Layout::SeparateHdd,
-        None => Layout::Unknown,
+    match (source, penalty(dst)) {
+        (Some(false), Some(false)) => Layout::Solid,
+        (Some(false), Some(true)) => Layout::SeparateHdd,
+        (Some(true), Some(false)) => Layout::HddToSolid,
+        _ => Layout::Unknown,
     }
 }
 
@@ -231,10 +239,10 @@ mod tests {
     #[test]
     fn only_separate_solid_to_rotating_disk_limits_large_batches() {
         use Layout::*;
-        for layout in [Unknown, SharedHdd, SeparateHdd, Solid] {
-            assert!(layout.copy_width(2) >= 3);
-            assert_eq!(layout.copy_width(3) == 2, layout == SeparateHdd);
-            assert!(layout.readers() <= 5);
+        for layout in [Unknown, SharedHdd, SeparateHdd, Solid, HddToSolid] {
+            assert_eq!(layout.large_writers() == 2, layout == SeparateHdd);
+            assert!(layout.copy_workers() <= 5);
+            assert!(layout.verifiers() <= 5);
             assert!(layout.confirmations() <= 12);
             assert!(layout.removals() <= 3);
         }
@@ -258,11 +266,12 @@ mod tests {
     }
 
     #[test]
-    fn distinct_devices_require_known_seek_costs_and_a_solid_source() {
+    fn distinct_devices_require_both_seek_costs_and_respect_direction() {
         for (src, dst, expected) in [
             (Some(false), Some(false), Layout::Solid),
             (Some(false), Some(true), Layout::SeparateHdd),
-            (Some(true), Some(false), Layout::Unknown),
+            (Some(true), Some(false), Layout::HddToSolid),
+            (Some(true), None, Layout::Unknown),
             (Some(true), Some(true), Layout::Unknown),
             (None, Some(false), Layout::Unknown),
             (Some(false), None, Layout::Unknown),
@@ -272,6 +281,19 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn rotating_source_uses_ordered_copy_and_independent_solid_verification() {
+        let layout = Layout::HddToSolid;
+        assert!(layout.copy_workers() <= 3);
+        assert!(layout.large_writers() >= layout.copy_workers());
+        assert_eq!(layout.verifiers(), Layout::Solid.verifiers());
+        assert_eq!(layout.confirmations(), Layout::Solid.confirmations());
+        assert_eq!(layout.removals(), Layout::SharedHdd.removals());
+        assert!(!Layout::Unknown.solid_target());
+        assert!(!Layout::SharedHdd.solid_target());
+        assert!(!Layout::SeparateHdd.solid_target());
     }
 
     #[cfg(windows)]

@@ -36,6 +36,9 @@ type R<T> = Result<T, String>;
 struct Location {
     root: PathBuf,
     id: String,
+    // 旧版记录无法确认根目录的归属。只移除明确由本应用创建的专用目录。
+    #[serde(default)]
+    owned: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Marker {
@@ -71,8 +74,59 @@ struct Record {
     cleanup: Option<Transfer>,
     #[serde(default)]
     legacy_cleanup: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_cleanup: Option<Retained>,
 }
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct Retained {
+    count: usize,
+    bytes: u64,
+    profiles: usize,
+    #[serde(default)]
+    directory: bool,
+}
+
 impl Record {
+    fn directory_retained(&self) -> bool {
+        self.last_cleanup.as_ref().is_some_and(|r| r.directory)
+    }
+
+    fn cleanup_report(&self) -> Value {
+        let (state, reason, totals) = if self.cleanup.is_some() {
+            (
+                "pending",
+                "旧文件仍在使用或暂时无法核对。请检查磁盘连接并稍后重试。",
+                None,
+            )
+        } else if let Some(r) = self.last_cleanup.as_ref() {
+            match (r.count, r.directory) {
+                (_, true) => (
+                    "retained",
+                    "旧目录未能安全移除，请检查旧位置。新数据可正常使用。",
+                    Some(r),
+                ),
+                (0, false) => ("done", "已核对并清理本次迁移的旧数据。", Some(r)),
+                _ if r.profiles > 0 => (
+                    "retained",
+                    "档案组已被移动或替换，无法确认的旧副本已保留。",
+                    Some(r),
+                ),
+                _ => (
+                    "retained",
+                    "部分文件已变化或缺少可核对的副本，原件已保留。",
+                    Some(r),
+                ),
+            }
+        } else {
+            return Value::Null;
+        };
+        let count = totals.map_or(0, |r| r.count);
+        let profiles = totals.map_or(0, |r| r.profiles);
+        json!({"state":state, "reason":reason, "count":count, "profiles":profiles,
+               "changed":count.saturating_sub(profiles), "bytes":totals.map_or(0, |r| r.bytes)})
+    }
+
     fn original() -> Self {
         Self {
             version: 1,
@@ -263,11 +317,13 @@ impl Home {
             }
             discard(self, &op);
             rec.pending = None;
+            rec.last_cleanup = None;
             self.save(rec)?;
             return Ok((format!("迁移未生效，仍使用原位置。{err}"), op.watcher));
         }
         rec.active = Some(op.to.clone());
         rec.pending = None;
+        rec.last_cleanup = None;
         rec.cleanup = Some(op.clone());
         rec.legacy_cleanup = op.from.is_none();
         self.save(rec)?;
@@ -308,6 +364,7 @@ pub(crate) struct Storage {
     pub exiting: AtomicBool,
     gate: RwLock<()>,
     record_lock: Mutex<()>,
+    settings_lock: Mutex<()>,
     home: Home,
     access: Access,
     root: Option<Location>,
@@ -410,6 +467,11 @@ impl Storage {
                     Err(BUSY.into())
                 };
                 match result {
+                    Ok(0) if rec.directory_retained() => {
+                        status = Cleanup::Kept(0);
+                        session.success = false;
+                        session.notice = "迁移成功，旧目录未能安全移除，请检查旧位置。".into();
+                    }
                     Ok(0) => {
                         status = Cleanup::Done;
                         session.success = true;
@@ -461,6 +523,7 @@ impl Storage {
             exiting: AtomicBool::new(false),
             gate: RwLock::new(()),
             record_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
             stop: AtomicBool::new(false),
             measure_stop: AtomicBool::new(false),
             flush: Mutex::new(None),

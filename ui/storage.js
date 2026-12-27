@@ -22,10 +22,14 @@
   const stepIndex = phase => copyStages.includes(phase) ? 1 : phases.findIndex(([key]) => key === phase);
   const boot = () => store.boot;
   const current = () => boot().unified ? boot().path : "分散存储";
-  const cleanupPending = () => !!(boot().cleaning || boot().cleanup || boot().cleanupId || boot().legacyCleanup);
+  const fileCleanupPending = () => boot().cleanupReport
+    ? boot().cleanupReport.state === "pending" : !!(boot().cleanup || boot().cleanupId);
+  const cleanupPending = () => boot().cleaning || fileCleanupPending() || boot().legacyCleanup;
+  const cleanupState = () => boot().cleanupReport?.state ?? legacyResult;
+  const retainedTitle = () => boot().cleanupReport?.count === 0 ? "旧目录待核对" : "已保留部分旧文件";
   let info, showing = false, measuring = false, generation = 0, busy = false;
   let progress, listening, subscribed = false, confirming = false, openDetailsAfterMeasure = false;
-  let refreshCleanupSheet, cleanupNotice, checkCleanup, backgroundCleanup = false;
+  let refreshCleanupSheet, cleanupNotice, legacyResult, checkCleanup, backgroundCleanup = false;
 
   function size(bytes) {
     const units = ["B", "KB", "MB", "GB", "TB"];
@@ -83,6 +87,21 @@
     if (!Number.isFinite(ms) || ms < 0) return "";
     return ms < 100 ? "不足 0.1 秒" : Math.round(ms / 100) / 10 + " 秒";
   }
+  // 只展示原生汇总，避免在清理结果中列出旧文件路径或账号信息。
+  function cleanupRows() {
+    const report = boot().cleanupReport;
+    if (!report || boot().cleaning) return [];
+    const { state, count, bytes, profiles, changed, reason } = report;
+    if (state === "done") return boot().legacyCleanup ? [] : [note(reason || "旧数据已清理。", "success")];
+    const retained = state === "retained";
+    const rows = [note(reason || (retained ? "未通过核对的旧文件会保留。" : "旧文件暂时无法清理。"), "warning")];
+    if (count > 0) {
+      const categories = [profiles && "账号档案 " + profiles + " 个", changed && "其他文件 " + changed + " 个"];
+      rows.push(box(item((retained ? "已保留 " : "待清理 ") + count + " 个旧文件",
+        categories.filter(Boolean).join(" · "), size(bytes))));
+    }
+    return rows;
+  }
   // 明细来自本次交接。缺少耗时或状态时不根据后续阶段推断成功。
   function historyRows() {
     const summary = boot().migration;
@@ -95,8 +114,13 @@
       [attempt, elapsed && (backgroundCleanup ? "前台用时 " : "总用时 ") + elapsed].filter(Boolean).join(" · "));
     const steps = summary.steps.map(({ label, status, ms }, i) => {
       if (i === phases.length - 1) {
+        const state = cleanupState();
         if (backgroundCleanup) ms = null;
         if (boot().cleaning) status = "后台处理中";
+        else if (state && cleanupPending()) status = "待重试";
+        else if (state === "retained") status = boot().cleanupReport?.count
+          ? "已保留 " + boot().cleanupReport.count + " 个文件" : "旧目录待核对";
+        else if (state === "done") status = "已完成";
         else if (cleanupPending() && ["已完成", "正在清理设置", "后台处理中"].includes(status)) status = "待清理";
       }
       const entry = item(label, "", [status || "未记录", duration(ms)].filter(Boolean).join(" · "));
@@ -118,9 +142,14 @@
     pickButton.disabled = !!(locked || confirming || pending || boot().readonly || boot().failed);
     detailsButton.disabled = locked || !info;
     measureButton.disabled = locked;
-    el("storagePending").hidden = !pending;
-    if (pending) el("storagePending").querySelector("span").textContent =
-      boot().cleaning ? "文件核对和旧数据清理正在后台进行" : "部分旧数据待清理";
+    const report = boot().cleanupReport;
+    const footer = el("storagePending");
+    footer.hidden = !pending && report?.state !== "retained";
+    if (footer.hidden) return;
+    const label = footer.querySelector("span");
+    if (boot().cleaning) label.textContent = "文件核对和旧数据清理正在后台进行";
+    else if (pending) label.textContent = "部分旧数据待清理";
+    else label.textContent = report.count ? "已保留 " + report.count + " 个旧文件 · " + size(report.bytes) : "旧目录待核对";
   }
   function paintUsage() {
     el("storageTotal").textContent = size(info.totalBytes);
@@ -209,7 +238,7 @@
     if (!pickButton.disabled) buttons.push(main("更改位置", pick));
     sheet("存储明细", [
       item("当前存储", path(current())), box(...rows),
-      ...historyRows(),
+      ...cleanupRows(), ...historyRows(),
       note("仅迁移 Codex Aegis 管理的数据。官方 Codex、Cockpit Tools 和手动另存的附件、导出文件留在原位。"),
     ], buttons);
     refreshCleanupSheet = details;
@@ -441,20 +470,24 @@
       refreshCleanupSheet = cleanupResult;
       return;
     }
+    const rows = cleanupRows();
     if (!cleanupPending()) {
-      const kept = cleanupNotice?.includes("已保留");
-      sheet(kept ? "已保留部分旧文件" : "旧数据清理完成", [
-        note(cleanupNotice || "已完成核对，当前目录不受影响。", kept ? "warning" : "success"), ...historyRows(),
-      ], [main("完成", () => dialog.close())]);
+      const kept = cleanupState() === "retained";
+      if (!rows.length) rows.push(note(cleanupNotice || "已完成核对，当前目录不受影响。", kept ? "warning" : "success"));
+      sheet(kept ? retainedTitle() : "旧数据清理完成", [...rows, ...historyRows()],
+        [main("完成", () => dialog.close())]);
       return;
     }
-    const message = cleanupNotice || (boot().noticeKind === "warning" && boot().notice)
-      || "部分旧数据暂时无法清理。下次启动会重试，期间更改过的文件将保留。";
+    if (boot().legacyCleanup) rows.push(note("旧版界面数据未清理，请重试。", "warning"));
+    if (!rows.length) rows.push(note(cleanupNotice || (boot().noticeKind === "warning" && boot().notice)
+      || "部分旧数据暂时无法清理。下次启动会重试，期间更改过的文件将保留。", "warning"));
     const buttons = [button("返回设置", settings)];
     if (!boot().readonly) buttons.push(main("重试清理", retryCleanup));
     sheet("部分旧数据待清理", [
-      box(item("已启用新目录", path(current()))), note(message, "warning"),
-      node("p", "已完成迁移，无需重新迁移。稍后可再次清理未完成的项目，期间更改过的文件会保留。"),
+      box(item("已启用新目录", path(current()))), ...rows,
+      node("p", fileCleanupPending()
+        ? "已完成迁移，无需重新迁移。稍后可再次清理未完成的项目，期间更改过的文件会保留。"
+        : "重试只会清理旧版界面数据，不会删除已保留的文件。"),
       ...historyRows(),
     ], buttons);
   }
@@ -463,16 +496,12 @@
   function updateCleanup(status, message = status.notice) {
     const data = boot();
     data.cleanupId = status.cleanupId || "";
-    // 已保留有变化的文件也会带有警告，但没有待清理记录时无需重试。
+    data.cleanupReport = status.cleanupReport ?? null;
     data.cleanup = status.cleanup ?? status.success === false;
     data.cleaning = !!status.cleaning;
-    cleanupNotice = data.legacyCleanup && !data.cleanup && !data.cleanupId
-      ? "旧版界面数据未清理，请重试。" : message;
-    const step = data.migration?.steps?.[phases.length - 1];
-    if (step && !step.status?.includes("已保留")) {
-      if (message?.includes("已保留")) step.status = "已保留有变化的文件";
-      else step.status = cleanupPending() ? "待重试" : "已完成";
-    }
+    cleanupNotice = message;
+    // 旧版完成通知用 success 和待清理记录区分保留与失败，不解析本地化文案。
+    legacyResult = fileCleanupPending() ? "pending" : status.success === false ? "retained" : "done";
     controls();
   }
 
@@ -520,13 +549,15 @@
         await store.cleanupLegacy();
         warning();
       }
-      if (boot().cleanupId || boot().cleanup) {
-        const message = await invoke("storage_retry_cleanup");
-        // 原生已受理时，短暂的通信错误不能立即放开重复重试。
-        const status = await invoke("storage_cleanup_status").catch(() => ({ cleanup: true, cleaning: true }));
+      if (fileCleanupPending()) {
+        // 即使重试失败，原生也可能更新了报告。已受理但补查失败时继续等待后台结果。
+        const message = await invoke("storage_retry_cleanup").catch(() => null);
+        const status = await invoke("storage_cleanup_status").catch(() => ({
+          cleanup: true, cleaning: message !== null, notice: "暂时无法读取清理结果，请稍后重试。",
+        }));
         updateCleanup(status, status.notice || message);
         if (boot().cleaning) observeCleanup();
-      } else updateCleanup({}, "已核对旧版界面数据。");
+      } else if (!cleanupState()) updateCleanup({}, "已核对旧版界面数据。");
     } catch (err) { cleanupNotice = String(err); }
     finally { busy = false; controls(); }
     cleanupResult();
@@ -642,20 +673,26 @@
     if (confirming) await refreshSummary(legacyFailed, legacyMs);
     const id = boot().migration?.id;
     // 后台工作也可能在 bootstrap 返回前结束，此时交接摘要还停在第六步。
-    if (boot().migration?.steps?.[phases.length - 1]?.status === "后台处理中") boot().cleaning = true;
+    if (boot().migration?.steps?.[phases.length - 1]?.status === "后台处理中") {
+      backgroundCleanup = true;
+      if (!boot().cleanupReport) boot().cleaning = true;
+    }
     if (boot().cleaning) {
       controls();
       observeCleanup();
     }
-    if (!boot().notice && !id) return;
+    // 上次清理的汇总只留在设置中，普通启动不重复弹出历史结果。
+    if (!boot().notice && !id && !cleanupPending()) return;
     if (cleanupPending()) {
       cleanupResult();
     } else if (!dialog.open || id) {
-      const ok = boot().noticeKind === "success";
-      sheet(ok ? "迁移完成" : "应用数据位置", [
+      const state = cleanupState();
+      const ok = state ? state === "done" : boot().noticeKind === "success";
+      const rows = cleanupRows();
+      if (!rows.length && boot().notice) rows.push(note(boot().notice, ok ? "success" : "warning"));
+      sheet(state === "retained" ? retainedTitle() : ok ? "迁移完成" : "应用数据位置", [
         box(item("当前数据目录", path(current()))),
-        ...(boot().notice ? [note(boot().notice, ok ? "success" : "warning")] : []),
-        ...historyRows(),
+        ...rows, ...historyRows(),
       ], [button("查看存储明细", () => {
         openDetailsAfterMeasure = true;
         settings();

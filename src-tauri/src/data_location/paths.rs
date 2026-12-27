@@ -337,11 +337,12 @@ fn reject_link(m: &fs::Metadata) -> R<()> {
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
 pub(super) struct Item {
     pub kind: usize,
-    pub name: PathBuf,
+    // 相对路径在入表后不再拼接。紧凑持有，磁盘清单仍为原来的字符串格式。
+    pub name: Box<Path>,
     pub size: u64,
     pub modified: u128,
 }
-fn allowed(kind: usize, p: &Path) -> bool {
+pub(super) fn allowed(kind: usize, p: &Path) -> bool {
     if p.components().any(|c| !matches!(c, Component::Normal(_))) {
         return false;
     }
@@ -416,7 +417,10 @@ fn list_dir(
         check_stop(stop)?;
         let e = e.map_err(io)?;
         let name = e.file_name();
-        let p = rel.join(&name);
+        // 深层档案的相对路径会在两份清单中同时驻留。一次分配，避免 join 扩容后保留多余容量。
+        let mut p = PathBuf::with_capacity(rel.as_os_str().len() + 1 + name.len());
+        p.push(rel);
+        p.push(&name);
         let is_dir = e.file_type().map_err(io)?.is_dir();
         let nested = match kind {
             1 if rel.as_os_str().is_empty() => p == Path::new("account_profiles"),
@@ -456,7 +460,7 @@ fn list_dir(
             }
             visit(Item {
                 kind,
-                name: p,
+                name: p.into_boxed_path(),
                 size: m.len(),
                 modified: stamp(&m),
             });
@@ -487,7 +491,7 @@ pub(super) fn visit_files(paths: &Paths, stop: &AtomicBool, mut visit: impl FnMu
                 }
                 visit(Item {
                     kind: i,
-                    name: PathBuf::from("close-behavior.json"),
+                    name: Path::new("close-behavior.json").into(),
                     size: m.len(),
                     modified: stamp(&m),
                 });
@@ -513,7 +517,7 @@ pub(super) fn scan(paths: &Paths, stop: &AtomicBool) -> R<Scan> {
         stats.count += 1;
         stats.bytes = stats.bytes.saturating_add(item.size);
         if item.kind == 0 {
-            stats.mail.push(item.name);
+            stats.mail.push(item.name.into_path_buf());
         }
     })?;
     Ok(stats)

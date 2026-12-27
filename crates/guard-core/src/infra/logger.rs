@@ -30,6 +30,12 @@ impl AuditLogger {
         *self.suspended.lock().unwrap_or_else(|e| e.into_inner()) = paused;
     }
 
+    /// 迁移收尾时与日志追加、轮转串行，避免校验句柄短暂占用日志导致漏写。
+    pub fn with_log_locked<T>(&self, check: impl FnOnce() -> T) -> T {
+        let _guard = self.suspended.lock().unwrap_or_else(|e| e.into_inner());
+        check()
+    }
+
     pub fn info(&self, message: &str) {
         self.write_line("INFO", message);
     }

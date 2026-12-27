@@ -15,10 +15,16 @@ pub(crate) async fn storage_bootstrap(state: State<'_, Arc<AppRuntimeState>>) ->
 
 fn bootstrap(state: &AppRuntimeState) -> R<Value> {
     let s = &state.storage;
-    let r = if s.repair_record {
-        Record::original()
-    } else {
-        s.home.record()?
+    let (r, cleaning) = loop {
+        let cleaning = s.cleaning.load(SeqCst);
+        let r = if s.repair_record {
+            Record::original()
+        } else {
+            s.home.record()?
+        };
+        if cleaning == s.cleaning.load(SeqCst) {
+            break (r, cleaning);
+        }
     };
     let d = &s.paths.settings;
     let initial = s.root.is_some() && !s.recovery;
@@ -33,7 +39,8 @@ fn bootstrap(state: &AppRuntimeState) -> R<Value> {
         "preferences": {},
         "legacyCleanup": legacy,
         "cleanup": r.cleanup.is_some(),
-        "cleaning": s.cleaning.load(SeqCst),
+        "cleanupReport": r.cleanup_report(),
+        "cleaning": cleaning,
         "migrationId": s.migration_id(),
         "legacyPreferences": {},
         "legacyBackground": null,
@@ -579,12 +586,14 @@ pub(crate) async fn storage_retry_cleanup(
         s.require_lock(&app, s.access.downgrade())?;
         let kept = result?;
         let mut ss = s.session();
-        ss.notice = if kept == 0 {
+        ss.notice = if rec.directory_retained() {
+            "旧目录未能安全移除，请检查旧位置。".into()
+        } else if kept == 0 {
             "旧数据已清理".into()
         } else {
             format!("已保留 {kept} 个无法核对的旧文件，不会再自动删除。")
         };
-        ss.success = kept == 0;
+        ss.success = kept == 0 && !rec.directory_retained();
         Ok(ss.notice.clone())
     })
     .await
@@ -620,7 +629,10 @@ pub(crate) async fn storage_relocate(
             else {
                 return Ok(false);
             };
-            loc.root = path;
+            if path != loc.root {
+                loc.owned = false;
+                loc.root = path;
+            }
         }
         let _g = s.gate.try_write().map_err(|_| BUSY)?;
         s.acquire_exclusive(&app)?;

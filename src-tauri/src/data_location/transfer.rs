@@ -6,6 +6,7 @@ use std::time::Instant;
 mod archives;
 mod bulk;
 mod copier;
+mod empty_dirs;
 mod manifest;
 mod removal;
 pub(super) use archives::verify_resuming;
@@ -81,7 +82,7 @@ fn covers(files: &Inventory) -> R<()> {
     for original in &files.source {
         let target = matching(&mut targets, original)?;
         if !is_database(&original.item)
-            && !(original.item.kind == 2 && original.item.name == Path::new(PREFS))
+            && !(original.item.kind == 2 && original.item.name.as_ref() == Path::new(PREFS))
             && original.hash != target.hash
         {
             return Err("目标文件内容校验失败".into());
@@ -91,9 +92,15 @@ fn covers(files: &Inventory) -> R<()> {
 }
 
 // 两份清单均按类别和路径排序，目标可能多出首次迁移时生成的偏好文件。
-fn matching<'a>(targets: &mut std::slice::Iter<'a, Entry>, original: &Entry) -> R<&'a Entry> {
+fn matching<T: std::borrow::Borrow<Entry>>(
+    targets: &mut impl Iterator<Item = T>,
+    original: &Entry,
+) -> R<T> {
     targets
-        .find(|t| t.item.kind == original.item.kind && t.item.name == original.item.name)
+        .find(|t| {
+            let item = &t.borrow().item;
+            item.kind == original.item.kind && item.name == original.item.name
+        })
         .ok_or_else(|| "目标目录缺少已登记的文件".into())
 }
 
@@ -206,6 +213,46 @@ const STREAM_BYTES: usize = 128 * 1024;
 #[derive(Default)]
 struct Reader {
     buf: Vec<u8>,
+    verify_buffer: usize,
+    // 近期需要再次核对时，让系统按可用内存管理文件缓存，无需在进程中保留文件内容。
+    reuse_cache: bool,
+}
+
+fn open_input(path: &Path, reuse_cache: bool) -> R<Option<(File, FileInfo)>> {
+    open_for_check(path, reuse_cache, false)
+}
+
+// 普通磁盘路径逐级检查父目录，叶文件在同一打开句柄上验证，避免额外查询一次属性。
+fn open_for_check(path: &Path, _reuse_cache: bool, sync: bool) -> R<Option<(File, FileInfo)>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(sync);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+        };
+        clean_path(path.parent().ok_or("缺少文件目录")?)?;
+        // 流式摘要始终从头读到 EOF，提示系统预读并尽早回收已读缓存。
+        let scan = if _reuse_cache {
+            0
+        } else {
+            FILE_FLAG_SEQUENTIAL_SCAN
+        };
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | scan);
+    }
+    #[cfg(not(windows))]
+    clean_path(path)?;
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+    };
+    let info = file_info(&file)?;
+    if !info.regular {
+        return Err("迁移文件已被替换或指向链接".into());
+    }
+    Ok(Some((file, info)))
 }
 
 impl Reader {
@@ -217,21 +264,9 @@ impl Reader {
         advance: impl FnMut(u64),
     ) -> R<(String, FileHash)> {
         check_stop(stop)?;
-        clean_path(path)?;
-        let mut input = File::open(path).map_err(io)?;
-        self.read_open(&mut input, out, stop, advance)
-    }
-
-    fn read_open(
-        &mut self,
-        input: &mut File,
-        out: Option<&mut File>,
-        stop: &AtomicBool,
-        advance: impl FnMut(u64),
-    ) -> R<(String, FileHash)> {
-        let (id, length) = identity_and_len(input)?;
-        let hash = self.stream(input, length, out, stop, advance)?;
-        Ok((id, hash))
+        let (mut input, info) = open_input(path, self.reuse_cache)?.ok_or("迁移文件不存在")?;
+        let hash = self.stream(&mut input, info.len, out, stop, advance)?;
+        Ok((info.identity, hash))
     }
 
     fn stream(
@@ -245,8 +280,8 @@ impl Reader {
         // 只在首次遇到更大的文件时扩容。读取到 EOF，不能因预览大小过时而截断文件。
         let limit = if out.is_some() {
             STREAM_BYTES
-        } else if length >= 1024 * 1024 {
-            32 * 1024
+        } else if length >= bulk::LARGE {
+            self.verify_buffer.max(32 * 1024)
         } else {
             16 * 1024
         };
@@ -294,7 +329,7 @@ impl Transfer {
     }
 }
 fn is_database(i: &Item) -> bool {
-    i.kind == 0 && i.name == Path::new(DB)
+    i.kind == 0 && i.name.as_ref() == Path::new(DB)
 }
 fn database_quiet(dir: &Path) -> R<()> {
     for s in ["-wal", "-journal"] {
@@ -504,7 +539,7 @@ impl Job<'_> {
         }
         if pv.scan.mail.iter().any(|name| {
             files
-                .binary_search_by(|f| (f.kind, &f.name).cmp(&(0, name)))
+                .binary_search_by(|f| (f.kind, f.name.as_ref()).cmp(&(0, name.as_path())))
                 .is_err()
         }) {
             return Err("原邮箱库或备份已变化，请重新检查".into());
@@ -513,6 +548,7 @@ impl Job<'_> {
             from: s.root.clone(),
             to: Location {
                 root: target,
+                owned: pv.sub,
                 // 预览标识由后端生成且只能消费一次，跨进程重启后用它核对同一份副本。
                 id: pv.id.clone(),
             },
@@ -603,7 +639,7 @@ impl Job<'_> {
         let grouped = critical >= 8
             && match layout {
                 drive::Layout::SharedHdd | drive::Layout::SeparateHdd => true,
-                drive::Layout::Solid => false,
+                drive::Layout::Solid | drive::Layout::HddToSolid => false,
                 drive::Layout::Unknown => drive::seek_penalty(&dst.profiles),
             };
         let database = files.iter().position(is_database);
@@ -700,33 +736,36 @@ fn unchanged(path: &Path, e: &Entry, reader: &mut Reader) -> bool {
 
 // 内容已变化应保留旧件；共享冲突、临时断开等读取错误需保留任务，以便下次重试。
 fn compare_file(path: &Path, e: &Entry, reader: &mut Reader, stop: &AtomicBool) -> R<bool> {
-    clean_path(path)?;
-    let mut file = match File::open(path) {
-        Ok(f) => f,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(io(error)),
+    let Some((mut file, info)) = open_input(path, reader.reuse_cache)? else {
+        return Ok(false);
     };
-    let (identity, len) = identity_and_len(&file)?;
-    if len != e.item.size || identity != *e.identity {
+    if info.len != e.item.size || info.identity != *e.identity {
         return Ok(false);
     }
-    Ok(reader.stream(&mut file, len, None, stop, |_| {})? == e.hash)
+    Ok(reader.stream(&mut file, info.len, None, stop, |_| {})? == e.hash)
 }
 pub(super) fn verify_target(
     home: &Home,
     op: &Transfer,
     mut progress: impl FnMut(u64, u64),
 ) -> R<()> {
+    #[cfg(test)]
+    let started = Instant::now();
     let marker = home.check(&op.to)?;
     let dst = Paths::unified(&op.to.root);
     let inventory = op.inventory(home)?;
     covers(&inventory)?;
     drop(inventory.source);
+    #[cfg(test)]
+    let loaded = started.elapsed();
     let total = inventory.destination.len() as u64;
     let mut tick = Instant::now();
     let mut done = 0;
     progress(0, total);
     let verify = |reader: &mut Reader, entry: &Entry| -> R<()> {
+        // 首次读回复用 64 KiB 缓冲。后台确认线程更多，仍保留其 32 KiB 上限。
+        reader.verify_buffer = 64 * 1024;
+        reader.reuse_cache = total <= bulk::WINDOW as u64;
         if !unchanged(&dst.file(&entry.item)?, entry, reader) {
             return Err("新目录文件缺失或内容已变化".into());
         }
@@ -741,7 +780,7 @@ pub(super) fn verify_target(
     };
     if op.background {
         let layout = drive::layout(&home.layout(op.from.as_ref()).profiles, &dst.profiles);
-        bulk::with_workers(layout.readers(), false, verify, |pool| {
+        bulk::with_workers(layout.verifiers(), false, verify, |pool| {
             for window in inventory.destination.chunks(bulk::WINDOW) {
                 pool.run(window, &mut on_verified)?;
             }
@@ -755,16 +794,31 @@ pub(super) fn verify_target(
         }
     }
     drop(inventory.destination);
+    #[cfg(test)]
+    let checked = started.elapsed();
     progress(total, total);
     for dir in dst.dirs() {
         tempfile::NamedTempFile::new_in(dir).map_err(io)?;
     }
+    #[cfg(test)]
+    let writable = started.elapsed();
     if marker.mail {
         let lock = lock_file(&dst.mail.join("writer.lock"))?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| BUSY)?;
         mail_core::migration::verify(&dst.mail.join(DB), true)?;
     }
-    prefs::verify(&dst)
+    prefs::verify(&dst)?;
+    #[cfg(test)]
+    if std::env::var_os("AEGIS_BENCH_SAMPLE").is_some() {
+        eprintln!(
+            "load_ns={} readback_ns={} writable_ns={} db_prefs_ns={}",
+            loaded.as_nanos(),
+            (checked - loaded).as_nanos(),
+            (writable - checked).as_nanos(),
+            (started.elapsed() - writable).as_nanos()
+        );
+    }
+    Ok(())
 }
 pub(super) fn verify_original(home: &Home, op: &Transfer) -> R<()> {
     let mut reader = Reader::default();
@@ -892,9 +946,10 @@ pub(super) fn cleanup_running(
         new: &new,
         keep: &keep,
         live,
+        solid_target: layout.solid_target(),
     };
     let workers = if op.background { layout.removals() } else { 0 };
-    let changed = cleaner.run(items, workers, &mut pressure, progress)?;
+    let mut changed = cleaner.run(items, workers, &mut pressure, progress)?;
     #[cfg(test)]
     if op.background && std::env::var_os("AEGIS_BENCH_SAMPLE").is_some() {
         println!(
@@ -932,19 +987,37 @@ pub(super) fn cleanup_running(
         rec.legacy_cleanup = current.legacy_cleanup;
     }
     rec.cleanup = None;
+    let kept = changed.count;
+    // 提交清单后才允许删除旧位置标记。收尾过程中断时不能误报已清理完毕。
+    changed.directory = kept == 0 && old_root.is_some();
+    rec.last_cleanup = Some(changed);
     home.save(rec)?;
+    let _ = fs::remove_file(file);
+    if kept > 0 {
+        return Ok(kept);
+    }
     drop(commit);
     drop(gate);
-    let _ = fs::remove_file(file);
-    if changed > 0 {
-        return Ok(changed);
-    }
     if let Some(root) = old_root {
-        let marker = root.root.join(MARK);
-        if load::<Marker>(&marker).is_ok_and(|m| m.id == root.id) {
-            let _ = fs::remove_file(marker);
-            for dir in old.dirs() {
-                let _ = fs::remove_dir(dir);
+        let owned = root.owned
+            && root
+                .root
+                .file_name()
+                .is_some_and(|name| name == "AegisData");
+        if empty_dirs::finish(&old, &root, owned) {
+            // 仅更新展示结果，不能再用旧清单重放删除。
+            let _gate = live
+                .map(|s| s.storage.gate.read().map_err(|_| BUSY))
+                .transpose()?;
+            let _commit = live.map(|s| s.storage.lock_record()).transpose()?;
+            let mut current = home.record()?;
+            if current.active == rec.active
+                && current.cleanup.is_none()
+                && current.pending.is_none()
+            {
+                current.last_cleanup = Some(Retained::default());
+                home.save(&current)?;
+                *rec = current;
             }
         }
     }

@@ -1,14 +1,41 @@
 use super::*;
 use std::collections::HashSet;
 
+#[cfg(test)]
+mod update_tests;
+mod updates;
+
 pub(super) struct Cleanup<'a> {
     pub old: &'a Paths,
     pub new: &'a Paths,
     pub keep: &'a HashSet<PathBuf>,
     pub live: Option<&'a AppRuntimeState>,
+    pub solid_target: bool,
 }
 
 impl Cleanup<'_> {
+    fn keep_profile(&self, item: &Item) -> bool {
+        item.kind == 1 && !self.keep.is_empty() && self.keep.contains(&archives::profile(item))
+    }
+
+    fn retained(&self, item: &Item, changed: &mut Retained) -> R<()> {
+        // 重试时整组保留的档案可能只剩部分文件，按当前仍在旧位置的实际大小统计。
+        let path = self.old.file(item)?;
+        clean_path(&path)?;
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(m) if m.is_file() => m,
+            Ok(_) => return Err("旧文件已变为其他类型，请检查后重试".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(e)),
+        };
+        changed.count += 1;
+        changed.bytes = changed.bytes.saturating_add(metadata.len());
+        if self.keep_profile(item) {
+            changed.profiles += 1;
+        }
+        Ok(())
+    }
+
     fn remove(
         &self,
         reader: &mut Reader,
@@ -18,7 +45,7 @@ impl Cleanup<'_> {
     ) -> R<bool> {
         check_stop(stop)?;
         let item = &source.item;
-        if item.kind == 1 && !self.keep.is_empty() && self.keep.contains(&archives::profile(item)) {
+        if self.keep_profile(item) {
             return Ok(false);
         }
         let path = self.old.file(item)?;
@@ -30,7 +57,7 @@ impl Cleanup<'_> {
             target,
         };
         if !is_database(item) {
-            return pair.remove(reader, stop, self.live);
+            return pair.remove(reader, stop, self.live, self.solid_target);
         }
         clean_path(&path)?;
         if !exists(&path)? {
@@ -40,7 +67,7 @@ impl Cleanup<'_> {
         let lock = lock_file(&lock_path)?;
         FileExt::try_lock_exclusive(&lock).map_err(|_| BUSY)?;
         database_quiet(&self.old.mail)?;
-        if !pair.remove(reader, stop, self.live)? {
+        if !pair.remove(reader, stop, self.live, false)? {
             return Ok(false);
         }
         for suffix in ["-wal", "-journal", "-shm"] {
@@ -57,22 +84,23 @@ impl Cleanup<'_> {
         workers: usize,
         pressure: &mut bulk::Pressure<'_>,
         mut progress: impl FnMut(u64, u64),
-    ) -> R<usize> {
+    ) -> R<Retained> {
         let idle = AtomicBool::new(false);
         let stop = self.live.map_or(&idle, |s| &s.storage.exiting);
         let mut remaining = 0;
-        let mut changed = 0;
+        let mut changed = Retained::default();
         let total = items.source.len() as u64;
         let mut done = 0;
         let mut tick = Instant::now();
-        let mut targets = items.destination.iter();
+        // 两端条目随窗口一起释放，不把已处理目标的路径和标识保留到最后。
+        let mut targets = items.destination.into_iter();
         let mut files = items.source.into_iter().peekable();
         let mut batch = Vec::new();
         let mut reader = Reader::default();
         bulk::with_workers(
             workers,
             true,
-            |reader: &mut Reader, (source, target): &(Entry, &Entry)| {
+            |reader: &mut Reader, (source, target): &(Entry, Entry)| {
                 check_stop(stop)?;
                 Ok(self.remove(reader, source, target, stop))
             },
@@ -92,7 +120,7 @@ impl Cleanup<'_> {
                             batch.push((next, target));
                         }
                     }
-                    let mut advanced = |_: &(Entry, &Entry)| {
+                    let mut advanced = |_: &(Entry, Entry)| {
                         done += 1;
                         if tick.elapsed() >= Duration::from_millis(100) || done == total {
                             progress(done, total);
@@ -110,7 +138,7 @@ impl Cleanup<'_> {
                         batch
                             .iter()
                             .map(|pair| {
-                                let result = self.remove(&mut reader, &pair.0, pair.1, stop);
+                                let result = self.remove(&mut reader, &pair.0, &pair.1, stop);
                                 advanced(pair);
                                 result
                             })
@@ -119,7 +147,7 @@ impl Cleanup<'_> {
                     check_stop(stop)?;
                     for (index, result) in results.into_iter().enumerate() {
                         match result {
-                            Ok(false) => changed += 1,
+                            Ok(false) => self.retained(&batch[index].0.item, &mut changed)?,
                             Err(_) => remaining += 1,
                             Ok(true) => {
                                 let item = &batch[index].0.item;
@@ -157,7 +185,10 @@ fn remove_empty(path: &Path) {
     }
 }
 
-// 只对旧件提前申请删除权限。摘要比对在业务锁外执行，Windows 通过同一源句柄标记删除。
+// 小档案在原有的后台缓冲上限内复用已核对的源内容。锁内只读取一个固态盘小文件。
+const INLINE_LIMIT: u64 = 32 * 1024;
+
+// 只对旧件提前申请删除权限。Windows 通过同一源句柄标记删除。
 pub(super) struct Pair<'a> {
     pub path: &'a Path,
     pub source: &'a Entry,
@@ -166,26 +197,78 @@ pub(super) struct Pair<'a> {
 }
 
 impl Pair<'_> {
+    fn inline(&self, solid_target: bool) -> bool {
+        solid_target
+            && self.source.item.size <= INLINE_LIMIT
+            && self.source.item.size == self.target.item.size
+            && self.source.hash == self.target.hash
+            && profile_file(&self.source.item)
+    }
+
     pub(super) fn remove(
         &self,
         reader: &mut Reader,
         stop: &AtomicBool,
         live: Option<&AppRuntimeState>,
+        solid_target: bool,
     ) -> R<bool> {
+        check_stop(stop)?;
         let Some(mut original) = checked_open(self.path, self.source, true, false)? else {
             return Ok(!exists(self.path)?);
         };
-        if !compare_file(self.dst, self.target, reader, stop)?
+        let inline = self.inline(solid_target);
+        let exact = inline || compare_file(self.dst, self.target, reader, stop)?;
+        if inline {
+            // 只使用本次同一受保护句柄读出的字节。检查点、时间戳都不能代替内容核对。
+            let size = self.source.item.size as usize;
+            if reader.buf.len() < size {
+                reader.buf.resize(size.next_power_of_two(), 0);
+            }
+            let bytes = &mut reader.buf[..size];
+            original.read_exact(bytes).map_err(io)?;
+            if original.read(&mut [0]).map_err(io)? != 0
+                || FileHash::from(Sha256::digest(bytes)) != self.source.hash
+            {
+                return Ok(false);
+            }
+        } else if (!exact && !updates::supported(self))
             || reader.stream(&mut original, self.source.item.size, None, stop, |_| {})?
                 != self.source.hash
         {
             return Ok(false);
         }
+        // 先在业务锁外完成大文件摘要。禁止写入的目标句柄仅在对应写锁内持有。
         let finish = |active: bool| -> R<bool> {
             check_stop(stop)?;
-            let Some(destination) = checked_open(self.dst, self.target, false, active)? else {
-                return Ok(false);
+            let destination = if !exact {
+                let Some((file, snapshot)) = updates::verify(self, &mut original, reader, stop)?
+                else {
+                    return Ok(false);
+                };
+                clean_path(self.path)?;
+                clean_path(self.dst)?;
+                let current = file_info(&file)?;
+                if !matches_entry(&file_info(&original)?, self.source)
+                    || !current.regular
+                    || current.identity != snapshot.identity
+                    || current.len != snapshot.len
+                    || current.modified != snapshot.modified
+                {
+                    return Ok(false);
+                }
+                file
+            } else {
+                let Some(mut file) = checked_open(self.dst, self.target, false, active)? else {
+                    return Ok(false);
+                };
+                // 目标只打开一次，逐字节比较后持有同一禁止写入和替换的句柄直到删除完成。
+                if inline && !same_bytes(&mut file, &reader.buf[..self.source.item.size as usize])?
+                {
+                    return Ok(false);
+                }
+                file
             };
+            check_stop(stop)?;
             #[cfg(windows)]
             let removed = mark_for_deletion(&original)?;
             #[cfg(not(windows))]
@@ -206,9 +289,29 @@ impl Pair<'_> {
             if is_database(&self.source.item) {
                 return state.mail.with_idle_database(finish);
             }
+            if self.source.item.kind == 3 {
+                return state.engine.logger().with_log_locked(|| finish(false));
+            }
+            if self.source.item.kind == 2 {
+                let _settings = state.storage.settings_lock.lock().map_err(|_| BUSY)?;
+                return finish(false);
+            }
+            return finish(false);
         }
         finish(false)
     }
+}
+
+fn same_bytes(file: &mut File, expected: &[u8]) -> R<bool> {
+    let mut buf = [0; 8192];
+    for chunk in expected.chunks(buf.len()) {
+        let bytes = &mut buf[..chunk.len()];
+        file.read_exact(bytes).map_err(io)?;
+        if bytes != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut [0]).map_err(io)? == 0)
 }
 
 #[cfg(test)]
@@ -219,10 +322,27 @@ fn checked_remove(path: &Path, source: &Entry, dst: &Path, target: &Entry) -> R<
         dst,
         target,
     }
-    .remove(&mut Reader::default(), &AtomicBool::new(false), None)
+    .remove(&mut Reader::default(), &AtomicBool::new(false), None, true)
 }
 
-fn checked_open(path: &Path, entry: &Entry, _deleting: bool, _active_db: bool) -> R<Option<File>> {
+fn matches_entry(info: &FileInfo, entry: &Entry) -> bool {
+    info.regular
+        && info.identity == *entry.identity
+        && info.len == entry.item.size
+        && info.modified == entry.item.modified
+}
+
+fn checked_open(path: &Path, entry: &Entry, deleting: bool, active_db: bool) -> R<Option<File>> {
+    Ok(guarded_open(path, deleting, active_db)?
+        .and_then(|(file, info)| matches_entry(&info, entry).then_some(file)))
+}
+
+pub(super) fn guarded_open(
+    path: &Path,
+    _deleting: bool,
+    _active_db: bool,
+) -> R<Option<(File, FileInfo)>> {
+    #[cfg(not(windows))]
     clean_path(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -233,6 +353,8 @@ fn checked_open(path: &Path, entry: &Entry, _deleting: bool, _active_db: bool) -
             DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_READ,
             FILE_SHARE_WRITE,
         };
+        // 逐级重查父目录，叶节点由同一 OPEN_REPARSE_POINT 句柄核对，不跟随链接。
+        clean_path(path.parent().ok_or("缺少文件目录")?)?;
         options
             .share_mode(if _active_db {
                 FILE_SHARE_READ | FILE_SHARE_WRITE
@@ -256,15 +378,14 @@ fn checked_open(path: &Path, entry: &Entry, _deleting: bool, _active_db: bool) -
         FileExt::try_lock_shared(&file).map_err(|_| "新邮箱库正在使用，稍后可重试清理")?;
     }
     let info = file_info(&file)?;
-    Ok((info.regular
-        && info.identity == *entry.identity
-        && info.len == entry.item.size
-        && info.modified == entry.item.modified)
-        .then_some(file))
+    if !info.regular {
+        return Err("清理文件已被替换或指向链接".into());
+    }
+    Ok(Some((file, info)))
 }
 
 #[cfg(windows)]
-fn mark_for_deletion(file: &File) -> R<bool> {
+pub(super) fn mark_for_deletion(file: &File) -> R<bool> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
@@ -316,7 +437,7 @@ mod tests {
             let (id, hash) = digest(&path, &AtomicBool::new(false)).unwrap();
             let item = Item {
                 kind: 1,
-                name: name.into(),
+                name: Path::new(name).into(),
                 size: 4,
                 modified: stamp(&path.metadata().unwrap()),
             };
