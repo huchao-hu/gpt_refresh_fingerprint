@@ -10,7 +10,7 @@ const html = source("index.html");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const copy = value => JSON.parse(JSON.stringify(value));
 const values = {
-  cg_privacy: "1", cg_view_mode: "list", cg_retired_view_mode: "grid",
+  cg_privacy: "1", cg_view_mode: "list", cg_retired_view_mode: "grid", cg_mail_master_view_mode: "list",
   cg_accounts_page_size: "50", cg_retired_page_size: "100", cg_plan_interval_minutes: "12",
   cg_plan_badges_v1: JSON.stringify([["A", "PLUS", 1700000000]]),
   "aegis.update": JSON.stringify({ auto: true, skip: "2.0.1", remind: false }),
@@ -159,7 +159,7 @@ function progressClock(f) {
   };
 }
 
-test("旧布局只带入九个键，便携版也保留更新项。取消选择不改变界面，非空目录需额外确认", async () => {
+test("旧布局只带入允许的偏好键，便携版也保留更新项。取消选择不改变界面，非空目录需额外确认", async () => {
   const f = fixture({ saved: { ...values, unrelated: "保留" }, commands: { storage_pick: () => null } });
   await tick();
   assert(!f.names().includes("storage_info"));
@@ -181,7 +181,7 @@ test("旧布局只带入九个键，便携版也保留更新项。取消选择�
   assert.equal(args.previewId, "preview");
   assert.ok(args.requestId);
   assert.equal(args.path, undefined);
-  assert.equal(f.local.size, 10);
+  assert.equal(f.local.size, Object.keys(values).length + 1);
   assert.equal(f.ui.storageClose.hidden, true);
 });
 
@@ -324,7 +324,7 @@ test("统一位置读入多图后只改元数据，退出请求等待当前保�
   assert.equal(f.calls.at(-1).args.ok, true);
 });
 
-test("旧版清理只删九个键中未变更的值，图片内容或选中项若变更则保留整套旧图库", async () => {
+test("旧版清理只删允许的偏好键中未变更的值，图片内容或选中项若变更则保留整套旧图库", async () => {
   for (const kind of ["same", "bytes", "selected"]) {
     const background = gallery();
     if (kind === "bytes") background.skins[1].image = new Blob([bytes("first")], { type: "image/webp" });
@@ -382,6 +382,31 @@ test("启动时先等隐私和路径，读取失败不显示完整邮箱，目�
     f.ui.btnOpenRetiredDir.onclick();
     f.ui.btnOpenCodexDir.onclick();
     assert.deepEqual(f.calls.filter(c => c.name === "open_codex_folder_cmd").map(c => c.args.target), ["logs", "retired", "root"]);
+  }
+});
+
+test("统一目录独立保存主邮箱视图，旧配置默认网格，只读窗口允许临时切换", async () => {
+  for (const readonly of [false, true]) {
+    const preferences = { ...values };
+    if (!readonly) delete preferences.cg_mail_master_view_mode;
+    const f = fixture({ boot: { unified: true, readonly, preferences }, scripts: ["preferences", "app"] });
+    f.ctx.showToast = () => {};
+    await f.document.DOMContentLoaded();
+    const updates = [];
+    f.window.MailUI = { setMasterView: view => updates.push(view) };
+    vm.runInContext('uiState.tab = "mail"', f.ctx);
+    const context = f.ctx.mailContext();
+    assert.equal(context.masterView, readonly ? "list" : "grid");
+    context.onMasterVisible(true);
+    const view = readonly ? "grid" : "list";
+    f.ctx.changeCardView(view);
+    await f.store.flush();
+    assert.deepEqual(updates, [view]);
+    assert.equal(f.ctx.mailContext().masterView, view);
+    assert.equal(f.names().includes("storage_preferences"), !readonly);
+    if (!readonly) assert.deepEqual(copy(f.calls.at(-1).args.values), values);
+    assert.equal(f.store.getItem("cg_mail_master_view_mode"), "list");
+    assert.equal(f.store.getItem("cg_view_mode"), "list");
   }
 });
 

@@ -315,7 +315,7 @@ test("分页切片覆盖全部结果，末页减少时回到最后一个有效�
   }
 });
 
-test("房卡柜沿用已有视图，档案库独立切换并在重开后恢复，其他页面隐藏切换器", () => {
+test("房卡柜、档案库、主邮箱独立切换并在重开后恢复，其他页面隐藏切换器", () => {
   const saved = new Map([["cg_view_mode", "list"]]);
   function open() {
     const { page, document } = dashboard(false, undefined, saved);
@@ -327,19 +327,36 @@ test("房卡柜沿用已有视图，档案库独立切换并在重开后恢复�
     document.querySelectorAll = selector => selector === "#viewModeGroup .seg-btn" ? buttons : [];
     document.querySelector = () => ({ getAnimations: () => [] });
     page.matchMedia = () => ({ matches: true });
-    function check(tab, view) {
-      page.switchTab(tab);
+    function checkButtons(target, view) {
       assert.equal(controls.viewModeGroup.style.display, view ? "flex" : "none");
       if (!view) return;
-      assert.equal(controls[tab + "Container"].className, "accounts-container " + view);
       for (const btn of buttons) {
-        assert.equal(btn["aria-controls"], tab + "Container");
+        assert.equal(btn["aria-controls"], target);
         assert.equal(btn["aria-pressed"], String(btn.dataset.view === view));
       }
     }
-    return { page, check };
+    function check(tab, view) {
+      page.switchTab(tab);
+      checkButtons(tab + "Container", view);
+      if (view) assert.equal(controls[tab + "Container"].className, "accounts-container " + view);
+    }
+    let context;
+    const updates = [];
+    page.window.MailUI = {
+      open(options) { context = options; }, close() {},
+      setMasterView(view) { updates.push(view); },
+      context() { assert.fail("切换主邮箱视图不应重新加载邮箱数据"); },
+    };
+    function checkMail(view) {
+      check("mail");
+      assert.equal(context.masterView, view);
+      context.onMasterVisible(true);
+      checkButtons("mailMasterList", view);
+      return context;
+    }
+    return { page, check, checkMail, checkButtons, updates };
   }
-  const { page, check } = open();
+  const { page, check, checkMail, checkButtons, updates } = open();
   check("accounts", "list");
   check("retired", "grid");
   page.changeCardView("list");
@@ -348,7 +365,21 @@ test("房卡柜沿用已有视图，档案库独立切换并在重开后恢复�
   check("retired", "list");
   assert.equal(saved.get("cg_view_mode"), "grid");
   assert.equal(saved.get("cg_retired_view_mode"), "list");
+  const mailbox = checkMail("grid");
+  page.changeCardView("list");
+  checkButtons("mailMasterList", "list");
+  page.changeCardView("list");
+  mailbox.onMasterVisible(false);
+  checkButtons(null);
+  page.changeCardView("grid");
+  mailbox.onMasterVisible(true);
+  checkButtons("mailMasterList", "list");
+  assert.deepEqual(updates, ["list"]);
+  assert.equal(saved.get("cg_mail_master_view_mode"), "list");
+  check("accounts", "grid");
+  checkMail("list");
   const reopened = open();
+  reopened.checkMail("list");
   reopened.check("retired", "list");
   reopened.check("accounts", "grid");
   for (const tab of ["overview", "logs", "settings"]) reopened.check(tab);

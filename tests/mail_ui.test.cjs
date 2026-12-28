@@ -44,6 +44,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       this.events = new Map();
       this.clientWidth = 884;
       this.scrollTop = 0;
+      this.dataset = {};
       this.html = "";
       this.open = false;
       this.value = "";
@@ -78,6 +79,9 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     }
     replaceChildren() {
       this.html = "";
+    }
+    remove() {
+      dom.delete(this.id);
     }
     querySelectorAll() {
       return [];
@@ -225,6 +229,10 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     input: (id, value) => root.events.get("input")({ target: { id, value, checked: value } }),
     provider: value => root.events.get("change")({ target: { name: "mailProvider", value, hasAttribute: () => false } }),
     route: value => root.events.get("change")({ target: { name: "mailRouteTarget", value, checked: true, hasAttribute: () => false } }),
+    confirmForward(checked = true) {
+      el("mailForwardConfirmed").checked = checked;
+      this.change("mailForwardConfirmed");
+    },
     flushSearch: async () => {
       for (const [id, { fn, ms }] of timers) {
         if (ms > 180) continue;
@@ -2053,13 +2061,221 @@ function routePreview({ sourceId, targetId }) {
   return { sourceId, previousId: "n163", targetId, count: 1, previousCount: 4, targetCount: 1, token: "token-" + targetId, blocked: "" };
 }
 
+const masterCards = view => view.body().split('<article class="paper master">').slice(1);
+function routeScenario() {
+  let id = 40;
+  const view = routingFixture({
+    previewReceiveRoute({ sourceId, targetId }) {
+      const { accounts, aliases } = view.store;
+      const receiver = key => accounts.find(m => m.id === key).receiveAccountId;
+      const size = key => aliases.filter(a => (a.id === a.accountId ? a.id : receiver(a.accountId)) === key).length;
+      const previousId = receiver(sourceId);
+      return { sourceId, targetId, previousId, previousCount: size(previousId), targetCount: size(targetId),
+        count: aliases.filter(a => a.accountId === sourceId && a.id !== sourceId).length, token: "signed-" + sourceId };
+    },
+    applyReceiveRoute({ sourceId, targetId, token }) {
+      assert.equal(token, "signed-" + sourceId);
+      const task = { ...routeTask, id: ++id, sourceId, targetId, state: "DONE", checked: 0, moved: 0 };
+      Object.assign(view.store.accounts.find(a => a.id === sourceId), { routeId: id, receiveAccountId: targetId });
+      view.store.routeVersion++;
+      view.store.rearchiveTasks.unshift(task);
+      return task;
+    },
+    receiveRouteStatus({ routeId }) {
+      return { ...routeTask, id: routeId, targetId: "owner", state: "DONE" };
+    },
+  });
+  return view;
+}
+
+test("主邮箱保留左侧图标，名称右侧按本机类型显示唯一标签，代收、停用和打码不改变类型", async () => {
+  const view = fixture({ data: {
+    accounts: [account, netease, { ...sameNameCloud, state: "DISABLED", receiveAccountId: netease.id }],
+    aliases: [ownAddress, cloudDirect],
+  } });
+  const checkHeaders = () => {
+    const cards = masterCards(view);
+    assert.equal(cards.length, 3);
+    for (const [i, [icon, name]] of [["qq", "QQ 邮箱"], ["netease", "网易 163"], ["cloud", "iCloud"]].entries()) {
+      const header = cards[i].split('class="line master-actions"')[0];
+      assert.ok(header.includes('class="identity ' + icon + ' big'));
+      assert.equal(header.match(/class="master-provider /g)?.length, 1);
+      assert.ok(header.includes('class="master-provider ' + icon + '">' + name + '</span>'));
+      assert.doesNotMatch(header, /tiny-pill/);
+    }
+    assert.match(cards[2], /已停用/);
+  };
+  await view.api.open();
+  checkHeaders();
+  assert.equal(view.body().match(/class="mailid clip">studio@163\.com</g)?.length, 2);
+  view.api.setMasterView("list");
+  view.api.context({ privacy: true });
+  checkHeaders();
+  assert.doesNotMatch(view.body(), /studio@163|direct@icloud|本机主邮箱|工作室/);
+  view.api.close();
+});
+
+test("主邮箱列表和卡片复用同一页，切换不重查，打码时仍可用，隐私页隐藏", async () => {
+  const view = routingFixture();
+  const visible = [];
+  await view.api.open({ onMasterVisible: value => visible.push(value) });
+  assert.match(view.body(), /id="mailMasterList" data-layout="grid"/);
+  const root = view.el("mailWork"), writes = root.writes, list = view.el("mailMasterList");
+  const calls = view.calls.length;
+  view.api.setMasterView("list");
+  assert.equal(list.dataset.layout, "list");
+  view.api.setMasterView("invalid");
+  assert.equal(view.el("mailMasterList"), list);
+  assert.equal(root.writes, writes);
+  assert.equal(view.calls.length, calls);
+  view.api.context({ privacy: true });
+  assert.match(view.body(), /data-layout="list"/);
+  assert.doesNotMatch(view.body(), /owner@qq|registered@|studio@|本机主邮箱/);
+  view.api.setMasterView("grid");
+  assert.equal(view.el("mailMasterList").dataset.layout, "grid");
+  assert.equal(visible.at(-1), true);
+  await view.click("inbox");
+  assert.equal(visible.at(-1), false);
+  await view.click("masters");
+  assert.equal(visible.at(-1), true);
+  view.api.close();
+  assert.equal(visible.at(-1), false);
+  await view.api.open({ masterView: "list" });
+  assert.match(view.body(), /data-layout="list"/);
+  view.api.close();
+});
+
+test("从 163 代收行转到 QQ，仅转本组，确认与实际地址绑定，提示留在发起卡", async () => {
+  const view = routeScenario();
+  await view.api.open();
+  await view.click("routeFrom:cloud");
+  assert.match(view.el("mailForwardLabel").textContent, /direct@icloud.com/);
+  view.confirmForward();
+  view.route("owner");
+  await tick();
+  assert.match(view.el("mailForwardLabel").textContent, /owner@qq.com/);
+  assert.equal(view.el("mailForwardConfirmed").checked, false);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  view.confirmForward();
+  await view.click("applyRoute");
+  const [qq, net, cloud] = masterCards(view);
+  assert.match(qq, /<strong>2 个.*routeFrom:cloud/s);
+  assert.match(net, /<strong>3 个.*routeFrom:owner.*mailRouteNotice-41.*网易 163 · studio@163.com → QQ · owner@qq.com.*无需整理历史邮件/s);
+  assert.doesNotMatch(net, /routeFrom:cloud|刷新进度/);
+  assert.match(cloud, /由 owner@qq.com 收取/);
+  assert.doesNotMatch(qq + cloud, /route-notice/);
+  const timer = () => [...view.timers.values()].find(t => t.ms === 5000);
+  const first = timer();
+  assert.ok(first);
+  view.api.setMasterView("list");
+  await view.api.refresh(false, true);
+  assert.equal(timer(), first);
+  view.store.rearchiveTasks = [];
+  await view.api.refresh(false, true);
+  await view.click("routeLog:41");
+  assert.deepEqual(view.calls.at(-1), { action: "receiveRouteStatus", routeId: 41 });
+  assert.match(view.el("mailDialog").html, /任务记录 · 历史整理.*routeStatus:41/s);
+  await view.click("close");
+  await view.click("dismissRoute:41");
+  assert.equal(timer(), undefined);
+  await view.api.refresh(false, true);
+  assert.doesNotMatch(view.body(), /route-notice/);
+  view.api.close();
+});
+
+test("两组同时提示互不影响，连续改回同组时忽略旧计时器，刷新与重开不恢复提示", async () => {
+  const view = routeScenario();
+  await view.api.open();
+  const submit = async key => {
+    await view.click(key);
+    view.confirmForward();
+    await view.click("applyRoute");
+  };
+  await submit("routeFrom:cloud");
+  const first = [...view.timers.values()].find(t => t.ms === 5000);
+  await submit("routeFrom:owner");
+  assert.match(masterCards(view)[1], /mailRouteNotice-41.*mailRouteNotice-42/s);
+  await view.click("dismissRoute:42");
+  assert.ok(view.el("mailRouteNotice-41"));
+  await submit("route:cloud");
+  first.fn();
+  assert.ok(view.el("mailRouteNotice-43"));
+  assert.match(masterCards(view)[2], /mailRouteNotice-43/);
+  view.advance(5000);
+  await view.api.refresh(false, true);
+  assert.doesNotMatch(view.body(), /route-notice/);
+  await submit("route:cloud");
+  assert.match(view.body(), /mailRouteNotice-44/);
+  await view.api.refresh();
+  assert.doesNotMatch(view.body(), /route-notice/);
+  await submit("route:cloud");
+  await view.click("inbox");
+  await view.click("masters");
+  assert.doesNotMatch(view.body(), /route-notice/);
+  await submit("route:cloud");
+  view.api.close();
+  assert.equal(view.timers.size, 0);
+  await view.api.open();
+  assert.doesNotMatch(view.body(), /route-notice|刷新进度/);
+  view.api.close();
+});
+
+test("确认期间定时创建新增了地址或目标 IMAP 已改，重新选目标也不能沿用旧对话框", async () => {
+  for (const update of ["add", "imap"]) {
+    const view = routeScenario();
+    await view.api.open();
+    await view.click("routeFrom:cloud");
+    view.confirmForward();
+    if (update === "add") {
+      view.store.aliases.unshift({ ...view.store.aliases.find(a => a.id === "child"), id: "extra", email: "extra@icloud.com" });
+    } else {
+      view.store.aliases.find(a => a.id === "owner").email = "next@qq.com";
+    }
+    await view.api.refresh();
+    view.route("owner");
+    await tick();
+    assert.equal(view.el("mailRouteConfirm").disabled, true);
+    assert.match(view.el("mailRoutePreview").html, /重新预览/);
+    await view.click("applyRoute");
+    assert.ok(!view.calls.some(r => r.action === "applyReceiveRoute"));
+    await view.click("retryRoute");
+    view.route("owner");
+    await tick();
+    if (update === "add") assert.match(view.el("mailDialog").html, /全部 2 个/);
+    else assert.match(view.el("mailForwardLabel").textContent, /next@qq.com/);
+    assert.equal(view.el("mailRouteConfirm").disabled, true);
+    view.confirmForward();
+    assert.equal(view.el("mailRouteConfirm").disabled, false);
+    view.api.close();
+  }
+});
+
+test("同名主邮箱按来源 ID 选择，不能接收的目标展示原因，后台任务期间阻止切换", async () => {
+  const view = routeScenario();
+  view.store.accounts[2].email = view.store.accounts[1].email;
+  view.store.accounts[2].imapStatus = "PENDING";
+  await view.api.open();
+  await view.click("routeFrom:cloud");
+  assert.match(view.el("mailDialog").html, /转回 iCloud.*验证 IMAP.*value="cloud" disabled/s);
+  assert.equal(view.calls.at(-1).sourceId, "cloud");
+  assert.equal(view.calls.at(-1).targetId, "owner");
+  view.confirmForward();
+  view.store.jobs = [{ kind: "CREATE_ALIAS", accountId: "owner", state: "QUEUED" }];
+  await view.api.refresh(false, true);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  assert.equal(view.el("mailForwardConfirmed").checked, false);
+  await view.click("applyRoute");
+  assert.ok(!view.calls.some(r => r.action === "applyReceiveRoute"));
+  view.api.close();
+});
+
 test("两个来源共用一个主邮箱，直收不转移，查看与筛选按实际收件，新增和编辑仍属原服务", async () => {
   const view = routingFixture();
   view.store.aliases.push({ ...aliases[0], id: "removed", deletedAt: 1 });
   view.store.aliases[0].state = "DISABLED";
   await view.api.open();
   assert.match(view.body(), /<strong>4 个<\/strong>.*data-mail="of:n163"/);
-  assert.match(view.body(), /直收 1.*来自 QQ 的 Duck 2.*来自 iCloud 1/s);
+  assert.match(view.body(), /直收 1.*代收 2.*QQ.*routeFrom:owner.*代收 1.*iCloud.*routeFrom:cloud/s);
   assert.match(view.body(), /2 个 Duck 隐私地址.*由 studio@163.com 收取.*更改收件/s);
   await view.click("of:cloud");
   assert.match(view.body(), /共 1 个地址/);
@@ -2159,6 +2375,10 @@ test("转回只提交本组预览令牌和请求号，切换即生效，历史�
   assert.doesNotMatch(view.el("mailDialog").html, /value="n163"/);
   assert.match(view.el("mailRoutePreview").html, /4 → 3 个.*1 → 2 个/s);
   assert.match(view.el("mailRouteConfirm").textContent, /确认转回 1 个/);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  await view.click("applyRoute");
+  assert.ok(!view.calls.some(r => r.action === "applyReceiveRoute"));
+  view.confirmForward();
   await view.click("applyRoute");
   assert.deepEqual(view.calls.find(r => r.action === "applyReceiveRoute"), {
     action: "applyReceiveRoute", sourceId: "cloud", targetId: "cloud", token: "token-cloud", requestId: "test-request-id",
@@ -2239,19 +2459,41 @@ test("收件关系预览过时后刷新摘要再预览，重新确认前不写�
   view.calls.length = 0;
   await view.click("retryRoute");
   assert.deepEqual(view.calls.slice(-2).map(r => r.action), ["snapshot", "previewReceiveRoute"]);
+  assert.equal(view.el("mailRouteConfirm").disabled, true);
+  view.confirmForward();
   assert.equal(view.el("mailRouteConfirm").disabled, false);
   view.api.close();
 });
 
-test("历史进度按实际目标显示多个组，手动刷新只查当前任务编号", async () => {
+test("代收方只展示未完成的历史整理，任务记录保留全量结果和按编号刷新", async () => {
   const view = routingFixture({ receiveRouteStatus: () => routeTask });
   view.store.rearchiveTasks = [routeTask, { ...routeTask, id: 15, sourceId: "owner", state: "DONE" }];
   await view.api.open();
   const cards = view.body().split('<article class="paper master">').slice(1);
-  assert.match(cards[1], /registered@163.com.*正在整理历史邮件.*owner@qq.com.*历史邮件已整理/s);
+  assert.match(cards[1], /registered@163.com.*正在整理历史邮件.*routeLog:14/s);
+  assert.doesNotMatch(view.body(), /历史邮件已整理|刷新进度|route-notice/);
+  await view.click("jobs");
+  assert.match(view.el("mailDialog").html, /owner@qq.com.*历史邮件已整理/s);
+  assert.match(view.el("mailDialog").html, /routeStatus:14/);
   await view.click("routeStatus:14");
   assert.deepEqual(view.calls.at(-2), { action: "receiveRouteStatus", routeId: 14 });
   assert.equal(view.calls.at(-1).action, "snapshot");
+  view.api.close();
+});
+
+test("同一组再次转出后，旧记录保留原收件方但不会把用户带到旧地址列表", async () => {
+  const view = routingFixture();
+  Object.assign(view.store.accounts[2], { receiveAccountId: "owner", routeId: 15 });
+  view.store.rearchiveTasks = [
+    { ...routeTask, state: "DONE" },
+    { ...routeTask, id: 15, targetId: "owner", state: "DONE" },
+  ];
+  await view.api.open();
+  await view.click("jobs");
+  const details = view.el("mailDialog").html;
+  assert.match(details, /studio@163.com.*routeStatus:14/s);
+  assert.doesNotMatch(details, /data-mail="of:n163"/);
+  assert.match(details, /data-mail="of:owner"/);
   view.api.close();
 });
 
@@ -2269,6 +2511,7 @@ test("提交返回不确定时只按原请求号查询并重读快照，绝不�
   await view.click("route:cloud");
   view.route("owner");
   await tick();
+  view.confirmForward();
   await view.click("applyRoute");
   assert.deepEqual(view.calls.filter(r => r.action === "receiveRouteStatus"),
     [{ action: "receiveRouteStatus", requestId: "test-request-id" }]);

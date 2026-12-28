@@ -117,7 +117,10 @@ function applyDisplayPrefs() {
 function switchTab(tabName) {
   if (!TAB_META[tabName]) return;
   const enteringMail = tabName === "mail" && uiState.tab !== "mail";
-  if (uiState.tab === "mail" && tabName !== "mail") window.MailUI?.close();
+  if (uiState.tab === "mail" && tabName !== "mail") {
+    window.MailUI?.close();
+    masterCards.visible = false;
+  }
   // 保留数据，离开列表时释放不再可见的卡片和日志节点。
   if (uiState.tab !== tabName) {
     clearCards();
@@ -159,7 +162,7 @@ function switchTab(tabName) {
 function mailContext() {
   // 邮箱页只读关联地址，不传指纹、安装 ID 或其他账号资料。
   const accounts = (uiState.snapshot?.accounts || []).map(({ email }) => ({ email }));
-  return { privacy: uiState.privacyMode, accounts };
+  return { privacy: uiState.privacyMode, accounts, masterView: masterCards.view, onMasterVisible };
 }
 
 function openConfirmModal(title, body, onConfirm) {
@@ -382,15 +385,18 @@ function clearCards() {
   $("cardPagination").hidden = true;
 }
 
-// 两页独立保存视图和每页条数，房卡柜沿用原有的视图偏好键。页码仅在本次打开期间保留。
+// 三页独立保存视图，主邮箱沿用邮箱模块自己的分页和收件状态。
 const PAGE_SIZES = [20, 50, 100];
 const cardPages = {};
+const masterCards = { viewKey: "cg_mail_master_view_mode", view: "grid", visible: false };
 function loadDisplayPrefs() {
   const read = key => {
     try { return displayStore.getItem(key); }
     catch { return key === "cg_privacy" ? "1" : null; }
   };
   uiState.privacyMode = read("cg_privacy") === "1";
+  const view = key => read(key) === "list" ? "list" : "grid";
+  masterCards.view = view(masterCards.viewKey);
   for (const tab of ["accounts", "retired"]) {
     const sizeKey = "cg_" + tab + "_page_size";
     const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
@@ -398,7 +404,7 @@ function loadDisplayPrefs() {
     cardPages[tab] = {
       sizeKey, viewKey, page: 1,
       size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0],
-      view: read(viewKey) === "list" ? "list" : "grid",
+      view: view(viewKey),
     };
   }
 }
@@ -413,26 +419,37 @@ async function saveDisplayPref(key, value) {
   catch { showToast("界面已更新，但偏好未保存，请重试。", "err"); }
 }
 
+function onMasterVisible(visible) {
+  if (uiState.tab !== "mail" || masterCards.visible === visible) return;
+  masterCards.visible = visible;
+  applyCardView();
+}
+
+function activeCardView() {
+  return uiState.tab === "mail" && masterCards.visible ? masterCards : cardPages[uiState.tab];
+}
+
 function applyCardView() {
-  const state = cardPages[uiState.tab];
+  const state = activeCardView();
   $("viewModeGroup").style.display = state ? "flex" : "none";
   if (!state) return;
 
-  const container = $(uiState.tab + "Container");
-  container.className = `accounts-container ${state.view}`;
+  const containerId = state === masterCards ? "mailMasterList" : uiState.tab + "Container";
+  if (state !== masterCards) $(containerId).className = `accounts-container ${state.view}`;
   document.querySelectorAll("#viewModeGroup .seg-btn").forEach((btn) => {
-    btn.setAttribute("aria-controls", container.id);
+    btn.setAttribute("aria-controls", containerId);
     btn.setAttribute("aria-pressed", String(btn.dataset.view === state.view));
   });
 }
 
 function changeCardView(view) {
-  const state = cardPages[uiState.tab];
+  const state = activeCardView();
   if (!state || state.view === view || (view !== "grid" && view !== "list")) return;
   state.view = view;
   saveDisplayPref(state.viewKey, view);
   applyCardView();
-  renderTab();
+  if (state === masterCards) window.MailUI.setMasterView(view);
+  else renderTab();
 }
 
 function pageBounds(total, requested, size) {

@@ -59,6 +59,11 @@
   const panel = () => $("panel-mail");
   const work = () => $("mailWork");
   const dialog = () => $("mailDialog");
+  const providers = {
+    DUCK: ["QQ 邮箱", "qq"],
+    ICLOUD: ["iCloud", "cloud"],
+    NETEASE163: ["网易 163", "netease"],
+  };
   const netease = m => m?.service === "NETEASE163";
   const masterName = m => netease(m) ? "网易 163" : m.service === "ICLOUD" ? "iCloud" : "QQ";
   const aliasService = m => m.service === "ICLOUD" ? "iCloud" : "Duck";
@@ -346,6 +351,7 @@
       }
       const routesChanged = !!ui.data && ui.data.routeVersion !== data.routeVersion;
       ui.data = data;
+      ui.busyAccounts = new Set(data.jobs.filter(j => j.state === "RUNNING" || j.state === "QUEUED").map(j => j.accountId));
       ui.accounts = new Map(data.accounts.map(a => [a.id, a]));
       ui.groups = receiveGroups(data.accounts, ui.aliases, ui.aliasCounts);
       ui.routeTasks = new Map();
@@ -354,8 +360,6 @@
         if (source && task.state !== "SUPERSEDED" && groupTarget(source)?.id === task.targetId &&
             (!source.routeId || source.routeId === task.id) && !ui.routeTasks.has(source.id)) {
           ui.routeTasks.set(source.id, task);
-          const group = ui.groups.get(task.targetId);
-          (group.tasks ??= []).push(task);
         }
       }
       if (ui.filters.owner && !owner(ui.filters.owner)) ui.filters = filterDefaults();
@@ -375,6 +379,10 @@
       if (ui.modal?.kind === "newAlias") updateAliasForm();
       if (ui.modal?.kind === "route" && !ui.modal.busy) checkRoutePreview(ui.modal);
       if (ui.modal?.kind === "jobs") jobsDialog(ui.modal.filter);
+      if (ui.modal?.kind === "routeRecord") {
+        const task = data.rearchiveTasks?.find(t => t.id === ui.modal.id);
+        if (task) showRouteRecord(task);
+      }
       if (ui.modal?.kind === "job" && !ui.modal.finished) jobDialog(ui.modal.id).catch(fail);
       const affectsInbox = routesChanged || (load && affected(selected()));
       if (affectsInbox || ((finishPage || hasAddresses) && !ui.list)) await loadMessages(!!fresh);
@@ -392,6 +400,7 @@
     }
   }
   function showMailboxLoadError(error) {
+    ui.onMasterVisible?.(false);
     work().innerHTML = blank("warn", "无法读取本机邮箱", errorText(error), btn("重新加载", "reload", "sync"));
   }
   function samePage(previous, next) {
@@ -453,6 +462,7 @@
       return;
     }
     ui.mask = !!privacy;
+    clearRouteNotices();
     ui.aliasPicked.clear();
     ui.epoch++;
     cancelAliasSearch();
@@ -477,7 +487,7 @@
       refresh();
     }
   }
-  async function open({ privacy = false, accounts = [] } = {}) {
+  async function open({ privacy = false, accounts = [], masterView = "grid", onMasterVisible } = {}) {
     if (ui) {
       context({ privacy, accounts });
       return refresh();
@@ -491,6 +501,9 @@
       accountKeys: new Set(),
       filters: filterDefaults(),
       masterPage: 0,
+      masterView: masterView === "list" ? "list" : "grid",
+      onMasterVisible,
+      routeNotices: new Map(),
       epoch: 0,
       listVersion: 0,
       switching: 0,
@@ -599,6 +612,8 @@
   }
   function close() {
     if (!ui) return;
+    clearRouteNotices();
+    ui.onMasterVisible?.(false);
     ui.pages.reset();
     closeDialog();
     cancelAliasSearch();
@@ -615,7 +630,7 @@
     panel().removeEventListener("keydown", keydown);
     panel().replaceChildren();
     // An outstanding native file dialog or request may keep the session alive.
-    ui.data = ui.read = ui.list = ui.visible = ui.panes = null;
+    ui.data = ui.read = ui.list = ui.visible = ui.panes = ui.masterRender = null;
     ui.aliases.clear();
     ui.aliasKeys?.clear();
     ui.accounts.clear();
@@ -751,6 +766,25 @@
     if (notice) host.querySelector(".find-row").after(notice);
   }
 
+  // 两种视图共用当前页的节点。只在已滚动时测量首张可见卡片，避免切换后跳到别的邮箱。
+  function setMasterView(view) {
+    if (!ui || ui.masterView === view || !["grid", "list"].includes(view)) return;
+    ui.masterView = view;
+    const list = ui.tab === "masters" && $("mailMasterList");
+    if (!list) return;
+    let anchor, offset;
+    if (list.scrollTop) {
+      const top = list.getBoundingClientRect().top;
+      anchor = Array.from(list.children).find(card => card.getBoundingClientRect().bottom > top);
+      if (anchor) offset = Math.max(0, top - anchor.getBoundingClientRect().top);
+    }
+    list.dataset.layout = view;
+    if (anchor) {
+      const rect = anchor.getBoundingClientRect();
+      list.scrollTop += rect.top - list.getBoundingClientRect().top + Math.min(offset, Math.max(0, rect.height - 48));
+    }
+  }
+
   // 后台任务事件可能触发重绘，保留搜索框的焦点、光标及各处独立滚动位置。
   function render() {
     if (ui.freshInbox) return;
@@ -758,6 +792,9 @@
     const { accounts, aliases, readOnly } = ui.data;
     const active = accounts.filter(m => !m.deletedAt),
       masters = ui.tab === "masters";
+    ui.onMasterVisible?.(masters && active.length > 0);
+    if (!masters) clearRouteNotices();
+    if (!masters || !active.length) ui.masterRender = null;
     const focus = work().contains(document.activeElement) ? document.activeElement : null;
     const positions = Array.from(work().querySelectorAll(".list-scroll[id]:not(#aliasList)"), el => [el, el.scrollTop]);
     if ($("pageSubtitle"))
@@ -794,7 +831,7 @@
       <div class="line toolbar-actions">${acts}</div></div>`;
     if (masters) {
       ui.panes = null;
-      work().innerHTML = toolbar + masterList(active);
+      renderMasters(toolbar, active);
     } else renderSplit(toolbar);
     for (const [el, scroll] of positions) {
       if (scroll && !el.isConnected && $(el.id)) $(el.id).scrollTop = scroll;
@@ -1505,7 +1542,7 @@
     const job = last && !last.wait && !ui.dismissed.has(last.id) ? last : null;
     const retry = job && ["CANCELLED","PARTIAL","INTERRUPTED","FAILED"].includes(job.state);
     const label = submitting ? "正在提交" : retry ? "继续收件" : "收取邮件";
-    const scope = ui.groups.get(id).sources.length ? "本邮箱和关联隐私地址" : "本邮箱";
+    const scope = ui.groups.get(id).sources.some(s => s.count) ? "本邮箱和关联隐私地址" : "本邮箱";
     const hint = (retry ? "从上次进度继续收取" : "收取") + scope + "的全部新邮件";
     const button = masterButton(m, label, "receiveAll", "receive", "primary", submitting || !!blocked, hint);
     let result = "";
@@ -1528,29 +1565,32 @@
     }
     return { button, result };
   }
-  const routeBusy = m => !!m && (activeReceive(m) || ui.pending.has("receive:" + m.id));
-  function routeStrip(m, { owned }) {
-    const target = groupTarget(m), self = target === m;
-    if (!owned && self) return "";
-    const label = self ? "转移收件" : "更改收件";
-    const busy = routeBusy(m) || routeBusy(target);
-    const hint = busy ? "请等待当前收件任务结束" : "更改本组全部隐私地址的收件主邮箱";
+  const routeBusy = m => !!m && (ui.pending.has("receive:" + m.id) || ui.waitStarts.has(m.id) || ui.busyAccounts.has(m.id));
+  function routeStrip(source, card, count) {
+    const target = groupTarget(source);
+    const incoming = source !== card, self = target === source;
+    const task = target === card && ui.routeTasks.get(source.id);
+    const progress = task && task.state !== "DONE" ? routeProgress(task, true) : "";
+    if (!count && self) return progress;
+    const busy = routeBusy(source) || routeBusy(target);
+    const hint = busy ? "请等待相关邮箱的任务结束" : "更改本组全部隐私地址的收件主邮箱";
+    const title = incoming
+      ? `<span class="route-count">代收 ${count}</span> ${masterName(source)} · ${redact(source.label || "未命名主邮箱")}`
+      : `管理 ${count} 个 ${aliasService(source)} 隐私地址`;
+    const detail = incoming ? (source.service === "ICLOUD" ? "" : "Duck · ") + addr(source.email)
+      : self ? "当前由本邮箱收取" : `由 ${addr(receiptAddress(target))} 收取 · ${masterName(target)}`;
     return `<div class="master-foot route-strip"><div class="grow">
-      <strong>${owned} 个 ${aliasService(m)} 隐私地址</strong>
-      <div>${self ? "当前由本邮箱收取" : "由 " + addr(receiptAddress(target)) + " 收取"}</div></div>
-      ${masterButton(m, label, "route", "route", "secondary route-button", !writable() || busy || !enabled(m), hint)}</div>`;
+      <strong>${title}</strong><div>${detail}</div></div>
+      ${masterButton(source, self ? "转移收件" : "更改收件", incoming ? "routeFrom" : "route", "route",
+        "secondary route-button", !writable() || busy || !enabled(source), hint)}</div>${progress}`;
   }
   function sourceBreakdown(m, group) {
-    const parts = group.direct ? [`<span>直收 1</span>`] : [];
-    for (const { id, count } of group.sources) {
-      const source = owner(id);
-      const name = id === m.id ? "本组 " + aliasService(source)
-        : source.service === "ICLOUD" ? "来自 iCloud" : "来自 " + masterName(source) + " 的 Duck";
-      parts.push(`<span title="${addr(source.email)}">${name} ${count}</span>`);
-    }
-    if (!parts.length) return "";
-    return `<div class="master-foot sources"><div class="line">${netease(m) ? "默认收件箱" : ""}${parts.join("")}</div>
-      <span>${m.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取"}</span></div>`;
+    const last = m.lastCheckedAt ? "上次手动收取 · " + fullDate(m.lastCheckedAt) : "尚未手动收取";
+    const direct = group.direct ? `<div class="master-foot sources"><div class="line">${
+      netease(m) ? "默认收件箱" : ""}<span>直收 1</span></div><span>${last}</span></div>` : "";
+    return direct + routeStrip(m, m, group.owned) + group.sources
+      .filter(s => s.id !== m.id)
+      .map(s => routeStrip(owner(s.id), m, s.count)).join("");
   }
   const routeState = {
     PENDING: "等待整理历史邮件", RUNNING: "正在整理历史邮件", DONE: "历史邮件已整理",
@@ -1559,112 +1599,172 @@
   function routeProgress(task, card = false) {
     const { id, state, checked, moved, merged, kept, ambiguous, missing, skipped, error } = task;
     const pending = state === "PENDING" || state === "RUNNING";
+    const current = ui.routeTasks.get(task.sourceId)?.id === id;
+    const resume = state === "FAILED" && current;
+    const retry = resume ? link("继续整理", "resumeRoute:" + id, "history", !writable() || ui.pending.has("resume:" + id)) : "";
+    if (card) {
+      if (!pending && !resume) return "";
+      return `<div class="master-foot master-receipt route-progress ${pending ? "listening" : "warn"}">
+        <div class="grow"><strong role="status">${routeState[state]}</strong> · 已检查 ${checked} 封 · 已归档 ${moved} 封
+        ${error ? `<div>${redact(error)}</div>` : ""}</div><div class="line">${retry}${link("查看记录", "routeLog:" + id)}</div></div>`;
+    }
     const summary = `已检查 ${checked} 封 · ${moved} 封归入隐私邮箱（其中 ${merged} 封合并）· ${kept} 封保留在直收 · 跳过 ${skipped} 封`;
     const reasons = kept ? `<details><summary>查看保留原因</summary>
       普通直收或未匹配本组地址 ${Math.max(0, kept - ambiguous - missing)} 封 · 匹配到多个隐私地址 ${ambiguous} 封 · 缺少可用原件 ${missing} 封</details>` : "";
-    const hint = pending ? "收件关系已生效，可继续手动收件。" : state === "DONE" ? "历史邮件不计入新邮件。" : "";
     const text = `<div>${esc(summary)}</div>${reasons}${error ? `<div>${redact(error)}</div>` : ""}`;
-    const resume = state === "FAILED" && ui.routeTasks.get(task.sourceId)?.id === id;
-    const actions = `<div class="line">${link("刷新进度", "routeStatus:" + id, "sync")}
-      ${resume ? link("继续整理", "resumeRoute:" + id, "history", !writable() || ui.pending.has("resume:" + id)) : ""}
-      ${card && moved ? link("查看归档结果", "of:" + task.targetId, "next") : ""}</div>`;
-    if (!card) return text + actions;
-    const source = owner(task.sourceId);
-    return `<div class="master-foot master-receipt route-progress ${pending ? "listening" : state === "DONE" ? "good" : "warn"}">
-      <div class="grow"><div>${masterAddress(source)}</div>
-      <strong role="status">${routeState[state]}</strong> ${hint}${text}</div>${actions}</div>`;
+    return text + `<div class="line">${link("刷新进度", "routeStatus:" + id, "sync")}${retry}${
+      moved && current ? link("查看归档结果", "of:" + task.targetId, "next") : ""}</div>`;
   }
-  function masterList(active) {
+  function showRouteRecord(task) {
+    const { id, sourceId, targetId, state } = task;
+    const content = `<div class="details">${pair("管理方", masterAddress(owner(sourceId)))}${
+      pair("收件方", masterAddress(owner(targetId), receiptAddress(owner(targetId))))}${pair("更改时间", fullDate(task.createdAt))}</div>
+      <strong>${routeState[state]}</strong>${routeProgress(task)}` +
+      note("仅整理目标邮箱中能准确匹配的本地直收邮件。历史邮件不计入新邮件。");
+    const record = $("mailRouteRecord");
+    if (ui.modal?.kind === "routeRecord" && ui.modal.id === id && record) {
+      if (ui.modal.content !== content) record.innerHTML = ui.modal.content = content;
+      return;
+    }
+    present({ kind: "routeRecord", id, sourceId, content }, "任务记录 · 历史整理", "history",
+      `<div class="stack route-progress" id="mailRouteRecord">${content}</div>`, btn("关闭", "close"));
+  }
+  async function routeRecord(id) {
+    if (!Number.isSafeInteger(id)) return;
+    const current = ui;
+    const task = ui.data.rearchiveTasks?.find(t => t.id === id) || await call("receiveRouteStatus", { routeId: id });
+    if (current === ui && ui.tab === "masters" && !ui.modal && task.id === id) showRouteRecord(task);
+  }
+  // 仅本窗口提交成功时登记提示，快照只更新内容。计时器按本次变更编号独立清理。
+  function dismissRoute(id) {
+    const entry = ui.routeNotices.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    ui.routeNotices.delete(id);
+    $("mailRouteNotice-" + id)?.remove();
+  }
+  function clearRouteNotices() {
+    for (const id of ui.routeNotices.keys()) dismissRoute(id);
+  }
+  function routeNoticesFor(card) {
+    let content = "";
+    for (const [id, item] of ui.routeNotices) {
+      if (item.cardId !== card.id) continue;
+      const source = owner(item.sourceId), target = owner(item.targetId), previous = owner(item.previousId);
+      if (!source || !target || !previous || groupTarget(source) !== target || (source.routeId && source.routeId !== id)) continue;
+      const task = ui.routeTasks.get(source.id);
+      const result = task?.id === id && task.state === "DONE"
+        ? task.checked ? ` · 历史邮件已整理，归档 ${task.moved} 封` : " · 无需整理历史邮件" : "";
+      const group = item.count ? `${item.count} 个 ${aliasService(source)} 隐私地址已更改收件` : "已解除空组代收";
+      content += `<div class="master-foot master-receipt route-notice good" id="mailRouteNotice-${id}">
+        ${ico("ok", 16)}<div class="grow" role="status"><strong>${redact(source.label || masterName(source))} · ${group}</strong>
+        <div>${masterAddress(previous, receiptAddress(previous))} → ${masterAddress(target, receiptAddress(target))}${result}</div></div>
+        <div class="line">${link("查看记录", "routeLog:" + id)}${link("关闭", "dismissRoute:" + id, "x")}</div></div>`;
+    }
+    return content;
+  }
+  function renderMasters(toolbar, active) {
     ui.masterPage = Math.min(ui.masterPage, Math.max(0, Math.ceil(active.length / pageSize) - 1));
     const hint = "从上次收件位置继续，转发邮件自动归入对应地址";
-    return `<div class="line spread master-hint"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
+    const header = toolbar + `<div class="line spread master-hint"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
       ${pager("masterPage", ui.masterPage, active.length)}
-      <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>
-      <div class="list-scroll stack" id="mailMasterList" tabindex="0">${
-        active.length
-          ? pageItems(active, ui.masterPage)
-              .map(m => {
-                const group = ui.groups.get(m.id);
-                const cloud = m.service === "ICLOUD",
-                  plan = m.schedule;
-                const running = plan?.enabled && enabled(m);
-                const next =
-                  running && plan.nextDueAt
-                    ? `<span class="muted-t">下次 ${fullDate(plan.nextDueAt, plan.zone)} · ${esc(plan.zone)}</span>`
-                    : "";
-                const summary = plan
-                  ? running
-                    ? `${scheduleText(plan)} 创建 ${esc(plan.count)} 个`
-                    : "定时创建已暂停"
-                  : "尚未设置定时创建";
-                const auth = !cloud && supports(m) && m.serviceStatus !== "READY" && enabled(m);
-                const hasDirect = isDirect(ui.aliases.get(m.id));
-                const receipt = masterReceive(m);
-                return `<article class="paper master">
-          <div class="line master-line">${badge(logo(m, true), true)}
-            <div class="grow"><div class="line"><span class="name clip">${redact(m.label || "未命名主邮箱")}</span>
-              <span class="tiny-pill">${masterName(m)} 主邮箱</span>${enabled(m) ? "" : pill("已停用")}</div>
+      <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>`;
+    const rows = pageItems(active, ui.masterPage).map(masterCard);
+    const list = $("mailMasterList"), old = ui.masterRender;
+    // 历史整理会连续推送进度。只保留当前页的渲染内容，未变化的主邮箱复用原节点。
+    if (rows.length && old?.header === header && list?.children?.length === rows.length) {
+      for (let i = 0; i < rows.length; i++) {
+        if (rows[i] !== old.rows[i]) list.children[i].outerHTML = rows[i];
+      }
+    } else {
+      work().innerHTML = header + `<div class="list-scroll stack" id="mailMasterList" data-layout="${ui.masterView}" tabindex="0">${
+        rows.length ? rows.join("") : blank("layers", "主邮箱均已移除", "可在批量管理中恢复已移除的邮箱。", link("批量管理", "bulk", "layers"))
+      }</div>`;
+    }
+    ui.masterRender = { header, rows };
+  }
+  function masterCard(m) {
+    const group = ui.groups.get(m.id);
+    const [providerName, providerIcon] = Object.hasOwn(providers, m.service) ? providers[m.service] : providers.DUCK;
+    const cloud = m.service === "ICLOUD", plan = m.schedule;
+    const running = plan?.enabled && enabled(m);
+    const next = running && plan.nextDueAt
+      ? `<span class="muted-t">下次 ${fullDate(plan.nextDueAt, plan.zone)} · ${esc(plan.zone)}</span>` : "";
+    const summary = !plan ? "尚未设置定时创建" : running
+      ? `${scheduleText(plan)} 创建 ${esc(plan.count)} 个` : "定时创建已暂停";
+    const blocked = !enabled(m) || !writable();
+    const serviceAction = canLogin(m) ? link(cloudLoginLabel(m), "cloudLogin:" + m.id, "", blocked)
+      : supports(m) ? link(serviceReady(m) ? "更新授权" : "去授权", "service:" + m.id, "", blocked) : "";
+    const hasDirect = isDirect(ui.aliases.get(m.id));
+    const receipt = masterReceive(m);
+    return `<article class="paper master">
+          <div class="line master-line">${badge(providerIcon, true)}
+            <div class="grow"><div class="line master-title">
+              <span class="name clip">${redact(m.label || "未命名主邮箱")}</span>${enabled(m) ? "" : pill("已停用")}
+              <span class="master-provider ${providerIcon}">${providerName}</span></div>
               <div class="mailid clip">${addr(m.email)}</div></div>
               <div class="line master-actions">
               ${btn("新增隐私邮箱", "newAlias:" + m.id, "plus", "secondary compact", !enabled(m) || !writable())}
-              ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}</div>${receipt.button}</div>
+              ${btn("管理", "manage:" + m.id, "edit", "secondary compact", !writable())}${receipt.button}</div></div>
           <div class="master-data">
             <div class="data-cell"><span class="meta">${ico("tray", 14)}IMAP 收件</span>
               <div class="line">${authPill(m, true)}${link(needsStart(m) ? "确认起点" : imapLabel(m), "directAuth:" + m.id, "", imapBlocked(m))}</div></div>
             <div class="data-cell"><span class="meta">${ico(cloud ? "cloud" : "duck", 15)}${cloud ? "iCloud 登录" : "Duck 别名服务"}</span>
-              <div class="line"${cloud ? ` id="cloudStatus-${esc(m.id)}"` : ""}>${authPill(m)}${auth ? link("去授权", "service:" + m.id, "", !writable()) : ""}</div></div>
+              <div class="line"${cloud ? ` id="cloudStatus-${esc(m.id)}"` : ""}>${authPill(m)}${serviceAction}</div></div>
             <div class="data-cell"><span class="meta">${ico("at", 14)}${hasDirect ? "收件地址" : "本机隐私邮箱"}</span>
               <div class="line"><strong>${group.count} 个</strong>${link("查看地址", "of:" + m.id, "next")}</div></div>
           </div>
           ${sourceBreakdown(m, group)}
-          ${routeStrip(m, group)}
-          ${(group.tasks || []).map(task => routeProgress(task, true)).join("")}
           ${canLogin(m) ? `<div class="master-foot cloud-foot"><div class="line">${ico("history", 15)}上次拉取　${
-            m.lastPullAt ? fullDate(m.lastPullAt, "Asia/Shanghai") : "暂无记录"}</div>${cloudActions(m)}</div>` : ""}
+            m.lastPullAt ? fullDate(m.lastPullAt, "Asia/Shanghai") : "暂无记录"}</div>${
+              link("拉取隐私邮箱", "sync:" + m.id, "pull", blocked || !serviceReady(m) || !canPull(m))}</div>` : ""}
           ${receipt.result}
-          <div class="master-foot"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
+          <div class="master-foot master-plan"><div class="line">${ico("calendar", 15)}<span>${summary}</span>${next}</div>
             <div class="line">${plan?.lastResult && !ui.mask ? resultPill(plan.lastResult) : ""}
             ${link("定时创建", "schedule:" + m.id, "clock", !writable() || (!readyToCreate(m) && !plan))}</div></div>
+          ${routeNoticesFor(m)}
         </article>`;
-              })
-              .join("")
-          : blank("layers", "主邮箱均已移除", "可在批量管理中恢复已移除的邮箱。", link("批量管理", "bulk", "layers"))
-      }</div>`;
   }
   function routeBlock(source, target) {
     if (!writable() || !enabled(source)) return "请在主窗口启用管理本组地址的主邮箱。";
     if (!target) return "请先选择收件主邮箱。";
     const original = groupTarget(source);
     if (target === original) return "收件关系已变化，请重新选择目标。";
-    if (routeBusy(source) || routeBusy(original) || routeBusy(target)) return "请等待相关邮箱收件结束后再转移。";
+    if (routeBusy(source) || routeBusy(original) || routeBusy(target)) return "请等待相关邮箱的任务结束后再转移。";
     if (!ui.groups.get(source.id).owned) return source === target ? "" : "本组已无隐私地址，只能转回原主邮箱。";
+    if (!enabled(target)) return "主邮箱已停用，请先启用。";
     if (!usableDirect(target)) return "请先核对目标主邮箱的直收地址。";
     return receiveBlock(target, ui.aliases.get(target.id));
   }
-  function routeDialog(source) {
+  function routeDialog(source, cardId = source?.id) {
     if (!writable() || !enabled(source)) return;
     const current = groupTarget(source);
-    if (routeBusy(source) || routeBusy(current)) throw Error("请等待当前收件任务结束。");
+    if (cardId !== source.id && cardId !== current.id) throw Error("收件关系已变化，请重新选择本组。");
+    if (routeBusy(source) || routeBusy(current)) throw Error("请等待相关邮箱的任务结束。");
     const { owned } = ui.groups.get(source.id);
     if (!owned && source === current) return;
-    const options = ui.data.accounts.filter(m => !routeBlock(source, m));
-    const first = options.includes(source) ? source : options[0];
-    const modal = { kind: "route", sourceId: source.id, version: ui.data.routeVersion, sequence: 0 };
+    const options = ui.data.accounts.filter(m => !m.deletedAt && m !== current && (owned || m === source))
+      .map(m => ({ m, reason: routeBlock(source, m) }));
+    const first = (options.find(o => !o.reason && o.m === source) || options.find(o => !o.reason))?.m;
+    const modal = { kind: "route", sourceId: source.id, cardId, previousId: current.id, count: owned,
+      destinations: new Map(options.map(({ m }) => [m.id, receiptAddress(m)])),
+      version: ui.data.routeVersion, sequence: 0 };
+    const title = current === source ? "转移隐私邮箱收件" : "更改收件主邮箱";
     const heading = `<div class="line">${badge(logo(source, true), true)}
-      <div class="grow"><h3>${masterName(source)} 管理的全部 ${owned} 个 ${aliasService(source)} 隐私地址</h3>
-      <div class="muted-t">${addr(source.email)} · 当前由 ${addr(receiptAddress(current))} 收取</div></div></div>`;
-    if (!first) return present(modal, "转移隐私邮箱收件", "route",
-      heading + note("暂无可用目标。请先启用目标主邮箱、验证 IMAP 收件并确认起点，等待相关收件任务结束后重试。", "warn"),
-      btn("关闭", "close"), "medium route-dialog");
-    const choices = options.map(m => `<label class="choice">${badge(logo(m, true))}
+      <div class="grow"><h3>${masterName(source)} · ${redact(source.label || "未命名主邮箱")} 管理的全部 ${owned} 个 ${aliasService(source)} 隐私地址</h3>
+      <div class="muted-t">${addr(source.email)} · 当前由 ${masterAddress(current, receiptAddress(current))} 收取</div></div></div>`;
+    const choices = options.map(({ m, reason }) => `<label class="choice">${badge(logo(m, true))}
         <span class="grow">${m === source ? "转回 " : ""}${masterName(m)} · ${redact(m.label || "未命名主邮箱")}
-        <span class="muted-t">${addr(receiptAddress(m))}</span></span>
-        <input type="radio" name="mailRouteTarget" value="${esc(m.id)}" ${first === m ? "checked" : ""}></label>`).join("");
-    present(modal, "转移隐私邮箱收件", "route", heading +
-      `<div><h3 id="mailRouteLabel">转移到哪个主邮箱收件</h3>
-      <div class="route-options" role="radiogroup" aria-labelledby="mailRouteLabel">${choices}</div></div>
-      <div id="mailRoutePreview" aria-live="polite"></div>` +
-      note("请先在官方邮箱改好转发。这里只更新本组的本机收件关系，新增地址也会沿用。直收地址、其他组和管理权限不变。"),
+        <span class="muted-t">${addr(receiptAddress(m))}</span>${reason ? `<small>${esc(reason)}</small>` : ""}</span>
+        <input type="radio" name="mailRouteTarget" value="${esc(m.id)}" ${reason ? "disabled" : first === m ? "checked" : ""}></label>`).join("");
+    const body = heading + (choices ? `<div><h3 id="mailRouteLabel">选择新的收件主邮箱</h3>
+      <div class="route-options" role="radiogroup" aria-labelledby="mailRouteLabel">${choices}</div></div>` : "");
+    if (!first) return present(modal, title, "route",
+      body + note("暂无可用目标。请先添加或配置其他主邮箱。", "warn"), btn("关闭", "close"), "medium route-dialog");
+    present(modal, title, "route", body +
+      `<div id="mailRoutePreview" aria-live="polite"></div>` +
+      (owned ? note("请先在官方邮箱改好转发。这里只更新本组的本机收件关系，新增地址也会沿用。直收地址、其他组和管理权限不变。") +
+        check('<span id="mailForwardLabel"></span>', "mailForwardConfirmed") : ""),
       cancel + '<button type="button" class="btn btn-primary" id="mailRouteConfirm" data-mail="applyRoute" disabled>确认转移</button>',
       "medium route-dialog");
     dialog().querySelector('input[name="mailRouteTarget"]:checked')?.focus();
@@ -1676,6 +1776,10 @@
     modal.targetId = targetId;
     modal.preview = null;
     $("mailRouteConfirm").disabled = true;
+    if (modal.count) {
+      $("mailForwardConfirmed").checked = false;
+      $("mailForwardLabel").textContent = "我已在 " + aliasService(owner(sourceId)) + " 将本组转发到 " + modal.destinations.get(targetId);
+    }
     $("mailRoutePreview").innerHTML = note("正在核对本机收件关系…");
     try {
       const preview = await call("previewReceiveRoute", { sourceId, targetId });
@@ -1693,19 +1797,26 @@
     if (!preview) return false;
     const { sourceId, previousId, targetId, previousCount, targetCount, count, token } = preview;
     const source = owner(sourceId), target = owner(targetId), previous = owner(previousId);
+    // 用户核对的是对话框打开时的地址数和转发目标。定时创建或修改 IMAP 后须重新预览。
     const changed = ui.data.routeVersion !== modal.version || !source || !previous || !target ||
+      count !== modal.count || previousId !== modal.previousId || receiptAddress(target) !== modal.destinations.get(targetId) ||
       groupTarget(source) !== previous || ui.groups.get(sourceId).owned !== count ||
       ui.groups.get(previousId).count !== previousCount || ui.groups.get(targetId).count !== targetCount;
     const reason = changed || !token ? "收件关系或地址已变化，请重新预览。" : preview.blocked || routeBlock(source, target);
     const button = $("mailRouteConfirm");
-    button.disabled = !!reason;
+    const confirm = count && $("mailForwardConfirmed");
+    if (confirm) {
+      confirm.disabled = !!reason;
+      if (reason) confirm.checked = false;
+    }
+    button.disabled = !!reason || (!!count && !confirm?.checked);
     button.textContent = (targetId === sourceId ? "确认转回" : "确认转移") + (count ? " " + count + " 个" : "");
-    const beforeAfter = (m, n, delta) => pair(addr(receiptAddress(m)) + " 收件地址", `${n} → ${n + delta} 个`);
+    const beforeAfter = (m, n, delta) => pair(masterAddress(m, receiptAddress(m)), `${n} → ${n + delta} 个`);
     $("mailRoutePreview").innerHTML = reason ? note(reason, "warn", link("重新预览", "retryRoute"))
       : `<div class="details">${beforeAfter(previous, previousCount, -count)}${beforeAfter(target, targetCount, count)}</div>
         <p class="muted-t">${count ? "转移后自动整理目标邮箱的本地直收邮件，只将能唯一匹配本组地址的邮件重新归档。" :
           "本组已无隐私地址。转回只解除收件关联，历史邮件保持原位。"}</p>`;
-    return !reason;
+    return !button.disabled;
   }
   async function applyRoute(modal) {
     if (modal?.kind !== "route" || !writable() || !checkRoutePreview(modal)) return;
@@ -1725,33 +1836,43 @@
         if (statusError === stale) return;
         await refresh(true, true);
         if (ui?.modal !== modal) return;
-        return present({ kind: "routeCheck", requestId }, "核对收件关系", "route",
+        return present({ ...modal, kind: "routeCheck", busy: false, requestId }, "核对收件关系", "route",
           note(errorText(e), "warn") + note("未能确认本次结果。请核对当前收件关系和任务记录，再决定是否重新预览。"),
           btn("关闭", "close") + primary("查询本次结果", "checkRoute"));
       }
     }
-    return routeResult(result);
+    return routeResult(modal, result);
   }
-  async function routeResult(result) {
+  async function routeResult(modal, result) {
     const current = ui, { epoch } = ui;
+    const { sourceId, targetId, cardId, previousId, count } = modal;
+    const { id } = result;
     closeDialog();
+    const valid = Number.isSafeInteger(id) && result.sourceId === sourceId && result.targetId === targetId &&
+      result.state !== "SUPERSEDED" && (!result.currentTargetId || result.currentTargetId === targetId);
+    if (valid && ui.tab === "masters") {
+      for (const [key, entry] of ui.routeNotices) if (entry.sourceId === sourceId) dismissRoute(key);
+      const timer = setTimeout(() => { if (ui === current) dismissRoute(id); }, 5000);
+      ui.routeNotices.set(id, { sourceId, targetId, cardId, previousId, count, timer });
+    }
     await refresh(true, true);
-    if (current !== ui || epoch !== ui.epoch || ui.mask) return;
-    const source = owner(result.sourceId);
-    const target = source && groupTarget(source);
-    if (!target || target.id !== result.targetId || (result.currentTargetId && result.currentTargetId !== target.id))
-      return tip("收件关系已变化，请核对最新的主邮箱和任务记录。", true);
-    tip("收件关系已生效，本组由 " + receiptAddress(target) + " 收件。历史邮件整理进度见任务记录。");
+    if (current !== ui || epoch !== ui.epoch || ui.mask || ui.tab !== "masters") return;
+    const source = owner(sourceId);
+    if (!valid || !source || groupTarget(source)?.id !== targetId || (source.routeId && source.routeId !== id)) {
+      dismissRoute(id);
+      tip("请核对最新的主邮箱收件关系和任务记录。", true);
+    }
   }
   async function routeTaskAction(routeId, resume) {
     const key = "resume:" + routeId;
     if (!Number.isSafeInteger(routeId) || ui.pending.has(key)) return;
     const task = ui.data.rearchiveTasks?.find(t => t.id === routeId);
-    if (!task || (resume && (!writable() || task.state !== "FAILED" || ui.routeTasks.get(task.sourceId) !== task))) return;
+    if (resume && (!writable() || task?.state !== "FAILED" || ui.routeTasks.get(task.sourceId) !== task)) return;
     const current = ui;
     current.pending.add(key);
     try {
-      await call(resume ? "resumeRearchive" : "receiveRouteStatus", { routeId });
+      const result = await call(resume ? "resumeRearchive" : "receiveRouteStatus", { routeId });
+      if (ui.modal?.kind === "routeRecord" && ui.modal.id === result.id) showRouteRecord(result);
     } finally {
       current.pending.delete(key);
       if (current === ui) await refresh(true, true);
@@ -1875,11 +1996,6 @@
       link("清除条件", "clearFilters")
     );
   }
-  const providers = {
-    DUCK: ["QQ 邮箱", "qq"],
-    ICLOUD: ["iCloud", "cloud"],
-    NETEASE163: ["网易 163", "netease"],
-  };
   const credentials = {
     DUCK: { name: "QQ 邮箱 IMAP 授权码", example: "name@qq.com",
       help: "在 QQ 邮箱设置中开启 IMAP 服务，按提示生成授权码。", hint: "请使用 QQ 邮箱生成的授权码，勿填写 QQ 密码。" },
@@ -1957,8 +2073,7 @@
     dialog().querySelector('[data-mail="saveMain"]').disabled = true;
   }
   function imapBlocked(m) {
-    return !writable() || ui.mask || !enabled(m) || m.tlsEnabled === false ||
-      ui.data.jobs.some(j => j.accountId === m.id && ["RUNNING", "QUEUED"].includes(j.state)) || !!activeReceive(m);
+    return !writable() || ui.mask || !enabled(m) || m.tlsEnabled === false || routeBusy(m);
   }
   const needsStart = m => m.imapStatus === "READY" && m.cursorState === "RANGE_CHANGED";
   const imapLabel = m => !m.imapStatus || m.imapStatus === "PENDING" ? "配置授权" : "更新授权";
@@ -3311,6 +3426,7 @@
     }
     if (name === "mailProvider") switchProvider(value);
     if (name === "mailRouteTarget" && checked && ui.modal?.kind === "route") previewRoute(ui.modal, value).catch(fail);
+    if (id === "mailForwardConfirmed" && ui.modal?.kind === "route") checkRoutePreview(ui.modal);
     if (id === "mailSelectAll") updateBulk(checked);
     if (e.target.hasAttribute("data-bulk")) updateBulk();
     if (id === "mailOwner" && ui.modal.kind === "newAlias") updateAliasForm();
@@ -3375,6 +3491,7 @@
       case "of":
         return navigate("inbox", { ...filterDefaults(), owner: param });
       case "masterPage":
+        clearRouteNotices();
         ui.masterPage = Number(param);
         render();
         $("mailMasterList").scrollTop = 0;
@@ -3492,15 +3609,21 @@
       }
       case "route":
         return routeDialog(owner(param));
+      case "routeFrom":
+        return routeDialog(owner(param), owner(param)?.receiveAccountId);
+      case "routeLog":
+        return routeRecord(Number(param));
+      case "dismissRoute":
+        return dismissRoute(Number(param));
       case "retryRoute":
         if (modal?.kind !== "route") return;
         await refresh(false, true);
-        if (ui?.modal === modal) return routeDialog(owner(modal.sourceId));
+        if (ui?.modal === modal) return routeDialog(owner(modal.sourceId), modal.cardId);
         return;
       case "applyRoute":
         return applyRoute(modal);
       case "checkRoute":
-        return routeResult(await call("receiveRouteStatus", { requestId: modal.requestId }));
+        return routeResult(modal, await call("receiveRouteStatus", { requestId: modal.requestId }));
       case "routeStatus":
       case "resumeRoute":
         return routeTaskAction(Number(param), action === "resumeRoute");
@@ -3765,5 +3888,9 @@
     }
   }
 
-  window.MailUI = Object.freeze({ open, close, refresh, context });
+  function manualRefresh(...args) {
+    if (!args.length && ui) clearRouteNotices();
+    return refresh(...args);
+  }
+  window.MailUI = Object.freeze({ open, close, refresh: manualRefresh, context, setMasterView });
 })();

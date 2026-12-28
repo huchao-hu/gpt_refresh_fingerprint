@@ -62,11 +62,12 @@
       groups.set(id, { direct: count, owned: (aliasCounts.get(id) || 0) - count, count, sources: [] });
     }
     for (const { id, receiveAccountId } of accounts) {
-      const { owned } = groups.get(id);
+      const source = groups.get(id);
       const target = groups.get(receiveAccountId || id);
-      if (owned && target) {
-        target.count += owned;
-        target.sources.push({ id, count: owned });
+      // 空组仍保留外部收件关联，两端都应能解除代收。
+      if (target && (source.owned || target !== source)) {
+        target.count += source.owned;
+        target.sources.push({ id, count: source.owned });
       }
     }
     return groups;

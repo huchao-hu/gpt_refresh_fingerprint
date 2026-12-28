@@ -4,8 +4,9 @@
   const tauri = window.__TAURI__;
   const invoke = tauri?.core?.invoke;
   const keys = [
-    "cg_privacy", "cg_view_mode", "cg_retired_view_mode", "cg_accounts_page_size", "cg_retired_page_size",
-    "cg_plan_interval_minutes", "cg_plan_badges_v1", "aegis.update", "aegis.pendingReleaseNotes",
+    "cg_privacy", "cg_view_mode", "cg_retired_view_mode", "cg_mail_master_view_mode",
+    "cg_accounts_page_size", "cg_retired_page_size", "cg_plan_interval_minutes", "cg_plan_badges_v1",
+    "aegis.update", "aegis.pendingReleaseNotes",
   ];
   let boot = {}, values = {}, queue = Promise.resolve();
   let frozen = false;
