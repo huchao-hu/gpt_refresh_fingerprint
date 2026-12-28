@@ -162,7 +162,7 @@ function switchTab(tabName) {
 function mailContext() {
   // 邮箱页只读关联地址，不传指纹、安装 ID 或其他账号资料。
   const accounts = (uiState.snapshot?.accounts || []).map(({ email }) => ({ email }));
-  return { privacy: uiState.privacyMode, accounts, masterView: masterCards.view, onMasterVisible };
+  return { privacy: uiState.privacyMode, accounts, masterView: masterCards.view, onMasterVisible, onMasterPage };
 }
 
 function openConfirmModal(title, body, onConfirm) {
@@ -385,10 +385,13 @@ function clearCards() {
   $("cardPagination").hidden = true;
 }
 
-// 三页独立保存视图，主邮箱沿用邮箱模块自己的分页和收件状态。
+// 三个列表共用底部分页栏，各自保存视图、页码和每页条数。
 const PAGE_SIZES = [20, 50, 100];
 const cardPages = {};
-const masterCards = { viewKey: "cg_mail_master_view_mode", view: "grid", visible: false };
+const masterCards = {
+  viewKey: "cg_mail_master_view_mode", view: "grid", visible: false,
+  sizeKey: "cg_mail_master_page_size", page: 1, size: 50,
+};
 function loadDisplayPrefs() {
   const read = key => {
     try { return displayStore.getItem(key); }
@@ -396,14 +399,18 @@ function loadDisplayPrefs() {
   };
   uiState.privacyMode = read("cg_privacy") === "1";
   const view = key => read(key) === "list" ? "list" : "grid";
+  const pageSize = (key, fallback) => {
+    const saved = Number(read(key));
+    return PAGE_SIZES.includes(saved) ? saved : fallback;
+  };
   masterCards.view = view(masterCards.viewKey);
+  masterCards.size = pageSize(masterCards.sizeKey, 50);
   for (const tab of ["accounts", "retired"]) {
     const sizeKey = "cg_" + tab + "_page_size";
     const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
-    const saved = Number(read(sizeKey));
     cardPages[tab] = {
       sizeKey, viewKey, page: 1,
-      size: PAGE_SIZES.includes(saved) ? saved : PAGE_SIZES[0],
+      size: pageSize(sizeKey, PAGE_SIZES[0]),
       view: view(viewKey),
     };
   }
@@ -422,7 +429,14 @@ async function saveDisplayPref(key, value) {
 function onMasterVisible(visible) {
   if (uiState.tab !== "mail" || masterCards.visible === visible) return;
   masterCards.visible = visible;
+  if (!visible) $("cardPagination").hidden = true;
   applyCardView();
+}
+
+function onMasterPage(total, reset) {
+  if (uiState.tab !== "mail" || !masterCards.visible) return;
+  if (reset) masterCards.page = 1;
+  return updateCardPagination(masterCards, total);
 }
 
 function activeCardView() {
@@ -460,7 +474,7 @@ function pageBounds(total, requested, size) {
 }
 
 function changeCardPage(delta, size) {
-  const state = cardPages[uiState.tab];
+  const state = activeCardView();
   if (!state) return;
   if (size !== undefined) {
     if (!PAGE_SIZES.includes(size)) return;
@@ -471,25 +485,35 @@ function changeCardPage(delta, size) {
   } else {
     state.page += delta;
   }
+  if (state === masterCards) return window.MailUI.renderMasterPage();
   document.querySelector(".content-scroll").scrollTop = 0;
   renderTab();
 }
 
-function paginateCards(items) {
-  const state = cardPages[uiState.tab];
-  const { page, pages, start, end } = pageBounds(items.length, state.page, state.size);
+function updateCardPagination(state, total) {
+  const bounds = pageBounds(total, state.page, state.size);
+  const { page, pages, start, end } = bounds;
   // 后台刷新使末页消失时，直接显示最后一个有效页。
-  if (page !== state.page) document.querySelector(".content-scroll").scrollTop = 0;
+  if (page !== state.page) {
+    const scroller = state === masterCards ? $("mailMasterList") : document.querySelector(".content-scroll");
+    if (scroller) scroller.scrollTop = 0;
+  }
   state.page = page;
-  $("cardPagination").hidden = !items.length;
-  if (!items.length) return [];
+  $("cardPagination").hidden = !total;
+  if (!total) return bounds;
 
-  const range = `显示 ${start + 1} - ${end} 条，共 ${items.length} 条`;
-  $("pageRange").textContent = $("pageRange").title = range;
-  $("pageNumber").textContent = `第 ${page} / ${pages} 页`;
+  const range = `显示 ${start + 1} - ${end} 条，共 ${total} 条`;
+  const number = `第 ${page} / ${pages} 页`;
+  if ($("pageRange").textContent !== range) $("pageRange").textContent = $("pageRange").title = range;
+  if ($("pageNumber").textContent !== number) $("pageNumber").textContent = number;
   $("pageSize").value = String(state.size);
   $("prevPage").disabled = page === 1;
   $("nextPage").disabled = page === pages;
+  return bounds;
+}
+
+function paginateCards(items) {
+  const { start, end } = updateCardPagination(cardPages[uiState.tab], items.length);
   return items.slice(start, end);
 }
 

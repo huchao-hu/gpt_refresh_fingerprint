@@ -52,6 +52,7 @@
 
   // 只有进入邮箱页才获取本机数据。手动收件和后台创建计划相互独立。
   const pageSize = 50;
+  const aliasBatchLimit = 500; // 与移除预览、移除及恢复接口的单批上限一致。
   const {
     addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
   } = window.MailModel;
@@ -64,6 +65,7 @@
     ICLOUD: ["iCloud", "cloud"],
     NETEASE163: ["网易 163", "netease"],
   };
+  const masterProvider = m => Object.hasOwn(providers, m.service) ? providers[m.service] : providers.DUCK;
   const netease = m => m?.service === "NETEASE163";
   const masterName = m => netease(m) ? "网易 163" : m.service === "ICLOUD" ? "iCloud" : "QQ";
   const aliasService = m => m.service === "ICLOUD" ? "iCloud" : "Duck";
@@ -256,13 +258,11 @@
       ui.detail = false;
     }
     ui.nextAliasIndex = undefined;
-    const page = Math.max(0, Math.floor(index / pageSize));
-    if (ui.aliasPage !== page) ui.aliasPicked.clear();
-    ui.aliasPage = page;
-    // 快照新增、移除或调整排序时，只保留本页仍可操作的原勾选。
+    ui.aliasPage = Math.max(0, Math.floor(index / pageSize));
+    // 翻页和快照重排都不改变勾选范围。只复核已选 ID，避免为整个地址库另建索引。
     if (ui.aliasPicked.size) {
-      const available = new Set(aliasPageRows().filter(canChangeAlias).map(a => a.id));
-      for (const id of ui.aliasPicked) if (!available.has(id)) ui.aliasPicked.delete(id);
+      const picked = Array.from(ui.aliasPicked, id => ui.aliases.get(id)).filter(canChangeAlias);
+      ui.aliasPicked = new Set(filterAddresses(picked, ui.filters, matched, ui.accounts).map(a => a.id));
     }
   }
   function tip(text, failed = false) {
@@ -362,7 +362,10 @@
           ui.routeTasks.set(source.id, task);
         }
       }
-      if (ui.filters.owner && !owner(ui.filters.owner)) ui.filters = filterDefaults();
+      if (ui.filters.owner && !owner(ui.filters.owner)) {
+        ui.filters = filterDefaults();
+        ui.aliasPicked.clear();
+      }
       if (routesChanged) {
         ui.receipt = null;
         ui.aliasPicked.clear();
@@ -463,6 +466,7 @@
     }
     ui.mask = !!privacy;
     clearRouteNotices();
+    if (ui.masterQuery) resetMasterSearch();
     ui.aliasPicked.clear();
     ui.epoch++;
     cancelAliasSearch();
@@ -487,7 +491,7 @@
       refresh();
     }
   }
-  async function open({ privacy = false, accounts = [], masterView = "grid", onMasterVisible } = {}) {
+  async function open({ privacy = false, accounts = [], masterView = "grid", onMasterVisible, onMasterPage } = {}) {
     if (ui) {
       context({ privacy, accounts });
       return refresh();
@@ -500,9 +504,11 @@
       mask: !!privacy,
       accountKeys: new Set(),
       filters: filterDefaults(),
-      masterPage: 0,
+      resetMasterPage: true,
+      masterQuery: "",
       masterView: masterView === "list" ? "list" : "grid",
       onMasterVisible,
+      onMasterPage,
       routeNotices: new Map(),
       epoch: 0,
       listVersion: 0,
@@ -528,6 +534,7 @@
     context({ privacy, accounts });
     panel().addEventListener("click", clicked);
     panel().addEventListener("input", input);
+    panel().addEventListener("compositionend", finishSearchComposition);
     panel().addEventListener("change", change);
     panel().addEventListener("keydown", keydown);
     dialog().addEventListener("cancel", e => {
@@ -626,6 +633,7 @@
     ui.stop?.();
     panel().removeEventListener("click", clicked);
     panel().removeEventListener("input", input);
+    panel().removeEventListener("compositionend", finishSearchComposition);
     panel().removeEventListener("change", change);
     panel().removeEventListener("keydown", keydown);
     panel().replaceChildren();
@@ -654,7 +662,6 @@
     const first = !ui.offset && !ui.query && !ui.gptOnly && !ui.unread && !ui.read && ui.list?.items
       ? { id: ui.selected, list: ui.list } : null;
     const origin = ui.pages.turn(first, loadAddressPage);
-    ui.aliasPicked.clear();
     ui.countVersion++;
     ui.countKey = "";
     ui.aliasPage = page;
@@ -876,13 +883,15 @@
     if (!bar || ui.mask || !writable()) return;
     const rows = aliasPageRows().filter(canChangeAlias);
     const { size } = ui.aliasPicked;
+    const onPage = rows.reduce((count, row) => count + Number(ui.aliasPicked.has(row.id)), 0);
     const restore = removedView();
     const title = (restore ? "恢复所选" : "移除所选") + (size ? ` (${size})` : "");
     bar.setAttribute("data-picked", String(size > 0));
-    bar.innerHTML = check("全选本页", "mailAliasPickAll", !!size && size === rows.length, rows.length ? "" : "disabled") +
+    bar.innerHTML = check("全选本页", "mailAliasPickAll", !!onPage && onPage === rows.length, rows.length ? "" : "disabled") +
+      (size > onPage ? `<span class="muted-t">其他页已选 ${size - onPage} 个</span>` : "") +
       (size ? link("取消选择", "clearAliasPicked") : "") +
       btn(title, "changePickedAliases", restore ? "history" : "trash", "secondary compact" + (restore ? "" : " remove"), !size);
-    $("mailAliasPickAll").indeterminate = size > 0 && size < rows.length;
+    $("mailAliasPickAll").indeterminate = onPage > 0 && onPage < rows.length;
     for (const box of $("aliasList").querySelectorAll("[data-alias-pick]"))
       box.checked = ui.aliasPicked.has(box.dataset.aliasPick);
   }
@@ -1663,29 +1672,66 @@
     }
     return content;
   }
+  function resetMasterSearch(value = "") {
+    ui.masterQuery = value;
+    ui.resetMasterPage = true;
+  }
+  function searchMasters(value) {
+    if (ui.tab !== "masters" || ui.mask || value === ui.masterQuery) return;
+    resetMasterSearch(value);
+    render();
+    $("mailMasterList").scrollTop = 0;
+  }
+  function renderMasterPage() {
+    if (!ui?.data || ui.tab !== "masters" || ui.freshInbox) return;
+    clearRouteNotices();
+    render();
+    $("mailMasterList").scrollTop = 0;
+  }
   function renderMasters(toolbar, active) {
-    ui.masterPage = Math.min(ui.masterPage, Math.max(0, Math.ceil(active.length / pageSize) - 1));
-    const hint = "从上次收件位置继续，转发邮件自动归入对应地址";
-    const header = toolbar + `<div class="line spread master-hint"><div class="line muted-t">${ico("shield", 15)}${hint}</div>
-      ${pager("masterPage", ui.masterPage, active.length)}
-      <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>`;
-    const rows = pageItems(active, ui.masterPage).map(masterCard);
+    if (!active.length) resetMasterSearch();
+    const term = ui.masterQuery.trim().toLowerCase();
+    const matches = text => text?.toLowerCase().includes(term);
+    const filtered = term ? active.filter(m => matches(m.email) || matches(m.label) ||
+      matches(masterProvider(m)[0]) || matches(ui.aliases.get(m.id)?.email) ||
+      (!needsLogin(m) && matches(m.imapLogin))) : active;
+    const { start, end } = ui.onMasterPage?.(filtered.length, ui.resetMasterPage) ?? { start: 0, end: pageSize };
+    ui.resetMasterPage = false;
+    const meta = term
+      ? `<span role="status">找到 ${filtered.length} 个主邮箱</span>${link("清除搜索", "clearMasterQuery")}`
+      : `<span class="line master-tip">${ico("shield", 15)}从上次收件位置继续，转发邮件自动归入对应地址</span>`;
+    const rows = filtered.slice(start, end).map(masterCard);
+    const content = () => rows.length ? rows.join("") : term
+      ? blank("search", "没有匹配的主邮箱", "请尝试其他邮箱地址、名称或类型。")
+      : blank("layers", "主邮箱均已移除", "可在批量管理中恢复已移除的邮箱。", link("批量管理", "bulk", "layers"));
     const list = $("mailMasterList"), old = ui.masterRender;
-    // 历史整理会连续推送进度。只保留当前页的渲染内容，未变化的主邮箱复用原节点。
-    if (rows.length && old?.header === header && list?.children?.length === rows.length) {
-      for (let i = 0; i < rows.length; i++) {
-        if (rows[i] !== old.rows[i]) list.children[i].outerHTML = rows[i];
+    // 搜索时保留输入节点和光标，后台进度更新时只替换有变化的卡片。
+    if (old?.toolbar === toolbar && old.mask === ui.mask && list?.children) {
+      if (old.meta !== meta) $("mailMasterMeta").innerHTML = meta;
+      // 后台刷新不能用上次已提交的查询覆盖输入法还在组词的内容。
+      if (old.query !== ui.masterQuery) {
+        const input = $("masterQuery");
+        if (input.value !== ui.masterQuery) input.value = ui.masterQuery;
+      }
+      if (rows.length !== old.rows.length || (rows.length && rows.length !== list.children.length)) {
+        list.innerHTML = content();
+      } else {
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i] !== old.rows[i]) list.children[i].outerHTML = rows[i];
+        }
       }
     } else {
-      work().innerHTML = header + `<div class="list-scroll stack" id="mailMasterList" data-layout="${ui.masterView}" tabindex="0">${
-        rows.length ? rows.join("") : blank("layers", "主邮箱均已移除", "可在批量管理中恢复已移除的邮箱。", link("批量管理", "bulk", "layers"))
-      }</div>`;
+      work().innerHTML = toolbar + `<div class="line master-hint">
+        ${active.length ? search("masterQuery", "搜索主邮箱地址、名称或类型", ui.masterQuery) : ""}
+        <div class="line muted-t" id="mailMasterMeta">${meta}</div>
+        <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>
+        <div class="list-scroll stack" id="mailMasterList" data-layout="${ui.masterView}" tabindex="0">${content()}</div>`;
     }
-    ui.masterRender = { header, rows };
+    ui.masterRender = { toolbar, mask: ui.mask, query: ui.masterQuery, meta, rows };
   }
   function masterCard(m) {
     const group = ui.groups.get(m.id);
-    const [providerName, providerIcon] = Object.hasOwn(providers, m.service) ? providers[m.service] : providers.DUCK;
+    const [providerName, providerIcon] = masterProvider(m);
     const cloud = m.service === "ICLOUD", plan = m.schedule;
     const running = plan?.enabled && enabled(m);
     const next = running && plan.nextDueAt
@@ -2320,6 +2366,7 @@
       if (results[0]?.state === "FAILED") throw Error(results[0].message);
       closeDialog();
       tip(results[0]?.message || "本机状态已更新。");
+      ui.aliasPicked.clear();
       if (operation === "restore" || operation === "enable") ui.filters = filterDefaults();
       if (operation === "remove") ui.filters = { ...filterDefaults(), status: "removed" };
     }
@@ -2412,6 +2459,7 @@
       await call("addAccount", { ...args, mode: "later" });
       closeDialog();
       ui.tab = "masters";
+      resetMasterSearch();
       const current = ui;
       await refresh(false, true);
       if (current === ui) tip("主邮箱已添加，收件授权待配置。首次验证前的邮件不会导入。");
@@ -2441,6 +2489,7 @@
     }
     modal.jobId = null;
     ui.tab = "masters";
+    resetMasterSearch();
     await refresh(false, true);
     if (ui?.modal !== modal) return;
     const created = owner(result.id);
@@ -2538,6 +2587,7 @@
       const { id } = await call("saveAlias", { accountId, label, email });
       closeDialog();
       cancelAliasSearch();
+      ui.aliasPicked.clear();
       ui.filters = filterDefaults();
       ui.tab = "inbox";
       choose(id);
@@ -2956,6 +3006,7 @@
       return refresh(false);
     }
     ui.tab = "masters";
+    resetMasterSearch();
     await refresh(false);
     if (ui?.modal === modal) importDone(summary);
   }
@@ -3342,7 +3393,8 @@
     ui.detail = false;
     ui.panes = null;
     ui.nextAliasIndex = undefined;
-    ui.masterPage = ui.aliasPage = ui.aliasScroll = 0;
+    ui.resetMasterPage = true;
+    ui.aliasPage = ui.aliasScroll = 0;
     choose();
     work().innerHTML = blank("tray", "正在重新加载本机地址和邮件", "");
     return refresh();
@@ -3381,10 +3433,15 @@
     renderLetters();
     ui.searchTimer = setTimeout(loadMessages, delay);
   }
+  function finishSearchComposition(e) {
+    // Edge 提交中文词组时最后一次 input 可能仍处于组词状态。
+    if (e.target.id === "masterQuery" || e.target.id === "aliasQuery") input(e);
+  }
   function input(e) {
     const { id, value, checked } = e.target;
     if (id === "aliasQuery") cancelAliasSearch();
     if (e.isComposing || (ui.mask && id !== "mailUnread" && id !== "mailGptOnly")) return;
+    if (id === "masterQuery") return searchMasters(value);
     if (id === "aliasQuery") {
       if (value === ui.filters.term) return;
       ui.aliasDraft = value;
@@ -3408,10 +3465,12 @@
     const { id, name, value, checked } = e.target;
     if (writable() && !ui.mask && (id === "mailAliasPickAll" || e.target.hasAttribute("data-alias-pick"))) {
       const all = id === "mailAliasPickAll";
-      for (const a of aliasPageRows()) {
-        if (!canChangeAlias(a) || (!all && a.id !== e.target.dataset.aliasPick)) continue;
-        if (checked) ui.aliasPicked.add(a.id);
-        else ui.aliasPicked.delete(a.id);
+      const rows = aliasPageRows().filter(a => canChangeAlias(a) && (all || a.id === e.target.dataset.aliasPick));
+      const added = checked ? rows.filter(a => !ui.aliasPicked.has(a.id)).length : 0;
+      if (ui.aliasPicked.size + added > aliasBatchLimit) {
+        tip(`每批最多选择 ${aliasBatchLimit} 个隐私地址。已保留原选择，请分批操作。`, true);
+      } else {
+        for (const a of rows) checked ? ui.aliasPicked.add(a.id) : ui.aliasPicked.delete(a.id);
       }
       updateAliasSelection();
       if (all) $("mailAliasPickAll").focus?.({ preventScroll: true });
@@ -3488,14 +3547,12 @@
         return navigate("inbox", filterDefaults());
       case "masters":
         return navigate("masters");
+      case "clearMasterQuery":
+        searchMasters("");
+        $("masterQuery")?.focus?.({ preventScroll: true });
+        return;
       case "of":
         return navigate("inbox", { ...filterDefaults(), owner: param });
-      case "masterPage":
-        clearRouteNotices();
-        ui.masterPage = Number(param);
-        render();
-        $("mailMasterList").scrollTop = 0;
-        return;
       case "removed":
         return navigate("inbox", { ...filterDefaults(), status: "removed" });
       case "aliasPage":
@@ -3730,7 +3787,8 @@
         ui.aliasPicked.clear();
         return updateAliasSelection();
       case "changePickedAliases":
-        return confirmAliases(aliasPageRows().filter(row => ui.aliasPicked.has(row.id)), removedView());
+        applyAliasSearch();
+        return confirmAliases(ui.visible.filter(row => ui.aliasPicked.has(row.id)), removedView());
       case "removeAlias":
         return confirmAliases([param == null ? modal?.alias : aliasPageRows()[Number(param)]], false);
       case "restoreAlias":
@@ -3782,6 +3840,7 @@
         if (ui?.modal !== modal) return;
         closeDialog();
         ui.tab = "inbox";
+        ui.aliasPicked.clear();
         ui.filters = { ...filterDefaults(), owner: receivingId(ui.aliases.get(modal.aliasId)) || modal.accountId };
         choose(modal.aliasId);
         reconcile();
@@ -3822,7 +3881,6 @@
         "aliases",
         "alias",
         "aliasPage",
-        "masterPage",
         "of",
         "removed",
         "clearFilters",
@@ -3892,5 +3950,5 @@
     if (!args.length && ui) clearRouteNotices();
     return refresh(...args);
   }
-  window.MailUI = Object.freeze({ open, close, refresh: manualRefresh, context, setMasterView });
+  window.MailUI = Object.freeze({ open, close, refresh: manualRefresh, context, setMasterView, renderMasterPage });
 })();

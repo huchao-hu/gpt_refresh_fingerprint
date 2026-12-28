@@ -1,6 +1,8 @@
 /* 邮箱面板使用独立的滚动区域，所有组件样式仅在本页生效。 */
-.content-scroll:has(> #panel-mail.active) { min-height: 0; overflow: hidden; }
+.content-scroll:has(> #panel-mail.active) { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 #panel-mail, #panel-mail .mail-work { height: 100%; min-height: 0; }
+#panel-mail.active { flex: 1; height: auto; }
+#panel-mail.active ~ #cardPagination { flex: none; margin-top: 10px; }
 #panel-mail { --ct-font: "Inter", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif; font-family: var(--ct-font); }
 #panel-mail .mail-work { display: flex; flex-direction: column; gap: 15px; }
 #panel-mail [hidden], #panel-mail dialog:not([open]) { display: none !important; }
@@ -245,6 +247,16 @@
 #panel-mail .master-line > .identity.cloud,
 #panel-mail .master-provider.cloud { color: #c6afff; background: #a27aff21; border-color: #a27aff70; }
 #panel-mail .master-actions, #panel-mail .master-hint { flex-wrap: wrap; }
+#panel-mail .master-hint { container-type: inline-size; flex: none; gap: 8px 14px; }
+#panel-mail .master-hint .mail-search { flex: 1 1 220px; max-width: 340px; }
+#panel-mail .master-hint .main-ops { margin-inline-start: auto; }
+#panel-mail #mailMasterMeta { flex-wrap: wrap; gap: 6px 12px; }
+@container (max-width: 860px) {
+  #panel-mail .master-tip, #mailMasterMeta:has(.master-tip:only-child) { display: none; }
+}
+@container (max-width: 630px) {
+  #panel-mail .master-hint .mail-search { flex-basis: 100%; max-width: none; }
+}
 #panel-mail .master-line .btn { flex-shrink: 0; }
 #panel-mail .master-line .mailid { font-size: 13px; color: #9eb1c9; user-select: text; }
 #panel-mail .master-line .name { font-size: 16px; font-weight: 600; }

@@ -60,6 +60,9 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       for (const [, id, value] of markup.matchAll(/<input id="(mailLogin|mailFolder|mailLabel|mailEmail)" value="([^"]*)"/g))
         dom.get(id).value = value;
       if (markup.includes('id="mailActive"')) dom.get("mailActive").checked = /id="mailActive" checked/.test(markup);
+      if (markup.includes('id="mailAliasPickAll"')) dom.get("mailAliasPickAll").checked = /id="mailAliasPickAll" checked/.test(markup);
+      if (markup.includes('id="aliasList"')) dom.get("aliasList").boxes = Array.from(
+        markup.matchAll(/data-alias-pick="([^"]+)"/g), ([, aliasPick]) => ({ dataset: { aliasPick } }));
       for (const [, id, options] of markup.matchAll(/<select id="([\w-]+)"[^>]*>(.*?)<\/select>/gs)) {
         const option = options.match(/value="([^"]*)" selected/) || options.match(/value="([^"]*)"/);
         if (option) dom.get(id).value = option[1];
@@ -83,7 +86,8 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     remove() {
       dom.delete(this.id);
     }
-    querySelectorAll() {
+    querySelectorAll(selector) {
+      if (selector === "[data-alias-pick]") return this.boxes || [];
       return [];
     }
     querySelector(selector) {
@@ -2088,6 +2092,91 @@ function routeScenario() {
   return view;
 }
 
+test("主邮箱搜索覆盖所有页的名称、类型、登记和实际收件地址，清空后返回首页且不触发收件", async () => {
+  const qq = Array.from({ length: 51 }, (_, i) => ({
+    ...account, id: "q" + i, label: "工作室通知" + i, email: "group" + i + "@qq.com",
+  }));
+  const view = fixture({ data: {
+    accounts: [...qq, netease, { ...sameNameCloud, state: "DISABLED" }, { ...account, id: "gone", deletedAt: 100 }],
+    aliases: [ownAddress, cloudDirect],
+  } });
+  let start = 0, total;
+  await view.api.open({ onMasterPage(count, reset) {
+    if (reset) start = 0;
+    total = count;
+    return { start, end: start + 50 };
+  } });
+  const before = view.calls.length;
+  assert.equal(total, 53);
+  assert.doesNotMatch(view.body(), /masterPage:|mail-pager/);
+  start = 50;
+  view.api.renderMasterPage();
+  assert.equal(masterCards(view).length, 3);
+  view.input("masterQuery", "  通知  ");
+  assert.equal(total, 51);
+  assert.equal(masterCards(view).length, 50);
+  assert.match(view.body(), /group0@qq\.com/);
+  start = 50;
+  view.api.renderMasterPage();
+  assert.equal(masterCards(view).length, 1);
+  assert.match(view.body(), /group50@qq\.com/);
+  view.input("masterQuery", " STUDIO@163.COM ");
+  assert.equal(masterCards(view).length, 2);
+  assert.match(view.body(), /网易 163[\s\S]*iCloud/);
+  view.input("masterQuery", "direct@iCloud");
+  assert.equal(masterCards(view).length, 1);
+  assert.match(view.body(), /已停用[\s\S]*iCloud/);
+  view.input("masterQuery", "网易");
+  assert.equal(masterCards(view).length, 1);
+  assert.match(view.body(), /manage:n163/);
+  view.input("masterQuery", "owner@example.test");
+  assert.equal(total, 0);
+  assert.match(view.body(), /没有匹配的主邮箱/);
+  assert.doesNotMatch(view.body(), /主邮箱均已移除/);
+  await view.click("clearMasterQuery");
+  assert.equal(total, 53);
+  assert.equal(masterCards(view).length, 50);
+  assert.match(view.body(), /group0@qq\.com/);
+  assert.equal(view.calls.length, before);
+  view.api.close();
+});
+
+test("主邮箱搜索保留视图和刷新结果，输入法组词时不筛选，打码后清空搜索", async () => {
+  const view = fixture({ data: { accounts: [account, netease], aliases: [ownAddress], readOnly: true } });
+  await view.api.open();
+  view.root.events.get("input")({ target: { id: "masterQuery", value: "gong" }, isComposing: true });
+  assert.equal(masterCards(view).length, 2);
+  view.root.events.get("input")({ target: { id: "masterQuery", value: "工作室" }, isComposing: true });
+  view.root.events.get("compositionend")({ target: { id: "masterQuery", value: "工作室" } });
+  assert.equal(masterCards(view).length, 1);
+  view.api.setMasterView("list");
+  await view.api.refresh();
+  assert.match(view.body(), /data-layout="list"/);
+  assert.equal(masterCards(view).length, 1);
+  view.api.context({ privacy: true });
+  view.input("masterQuery", "studio@");
+  assert.match(view.body(), /id="masterQuery"[^>]*disabled/);
+  assert.doesNotMatch(view.body(), /工作室|studio@/);
+  assert.equal(masterCards(view).length, 2);
+  view.api.context({ privacy: false });
+  assert.equal(masterCards(view).length, 2);
+  view.api.close();
+  assert.equal(view.root.events.has("compositionend"), false);
+});
+
+test("隐私地址搜索在中文输入法仅发送 compositionend 时应用最终词组", async () => {
+  const view = fixture();
+  await view.openInbox();
+  view.root.events.get("input")({ target: { id: "aliasQuery", value: "kai" }, isComposing: true });
+  await view.flushSearch();
+  assert.match(view.body(), /second@example\.test/);
+  view.root.events.get("compositionend")({ target: { id: "aliasQuery", value: "开发" } });
+  await view.flushSearch();
+  assert.match(view.body(), /first@example\.test/);
+  assert.doesNotMatch(view.body(), /second@example\.test/);
+  view.api.close();
+});
+
 test("主邮箱保留左侧图标，名称右侧按本机类型显示唯一标签，代收、停用和打码不改变类型", async () => {
   const view = fixture({ data: {
     accounts: [account, netease, { ...sameNameCloud, state: "DISABLED", receiveAccountId: netease.id }],
@@ -3399,6 +3488,13 @@ const removalPreview = ({ items }) => ({ items: items.map((r, i) => ({
 const ref = ({ id, revision }) => ({ id, revision });
 const directQQ = { ...account, accountId: account.id };
 
+function pickAliasPage(view, checked = true) {
+  view.el("mailAliasPickAll").checked = checked;
+  view.change("mailAliasPickAll");
+}
+
+const pickedAliasIds = view => view.el("aliasList").boxes.filter(box => box.checked).map(box => box.dataset.aliasPick);
+
 test("本页勾选和移除只影响独立隐私地址，确认展示完整损失范围并原样提交内容标识", async () => {
   const view = fixture({
     data: { accounts: [account, netease], aliases: [directQQ, ownAddress, ...aliases] },
@@ -3419,8 +3515,7 @@ test("本页勾选和移除只影响独立隐私地址，确认展示完整损�
     await view.click(action);
   assert.equal(view.el("mailDialog").open, false);
   const counts = view.calls.length;
-  view.el("mailAliasPickAll").checked = true;
-  view.change("mailAliasPickAll");
+  pickAliasPage(view);
   assert.match(view.el("mailAliasSelection").html, /移除所选 \(2\)/);
   assert.equal(view.calls.length, counts);
   await view.click("changePickedAliases");
@@ -3444,25 +3539,30 @@ test("本页勾选和移除只影响独立隐私地址，确认展示完整损�
   view.api.close();
 });
 
-test("切换地址页、应用筛选和清除条件重置地址选择，单条操作不捎带已勾选地址", async () => {
+test("翻页保留已选地址，单条移除不捎带跨页勾选，搜索和清除筛选重置所有选择", async () => {
   const rows = Array.from({ length: 54 }, (_, i) => ({ ...aliases[0], id: "a" + i, email: "alias" + i + "@duck.com" }));
   const view = fixture({ data: { aliases: rows }, handle: { aliasRemovalPreview: removalPreview } });
   await view.openInbox();
   assert.match(view.body(), /data-mail="removeAlias:1"/);
-  view.el("mailAliasPickAll").checked = true;
-  view.change("mailAliasPickAll");
+  pickAliasPage(view);
   assert.match(view.el("mailAliasSelection").html, /移除所选 \(50\)/);
   await view.click("aliasPage:1");
-  assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(50\)/);
+  assert.match(view.el("mailAliasSelection").html, /其他页已选 50 个/);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, false);
   view.pickAlias("a50", true);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(51\)/);
   assert.equal(view.el("mailAliasPickAll").indeterminate, true);
   await view.click("removeAlias:1");
   assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: [ref(rows[51])] });
   await view.click("close");
   await view.click("changePickedAliases");
-  assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: [ref(rows[50])] });
+  assert.deepEqual(view.calls.at(-1), { action: "aliasRemovalPreview", items: rows.slice(0, 51).map(ref) });
   await view.click("close");
   view.input("aliasQuery", "alias5");
+  // 在搜索防抖结束前点击移除，也不能对之前各页的选择发起预览。
+  await view.click("changePickedAliases");
+  assert.equal(view.el("mailDialog").open, false);
   await view.flushSearch();
   await view.click("changePickedAliases");
   assert.equal(view.el("mailDialog").open, false);
@@ -3470,6 +3570,121 @@ test("切换地址页、应用筛选和清除条件重置地址选择，单条�
   await view.click("clearFilters");
   assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
   assert.equal(view.calls.some(r => r.action === "removeAliases"), false);
+  view.api.close();
+});
+
+test("全选和取消全选只影响本页，快速折返保留跨页勾选，取消选择清空所有页", async () => {
+  const view = fixture({ data: { aliases: pageAddresses(52) } });
+  await view.openInbox();
+  view.pickAlias("p12", true);
+  await view.click("aliasPage:1");
+  assert.deepEqual(pickedAliasIds(view), []);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, false);
+  view.pickAlias("p51", true);
+  // 此时跨页总数恰好等于末页行数，不能误判末页全选。
+  assert.equal(view.el("mailAliasPickAll").checked, false);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, true);
+  pickAliasPage(view);
+  assert.deepEqual(pickedAliasIds(view), ["p50", "p51"]);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(3\)/);
+  await view.click("aliasPage:0");
+  assert.deepEqual(pickedAliasIds(view), ["p12"]);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, true);
+  await view.click("aliasPage:1");
+  assert.equal(view.el("mailAliasPickAll").checked, true);
+  assert.equal(view.el("mailAliasPickAll").indeterminate, false);
+  pickAliasPage(view, false);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(1\)/);
+  assert.deepEqual(pickedAliasIds(view), []);
+  view.pickAlias("p50", true);
+  await view.click("clearAliasPicked");
+  assert.deepEqual(pickedAliasIds(view), []);
+  await view.click("aliasPage:0");
+  await view.flushSearch();
+  assert.deepEqual(pickedAliasIds(view), []);
+  assert.doesNotMatch(view.el("mailAliasSelection").html, /移除所选 \(/);
+  view.api.close();
+});
+
+for (const restore of [false, true]) {
+  test(`跨页批量${restore ? "恢复" : "移除"}按列表顺序核对并提交所有所选地址，排除直收`, async () => {
+    const rows = [directQQ, ...pageAddresses(53)].map(a => ({ ...a, deletedAt: restore ? 7 : 0 }));
+    const action = restore ? "change" : "removeAliases";
+    const view = fixture({ data: { aliases: rows }, handle: {
+      aliasRemovalPreview: removalPreview,
+      [action]: ({ items }) => {
+        const changed = new Set(items.map(item => item.id));
+        view.store.aliases = rows.map(a => changed.has(a.id) ? { ...a, deletedAt: restore ? 0 : 7 } : a);
+        return { results: items.map(({ id }) => ({ id, state: "OK" })) };
+      },
+    } });
+    await view.openInbox();
+    if (restore) await view.click("removed");
+    await view.click("aliasPage:1");
+    pickAliasPage(view);
+    await view.click("aliasPage:0");
+    pickAliasPage(view);
+    assert.equal(view.el("mailAliasPickAll").checked, true);
+    assert.match(view.el("mailAliasSelection").html, /所选 \(53\)/);
+    await view.click("changePickedAliases");
+    const items = rows.slice(1).map(ref);
+    const preview = { action: "aliasRemovalPreview", items };
+    assert.deepEqual(history(view, "aliasRemovalPreview"), restore ? [] : [preview]);
+    assert.match(view.el("mailDialog").html, /53 个隐私地址[\s\S]*address0@example\.test[\s\S]*address52@example\.test/);
+    assert.equal(history(view, action).length, 0);
+    await view.click(restore ? "confirmRestore" : "confirmRemove");
+    assert.deepEqual(history(view, action), [restore ? { action, operation: "restore", items } :
+      { action, items: removalPreview(preview).items }]);
+    assert.doesNotMatch(view.el("mailAliasSelection").html, /所选 \(/);
+    view.api.close();
+  });
+}
+
+test("地址刷新后按 ID 保留各页仍可操作的勾选，排除已被其他任务移除的地址", async () => {
+  const rows = pageAddresses(55);
+  const view = fixture({ data: { aliases: rows }, handle: { aliasRemovalPreview: removalPreview } });
+  await view.openInbox();
+  view.pickAlias("p0", true);
+  view.pickAlias("p1", true);
+  await view.click("aliasPage:1");
+  view.pickAlias("p50", true);
+  view.store.aliases = [{ ...rows[0], id: "new", email: "new@example.test" }, { ...rows[0], deletedAt: 15 }, ...rows.slice(1)];
+  await view.api.refresh();
+  assert.deepEqual(pickedAliasIds(view), ["p50"]);
+  await view.click("changePickedAliases");
+  assert.deepEqual(history(view, "aliasRemovalPreview"), [{ action: "aliasRemovalPreview", items: [ref(rows[1]), ref(rows[50])] }]);
+  view.api.close();
+});
+
+test("跨页勾选超过 500 时阻止本次全选或单选，保留原选择，仍可取消本页", async () => {
+  const view = fixture({ data: { aliases: pageAddresses(504) } });
+  await view.openInbox();
+  for (let page = 0; page < 10; page++) {
+    pickAliasPage(view);
+    await view.click("aliasPage:" + (page + 1));
+  }
+  for (const select of [() => pickAliasPage(view), () => view.pickAlias("p500", true)]) {
+    view.el("mailTip").replaceChildren();
+    select();
+    assert.match(view.el("mailTip").html, /500/);
+    assert.deepEqual(pickedAliasIds(view), []);
+    assert.equal(view.el("mailAliasPickAll").checked, false);
+    assert.match(view.el("mailAliasSelection").html, /移除所选 \(500\)/);
+  }
+  await view.click("aliasPage:9");
+  assert.equal(pickedAliasIds(view).length, 50);
+  pickAliasPage(view, false);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(450\)/);
+  pickAliasPage(view);
+  view.pickAlias("p499", false);
+  await view.click("aliasPage:10");
+  pickAliasPage(view);
+  assert.deepEqual(pickedAliasIds(view), []);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(499\)/);
+  view.pickAlias("p500", true);
+  assert.deepEqual(pickedAliasIds(view), ["p500"]);
+  assert.match(view.el("mailAliasSelection").html, /移除所选 \(500\)/);
+  assert.equal(history(view, "aliasRemovalPreview").length, 0);
   view.api.close();
 });
 
@@ -3495,8 +3710,7 @@ test("已移除支持单条、批量恢复，跳过直收和已移除主邮箱�
   assert.match(view.el("mailDialog").html, /second@example\.test/);
   assert.doesNotMatch(view.el("mailDialog").html, /first@example\.test/);
   await view.click("close");
-  view.el("mailAliasPickAll").checked = true;
-  view.change("mailAliasPickAll");
+  pickAliasPage(view);
   await view.click("changePickedAliases");
   assert.match(view.el("mailDialog").html, /仅恢复 2 个隐私地址/);
   assert.match(view.el("mailDialog").html, /已删除.*邮件.*图片.*附件.*无法找回/);
@@ -3529,8 +3743,7 @@ test("编辑页和行内移除共用预览，部分失败逐个显示，旧正�
   await view.click("close");
   await view.click("read:0");
   assert.match(view.body(), /即将被移除的正文/);
-  view.el("mailAliasPickAll").checked = true;
-  view.change("mailAliasPickAll");
+  pickAliasPage(view);
   await view.click("changePickedAliases");
   await view.click("confirmRemove");
   assert.match(view.el("mailDialog").html, /second@example\.test.*邮件已变化，请重新核对 &lt;b&gt;/s);

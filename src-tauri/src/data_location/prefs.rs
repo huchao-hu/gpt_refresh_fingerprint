@@ -1,13 +1,14 @@
 use super::*;
 use tauri::ipc::{InvokeBody, Request, Response};
 
-const KEYS: [&str; 10] = [
+const KEYS: [&str; 11] = [
     "cg_privacy",
     "cg_view_mode",
     "cg_retired_view_mode",
     "cg_mail_master_view_mode",
     "cg_accounts_page_size",
     "cg_retired_page_size",
+    "cg_mail_master_page_size",
     "cg_plan_interval_minutes",
     "cg_plan_badges_v1",
     "aegis.update",

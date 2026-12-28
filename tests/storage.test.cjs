@@ -11,7 +11,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const copy = value => JSON.parse(JSON.stringify(value));
 const values = {
   cg_privacy: "1", cg_view_mode: "list", cg_retired_view_mode: "grid", cg_mail_master_view_mode: "list",
-  cg_accounts_page_size: "50", cg_retired_page_size: "100", cg_plan_interval_minutes: "12",
+  cg_accounts_page_size: "50", cg_retired_page_size: "100", cg_mail_master_page_size: "100",
+  cg_plan_interval_minutes: "12",
   cg_plan_badges_v1: JSON.stringify([["A", "PLUS", 1700000000]]),
   "aegis.update": JSON.stringify({ auto: true, skip: "2.0.1", remind: false }),
   "aegis.pendingReleaseNotes": JSON.stringify({ version: "2.0.2", notes: "更新记录" }),
@@ -385,19 +386,28 @@ test("启动时先等隐私和路径，读取失败不显示完整邮箱，目�
   }
 });
 
-test("统一目录独立保存主邮箱视图，旧配置默认网格，只读窗口允许临时切换", async () => {
+test("统一目录独立保存主邮箱视图和每页条数，旧配置默认网格和 50 条，只读窗口允许临时切换", async () => {
   for (const readonly of [false, true]) {
     const preferences = { ...values };
-    if (!readonly) delete preferences.cg_mail_master_view_mode;
+    if (!readonly) {
+      delete preferences.cg_mail_master_view_mode;
+      delete preferences.cg_mail_master_page_size;
+    }
     const f = fixture({ boot: { unified: true, readonly, preferences }, scripts: ["preferences", "app"] });
     f.ctx.showToast = () => {};
     await f.document.DOMContentLoaded();
     const updates = [];
-    f.window.MailUI = { setMasterView: view => updates.push(view) };
+    f.window.MailUI = {
+      setMasterView: view => updates.push(view),
+      renderMasterPage: () => context.onMasterPage(120, false),
+    };
     vm.runInContext('uiState.tab = "mail"', f.ctx);
     const context = f.ctx.mailContext();
     assert.equal(context.masterView, readonly ? "list" : "grid");
     context.onMasterVisible(true);
+    assert.equal(context.onMasterPage(120, true).end, readonly ? 100 : 50);
+    f.ctx.changeCardPage(0, readonly ? 20 : 100);
+    assert.equal(f.ui.pageSize.value, readonly ? "20" : "100");
     const view = readonly ? "grid" : "list";
     f.ctx.changeCardView(view);
     await f.store.flush();
@@ -406,6 +416,7 @@ test("统一目录独立保存主邮箱视图，旧配置默认网格，只读�
     assert.equal(f.names().includes("storage_preferences"), !readonly);
     if (!readonly) assert.deepEqual(copy(f.calls.at(-1).args.values), values);
     assert.equal(f.store.getItem("cg_mail_master_view_mode"), "list");
+    assert.equal(f.store.getItem("cg_mail_master_page_size"), "100");
     assert.equal(f.store.getItem("cg_view_mode"), "list");
   }
 });

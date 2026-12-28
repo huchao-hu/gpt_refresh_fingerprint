@@ -385,6 +385,48 @@ test("房卡柜、档案库、主邮箱独立切换并在重开后恢复，其�
   for (const tab of ["overview", "logs", "settings"]) reopened.check(tab);
 });
 
+test("主邮箱复用房卡柜底栏，独立翻页和调整条数，搜索和切换到隐私邮箱正确重置底栏", () => {
+  const saved = new Map();
+  const { page, document } = dashboard(false, undefined, saved);
+  const controls = {};
+  document.getElementById = id => controls[id] ??= { style: {} };
+  document.querySelectorAll = () => [];
+  vm.runInContext('uiState.tab = "mail"', page);
+  const mail = page.mailContext();
+  mail.onMasterVisible(true);
+  let total = 112;
+  page.window.MailUI = { renderMasterPage() { mail.onMasterPage(total, false); } };
+  assert.equal(mail.onMasterPage(total, true).end, 50);
+  assert.equal(controls.pageSize.value, "50");
+  assert.equal(controls.pageRange.textContent, "显示 1 - 50 条，共 112 条");
+  assert.equal(controls.prevPage.disabled, true);
+  page.changeCardPage(1);
+  assert.equal(controls.pageNumber.textContent, "第 2 / 3 页");
+  page.changeCardPage(0, 20);
+  assert.equal(controls.pageRange.textContent, "显示 41 - 60 条，共 112 条");
+  page.changeCardPage(0, 100);
+  assert.equal(controls.pageNumber.textContent, "第 1 / 2 页");
+  assert.equal(saved.get("cg_mail_master_page_size"), "100");
+  assert.equal(saved.has("cg_accounts_page_size"), false);
+  page.changeCardPage(1);
+  assert.equal(controls.pageRange.textContent, "显示 101 - 112 条，共 112 条");
+  assert.equal(controls.nextPage.disabled, true);
+  total = 99;
+  assert.equal(mail.onMasterPage(total, false).page, 1);
+  assert.equal(controls.prevPage.disabled, true);
+  assert.equal(mail.onMasterPage(0, true).end, 0);
+  assert.equal(controls.cardPagination.hidden, true);
+  mail.onMasterPage(112, true);
+  assert.equal(controls.cardPagination.hidden, false);
+  mail.onMasterVisible(false);
+  assert.equal(controls.cardPagination.hidden, true);
+  assert.equal(mail.onMasterPage(112, false), undefined);
+  vm.runInContext('uiState.tab = "accounts"', page);
+  assert.equal(page.paginateCards(Array(112)).length, 20);
+  assert.equal(controls.pageSize.value, "20");
+  assert.equal(controls.cardPagination.hidden, false);
+});
+
 test("两页独立保留分页状态，切换每页条数后原页首仍在当前页", () => {
   const saved = new Map();
   const { page, document } = dashboard(false, undefined, saved);
