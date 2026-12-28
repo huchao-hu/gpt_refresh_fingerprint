@@ -62,7 +62,8 @@ fn settings(db: &Connection, account: &str) -> Result<Settings> {
     let service = storage::active(db, account)?;
     let (host, login, folder, enabled, revision, email): (String, String, String, bool, i64, String) = db
         .query_row(
-        "SELECT a.imap_host,a.imap_login,a.folder,(a.tls_enabled=1 AND a.imap_port=993),d.revision,d.email_key
+        "SELECT a.imap_host,CASE WHEN a.imap_login_state IN ('REVIEW','UNSET') THEN '' ELSE a.imap_login END,
+         a.folder,(a.tls_enabled=1 AND a.imap_port=993),d.revision,d.email_key
         FROM mail_account a JOIN mail_address d ON a.id=d.id WHERE a.id=?",
         [account],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,r.get(5)?)),
@@ -71,6 +72,9 @@ fn settings(db: &Connection, account: &str) -> Result<Settings> {
         return Err("请先在主邮箱设置中保存服务商默认 TLS 配置".into());
     }
     let login = if service == "ICLOUD" {
+        if login.trim().is_empty() {
+            return Err(storage::INCOMPLETE_LOGIN.into());
+        }
         login.trim().to_owned()
     } else {
         login
@@ -180,7 +184,7 @@ impl Mailbox {
         } else {
             let mut db = self.db()?;
             let tx = db.transaction()?;
-            let id = storage::insert_account(&tx, &account)?;
+            let id = storage::NewAccount::later(&tx, &account)?;
             tx.commit()?;
             Ok(json!({"id":id,"imapStatus":"PENDING"}))
         }
@@ -273,13 +277,14 @@ impl Mailbox {
         if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
             return Err("请填写有效的 IMAP 收件授权".into());
         }
-        let (host, login, folder) = storage::check_new(&*self.db()?, a)?;
+        let checked = storage::NewAccount::verify(&*self.db()?, a)?;
         // 网络检查不占用数据库锁。资料、直收关系、授权和新起点必须一起提交。
-        let bounds = examine(host, login, &secret, folder)?;
+        let folder = checked.folder;
+        let bounds = examine(checked.host, checked.login, &secret, folder)?;
         let t = now();
         let mut db = self.db()?;
         let tx = db.transaction()?;
-        let account = storage::insert_account(&tx, a)?;
+        let account = checked.commit_verified(&tx)?;
         let protected = vault::seal(secret.as_bytes(), &format!("{account}:IMAP"))?;
         save_auth(&tx, &account, "IMAP", &protected, t)?;
         set_baseline(&tx, &account, folder, bounds, t)?;
@@ -1190,6 +1195,81 @@ pub(super) mod tests {
             .unwrap()
             .exists([])
             .unwrap());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn verified_163_rechecks_and_atomically_releases_only_an_unused_legacy_login() {
+        use crate::tests::call;
+        let (_dir, m, _, _) = crate::tests::setup();
+        let net = sample_account(storage::NETEASE);
+        let cloud = call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","email":net.address.email}),
+        );
+        let id = cloud["id"].as_str().unwrap();
+        let secret = || Zeroizing::new("fixture".to_owned());
+        let status = || {
+            m.db()
+                .unwrap()
+                .query_row(
+                    "SELECT imap_login_state FROM mail_account WHERE id=?",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap()
+        };
+        assert!(m
+            .add_verified(&net, secret(), |_, _, _, _| Err("offline".into()))
+            .is_err());
+        assert_eq!(status(), "LEGACY");
+        let conflict = m.add_verified(&net, secret(), |_, _, _, _| {
+            m.db()
+                .unwrap()
+                .execute(
+                    "UPDATE mail_address SET revision=revision+1 WHERE id=?",
+                    [id],
+                )
+                .unwrap();
+            Ok((45, 54))
+        });
+        assert!(conflict.unwrap_err().to_string().contains("资料已变化"));
+        assert_eq!(status(), "LEGACY");
+        m.db().unwrap().execute_batch(
+            "CREATE TEMP TRIGGER reject_net BEFORE INSERT ON mail_account WHEN NEW.service='NETEASE163'
+             BEGIN SELECT RAISE(ABORT,'fixture'); END;"
+        ).unwrap();
+        assert!(m
+            .add_verified(&net, secret(), |_, _, _, _| Ok((45, 54)))
+            .is_err());
+        assert_eq!(status(), "LEGACY");
+        m.db()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_net")
+            .unwrap();
+        let result = m
+            .add_verified(&net, secret(), |_, _, _, _| Ok((45, 54)))
+            .unwrap();
+        let net_id = result["id"].as_str().unwrap();
+        assert_eq!(status(), "REVIEW");
+        assert!(m
+            .authorize_with(id, "IMAP", secret(), None, None, |_, _, _, _| panic!(
+                "pending login"
+            ))
+            .is_err());
+        call(
+            &m,
+            json!({"action":"saveAccount","service":"ICLOUD","id":id,"email":net.address.email,
+            "revision":3,"imapLogin":"actual@icloud.com"}),
+        );
+        m.authorize_with(id, "IMAP", secret(), None, None, |_, login, _, _| {
+            assert_eq!(login, "actual@icloud.com");
+            Ok((8, 200).into())
+        })
+        .unwrap();
+        let db = m.db().unwrap();
+        assert_eq!(cursor(&db, id, "INBOX").unwrap().unwrap().next, 200);
+        assert_eq!(cursor(&db, net_id, "INBOX").unwrap().unwrap().next, 54);
     }
 
     #[test]

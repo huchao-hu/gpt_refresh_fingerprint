@@ -1485,7 +1485,10 @@ test("导入预览按页加载，首个可配置主邮箱来自全部结果，�
       importPreview: () => ({ previewId: "p", rowCount: 51, added: 51, firstEmail: "new@example.test", rows: [] }),
       importPage: () => [{ state: "NEW", kind: "ALIAS", email: "last@example.test" }],
       importCancel: () => null,
-      importApply: () => ({ added: 51 }),
+      importApply: () => {
+        view.store.accounts.push({ ...account, id: "added", email: "new@example.test" });
+        return { added: 51, firstAccountId: "added" };
+      },
     },
   });
   await view.api.open();
@@ -1550,14 +1553,14 @@ test("先预览后导入，有冲突时显示双方归属，必须勾选后提�
 
 test("已经导入的批次直接给出结果，不显示确认提交", async () => {
   const view = fixture({
-    handle: { importPreview: () => ({ alreadyImported: true, added: 4, duplicates: 1, rows: [] }) },
+    handle: { importPreview: () => ({ alreadyImported: true, firstAccountId: "owner", added: 4, duplicates: 1, rows: [] }) },
   });
   await view.api.open();
   await view.click("masters");
   await view.click("import");
   await view.click("preview");
   assert.match(view.el("mailDialog").html, /此资料包已导入/);
-  assert.doesNotMatch(view.el("mailDialog").html, /applyPreview|确认导入/);
+  assert.doesNotMatch(view.el("mailDialog").html, /applyPreview|确认导入|去配置/);
   assert.equal(
     view.calls.some(r => r.action === "importApply"),
     false
@@ -1806,6 +1809,207 @@ const netease = {
   label: "工作室", initializedAt: 1700000000000, serviceStatus: "PENDING",
 };
 const ownAddress = { ...netease, accountId: netease.id, unread: 1 };
+
+const sameNameCloud = {
+  ...account, service: "ICLOUD", id: "apple", email: netease.email, imapLogin: "direct@icloud.com",
+};
+const cloudDirect = { ...sameNameCloud, accountId: sameNameCloud.id, email: sameNameCloud.imapLogin };
+
+test("跨类型同名主邮箱支持两种添加顺序，稍后配置不把登记地址当 iCloud 登录名", async () => {
+  for (const [existing, direct, service] of [
+    [netease, ownAddress, "ICLOUD"], [sameNameCloud, cloudDirect, "NETEASE163"],
+  ]) {
+    const view = fixture({
+      data: { accounts: [existing], aliases: [direct] },
+      handle: { addAccount: () => ({ id: "new" }) },
+    });
+    await view.api.open();
+    await view.click("newMain");
+    view.provider(service);
+    view.el("mailEmail").value = " STUDIO@163.COM ";
+    await view.click("addLater");
+    assert.deepEqual(view.calls.find(r => r.action === "addAccount"), {
+      action: "addAccount", mode: "later", email: netease.email, service, label: "",
+      folder: "INBOX", imapLogin: service === "ICLOUD" ? "" : netease.email,
+    });
+    await view.click("newMain");
+    view.provider(service);
+    view.el("mailEmail").value = netease.email;
+    view.el("mailSecret").value = "mock";
+    if (service === "ICLOUD") {
+      await view.click("saveMain");
+      assert.match(view.el("mailError").html, /IMAP 登录/);
+      assert.equal(view.calls.filter(r => r.action === "addAccount").length, 1);
+      view.el("mailLogin").value = sameNameCloud.imapLogin;
+    }
+    await view.click("saveMain");
+    const verified = view.calls.filter(r => r.action === "addAccount")[1];
+    assert.equal(verified?.mode, "verify");
+    assert.equal(verified.imapLogin, service === "ICLOUD" ? sameNameCloud.imapLogin : netease.email);
+    view.api.close();
+  }
+});
+
+test("iCloud 验证失败再点稍后配置时保留原始 IMAP 输入，验证默认值不变成手填值", async () => {
+  for (const imapLogin of ["", sameNameCloud.imapLogin]) {
+    const view = fixture({ data: { accounts: [], aliases: [] }, handle: {
+      addAccount({ mode }) {
+        if (mode === "verify") throw Error("验证失败");
+        return { id: "new" };
+      },
+    } });
+    await view.api.open();
+    await view.click("newMain");
+    view.provider("ICLOUD");
+    view.el("mailEmail").value = netease.email;
+    view.el("mailLogin").value = imapLogin;
+    view.el("mailSecret").value = "bad-test";
+    await view.click("saveMain");
+    assert.match(view.el("mailError").html, /验证失败/);
+    assert.equal(view.el("mailSecret").value, "");
+    assert.equal(view.el("mailLogin").value, imapLogin);
+    await view.click("addLater");
+    assert.deepEqual(view.calls.filter(r => r.action === "addAccount").map(r => [r.mode, r.imapLogin]),
+      [["verify", imapLogin || netease.email], ["later", imapLogin]]);
+    view.api.close();
+  }
+});
+
+test("同名已移除主卡跳转批量管理时定位到对应页，不勾选不可操作的记录", async () => {
+  const accounts = Array.from({ length: 50 }, (_, i) => ({ ...account, id: "a" + i, email: "a" + i + "@qq.com" }));
+  accounts.push({ ...netease, deletedAt: 10 });
+  const view = fixture({ data: { accounts, aliases: [{ ...ownAddress, deletedAt: 10 }] } });
+  await view.api.open();
+  await view.click("newMain");
+  view.provider("NETEASE163");
+  view.el("mailEmail").value = netease.email;
+  await view.click("addLater");
+  assert.match(view.el("mailError").html, /data-mail="bulk:n163"/);
+  await view.click("bulk:n163");
+  assert.match(view.el("mailDialog").html, /2 \/ 2.*data-mail="restoreMain:50"/s);
+  assert.equal(view.el("mailSelectionCount").textContent, "已选 0 个主邮箱");
+  await view.click("bulk:remove");
+  assert.match(view.el("mailError").html, /请勾选/);
+  view.api.close();
+});
+
+test("同类型主卡和普通子地址保持判重，已移除同类型引导恢复", async () => {
+  for (const [master, alias, expected] of [
+    [sameNameCloud, cloudDirect, /iCloud 主邮箱已存在/],
+    [{ ...sameNameCloud, deletedAt: 9 }, cloudDirect, /恢复/],
+    [account, { ...aliases[0], email: netease.email }, /隐私地址/],
+  ]) {
+    const view = fixture({ data: { accounts: [master], aliases: [alias] } });
+    await view.api.open();
+    await view.click("newMain");
+    view.provider("ICLOUD");
+    view.el("mailEmail").value = " STUDIO@163.COM ";
+    view.el("mailLogin").value = "other@icloud.com";
+    await view.click("addLater");
+    assert.match(view.el("mailError").html, expected);
+    assert.ok(!view.calls.some(r => r.action === "addAccount"));
+    view.api.close();
+  }
+});
+
+test("待配置的 iCloud 管理和授权不回填旧登录名，改名不触发验证，填写实际地址后仅验证该主卡", async () => {
+  for (const imapLoginState of ["UNSET", "REVIEW"]) {
+    const cloud = { ...sameNameCloud, imapLoginState, imapLogin: "", imapStatus: "PENDING",
+      previousImapLogin: imapLoginState === "REVIEW" ? netease.email : undefined };
+    const direct = { ...cloudDirect, email: "", directIssue: "请核对收件地址。" };
+    const view = fixture({
+      data: { accounts: [netease, cloud], aliases: [ownAddress, direct] },
+      handle: {
+        saveAccount({ imapLogin }) {
+          if (imapLogin) {
+            Object.assign(cloud, { imapLogin, imapLoginState: "NORMAL" });
+            Object.assign(direct, { email: imapLogin, directIssue: undefined });
+          }
+          cloud.revision++;
+          return { id: cloud.id };
+        },
+        authorize: () => ({ revision: ++cloud.revision }),
+      },
+    });
+    await view.api.open();
+    await view.click("directAuth:apple");
+    assert.match(view.el("mailDialog").html, /管理主邮箱/);
+    if (imapLoginState === "REVIEW") assert.match(view.el("mailDialog").html, /原登录名.*studio@163\.com/);
+    assert.equal(view.el("mailLogin").value, "");
+    await view.click("imap");
+    assert.match(view.el("mailError").html, /IMAP 登录/);
+    view.el("mailLabel").value = "只改名称";
+    await view.click("saveMain");
+    assert.equal(view.calls.find(r => r.action === "saveAccount").imapLogin, "");
+    await view.click("manage:apple");
+    assert.equal(view.el("mailLogin").value, "");
+    view.el("mailLogin").value = sameNameCloud.imapLogin;
+    await view.click("saveMain");
+    assert.ok(!view.calls.some(r => r.action === "authorize"));
+    await view.click("directAuth:apple");
+    assert.match(view.el("mailDialog").html, /direct@icloud\.com/);
+    view.el("mailSecret").value = "fixture";
+    await view.click("verify");
+    assert.equal(view.calls.find(r => r.action === "authorize").accountId, "apple");
+    view.api.close();
+  }
+});
+
+test("导入去配置只使用提交返回的新增账户 ID，同名卡片在管理和移除时可区分", async () => {
+  for (const firstAccountId of ["apple", undefined, "gone"]) {
+    const view = fixture({
+      data: { accounts: [netease], aliases: [ownAddress] },
+      handle: {
+        importPreview: () => ({ previewId: "p", added: 1, firstEmail: netease.email, rows: [
+          { service: "ICLOUD", kind: "ACCOUNT", state: "NEW", email: netease.email },
+        ] }),
+        importApply: () => {
+          view.store.accounts.push(sameNameCloud);
+          view.store.aliases.push(cloudDirect);
+          return { added: 1, firstAccountId };
+        },
+      },
+    });
+    await view.api.open();
+    await view.click("import");
+    await view.click("preview");
+    assert.match(view.el("mailDialog").html, /iCloud 主邮箱/);
+    view.el("mailConfirm").checked = true;
+    await view.click("applyPreview");
+    if (firstAccountId === "apple") {
+      assert.match(view.el("mailDialog").html, /去配置/);
+      await view.click("configureImport");
+      assert.match(view.el("mailDialog").html, /iCloud 主邮箱/);
+      await view.click("bulk:apple");
+      assert.match(view.el("mailDialog").html, /网易 163 · studio@163\.com.*iCloud · studio@163\.com/s);
+      await view.click("bulk:remove");
+      assert.match(view.el("mailDialog").html, /iCloud · studio@163\.com/);
+      assert.doesNotMatch(view.el("mailDialog").html, /网易 163/);
+    } else {
+      assert.doesNotMatch(view.el("mailDialog").html, /去配置/);
+    }
+    view.api.close();
+  }
+});
+
+test("同名主邮箱的任务和筛选标签带上类型，隐私打码不泄露登记地址和实际收件地址", async () => {
+  const view = fixture({ data: {
+    accounts: [netease, sameNameCloud], aliases: [ownAddress, cloudDirect],
+    jobs: [netease, sameNameCloud].map(m => ({
+      id: "job-" + m.id, accountId: m.id, kind: "CREATE_ALIAS", state: "SUCCEEDED", createdAt: 1234,
+    })),
+  } });
+  await view.api.open();
+  await view.click("jobs");
+  assert.match(view.el("mailDialog").html, /网易 163 · studio@163\.com.*iCloud · studio@163\.com/s);
+  await view.click("close");
+  await view.click("of:apple");
+  assert.match(view.body(), /iCloud · studio@163\.com/);
+  assert.match(view.body(), /direct@icloud\.com/);
+  view.api.context({ privacy: true });
+  assert.doesNotMatch(view.body() + view.el("mailDialog").html, /studio@163\.com|direct@icloud\.com/);
+  view.api.close();
+});
 
 function masterFixture(handle = {}) {
   const qq = { ...account, email: "owner@qq.com", serviceStatus: "PENDING" };
@@ -2410,7 +2614,7 @@ test("添加 163 时只提交一次验证，校验失败不创建，成功后可
   view.provider("NETEASE163");
   view.el("mailEmail").value = netease.email;
   await view.click("saveMain");
-  assert.match(view.el("mailError").html, /该地址已存在/);
+  assert.match(view.el("mailError").html, /网易 163 主邮箱已存在/);
   assert.equal(tries, 2);
   assert.ok(view.calls.every(v => ["snapshot", "unreadCounts", "messages", "addAccount"].includes(v.action)));
   view.api.close();

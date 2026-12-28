@@ -90,6 +90,44 @@ fn receive_raw(m: &Arc<Mailbox>, alias: &str, account: &str, uid: u32, to: &str)
     result
 }
 #[test]
+fn same_registration_keeps_inboxes_cursors_and_transferred_aliases_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let cloud = account(&m, "ICLOUD", "real@icloud.com");
+    let net = account(&m, storage::NETEASE, "registration@163.com");
+    let child = alias(&m, &cloud, "private@icloud.com");
+    let page = |key: &str| call(&m, json!({"action":"messages","aliasId":key}));
+    let next = |key: &str| {
+        cursor(&m.db().unwrap(), key, "INBOX")
+            .unwrap()
+            .unwrap()
+            .next
+    };
+    assert_eq!(receive_raw(&m, &net, &net, 54, "registration@163.com"), 1);
+    assert_eq!(page(&cloud)["total"], 0);
+    assert_eq!((next(&cloud), next(&net)), (54, 55));
+    assert_eq!(receive_raw(&m, &cloud, &cloud, 54, "real@icloud.com"), 1);
+    assert_eq!(page(&net)["total"], 1);
+    assert_eq!(page(&cloud)["total"], 1);
+    assert_ne!(page(&net)["items"][0]["id"], page(&cloud)["items"][0]["id"]);
+    route(&m, &cloud, &net);
+    assert_eq!(
+        receive_raw(
+            &m,
+            &child,
+            &net,
+            55,
+            "private@icloud.com, registration@163.com"
+        ),
+        1
+    );
+    assert_eq!(page(&child)["total"], 1);
+    assert_eq!(page(&net)["total"], 1);
+    assert_eq!(page(&cloud)["total"], 1);
+    assert_eq!((next(&cloud), next(&net)), (55, 56));
+}
+
+#[test]
 fn cross_route_history_late_delivery_and_local_delete() {
     let dir = tempfile::tempdir().unwrap();
     let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();

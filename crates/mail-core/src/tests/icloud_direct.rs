@@ -204,7 +204,10 @@ fn old_duplicate_logins_allow_label_edits_and_can_be_repaired() {
     {
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
-        assert!(storage::insert_163(&tx, "login@163.com".into(), String::new()).is_err());
+        let account =
+            serde_json::from_value(json!({"service":storage::NETEASE,"email":"login@163.com"}))
+                .unwrap();
+        assert!(storage::NewAccount::later(&tx, &account).is_err());
     }
     let update = |revision: i64, login: &str| {
         call(

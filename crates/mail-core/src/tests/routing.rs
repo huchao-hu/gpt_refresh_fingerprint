@@ -1,7 +1,26 @@
 use super::*;
-// 旧版升级用例从当前库构造旧版快照，先完整撤销 v10 独有的结构。
+// 旧版升级用例从当前库构造旧快照，恢复历史地址表和当时的全局唯一约束。
 pub(super) fn strip_routes(db: &Connection) {
-    db.execute_batch("DROP TRIGGER first_receive_route;DROP TRIGGER register_route;DROP TRIGGER address_epoch;
+    db.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+        DROP TRIGGER account_identity_update;
+        DROP TRIGGER account_service_insert;
+        ALTER TABLE mail_account DROP COLUMN imap_login_state;
+        PRAGMA legacy_alter_table=ON;
+        ALTER TABLE mail_address RENAME TO mail_address_v11;
+        PRAGMA legacy_alter_table=OFF;
+        DROP INDEX address_filter;",
+    )
+    .unwrap();
+    let (address, _) = include_str!("../schema.sql")
+        .split_once("CREATE TABLE mail_account(")
+        .unwrap();
+    db.execute_batch(address).unwrap();
+    db.execute_batch("INSERT INTO mail_address
+        SELECT id,kind,email,email_key,label,state,deleted_at,revision,created_at,updated_at FROM mail_address_v11;
+        DROP TABLE mail_address_v11;
+        PRAGMA foreign_keys=ON;
+        DROP TRIGGER first_receive_route;DROP TRIGGER register_route;
         DROP VIEW mail_route_members;
         DROP TABLE mail_rearchive_task;DROP TABLE mail_receive_route;DROP TABLE mail_route_epoch;
         DROP INDEX display_time;DROP INDEX display_unread;DROP INDEX display_gpt;DROP INDEX merged_copies;
@@ -38,7 +57,7 @@ fn repeated_failed_upgrade_keeps_one_verified_backup() {
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("mail.before-v10-")
+                .starts_with("mail.before-v11-")
         })
         .collect::<Vec<_>>();
     assert_eq!(backups.len(), 1);

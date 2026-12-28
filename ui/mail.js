@@ -191,6 +191,7 @@
   const canLogin = m => m?.service === "ICLOUD" && (supports(m) || canPull(m));
   const redact = t => (ui.mask ? "••••••" : esc(t));
   const addr = t => (ui.mask ? "••••••@••••.•••" : esc(t));
+  const masterAddress = (m, email = m?.email) => (m ? masterName(m) + " · " : "") + addr(email);
   const errorText = e => (ui.mask ? "操作未完成。关闭隐私打码后可查看详情。" : String(e?.message || e || "操作失败"));
   const pageItems = (items, page) => items.slice(page * pageSize, (page + 1) * pageSize);
   function pager(action, page, total) {
@@ -888,7 +889,7 @@
     const tags = [
       { ACTIVE: "已启用", DISABLED: "已停用", removed: "已移除" }[status],
       provider ? service({ service: provider }) : "",
-      id ? addr(owner(id)?.email) : "",
+      id ? masterAddress(owner(id)) : "",
       match === "linked" ? "已匹配账号" : match === "other" ? "未匹配账号" : "",
     ].filter(Boolean);
     const list = ui.visible;
@@ -1409,12 +1410,12 @@
   }
   function receiptAddress(m) {
     const direct = ui.aliases.get(m?.id);
-    if (direct?.directIssue) return "待确认收件地址";
+    if (direct?.directIssue || needsLogin(m)) return "待确认收件地址";
     return direct?.email || m?.email || "未知主邮箱";
   }
   function usableDirect(m) {
     const direct = ui.aliases.get(m?.id);
-    return isDirect(direct) && enabled(direct) && !direct.directIssue;
+    return isDirect(direct) && enabled(direct) && !direct.directIssue && !needsLogin(m);
   }
   function receiveBlock(m, a) {
     if (!writable()) return "当前窗口只读，请在主窗口收件。";
@@ -1570,7 +1571,7 @@
     if (!card) return text + actions;
     const source = owner(task.sourceId);
     return `<div class="master-foot master-receipt route-progress ${pending ? "listening" : state === "DONE" ? "good" : "warn"}">
-      <div class="grow"><div>${aliasService(source)} · ${addr(source.email)}</div>
+      <div class="grow"><div>${masterAddress(source)}</div>
       <strong role="status">${routeState[state]}</strong> ${hint}${text}</div>${actions}</div>`;
   }
   function masterList(active) {
@@ -1897,18 +1898,25 @@
         <span class="muted-t">${hint}</span>
       </div>`;
   }
+  const needsLogin = m => m?.imapLoginState === "UNSET" || m?.imapLoginState === "REVIEW";
+  const savedLogin = m => needsLogin(m) ? "" : (m.imapLogin || m.email).trim();
   function connectionOptions(m) {
     const fixed = netease(m);
+    const pending = needsLogin(m);
     const settings = fixed
       ? `<div class="details">${pair("IMAP 登录名", m.email ? addr(m.email) : "主邮箱地址")}${pair("收件文件夹", "默认收件箱 INBOX")}</div>`
-      : `<div class="fields">${field("IMAP 登录名", "mailLogin", m.imapLogin,
-        'maxlength="320" placeholder="默认使用主邮箱地址"')}
+      : `<div class="fields">${field("IMAP 登录名", "mailLogin", pending ? "" : m.imapLogin,
+        pending ? 'maxlength="320" placeholder="实际收件邮箱地址"' : 'maxlength="320" placeholder="默认使用主邮箱地址"')}
         ${field("收件文件夹", "mailFolder", m.folder || "INBOX", 'maxlength="255"')}</div>`;
-    return `<details class="connection-options" id="mailAdvanced"><summary>高级收件设置</summary>
-      ${settings}${m.id && !fixed ? note("更改收件设置后需重新授权并确认收件起点。更换实际邮箱请单独添加主邮箱。") : ""}</details>`;
+    const hint = pending
+      ? note((m.previousImapLogin ? "原登录名 " + m.previousImapLogin + " 仅供核对。" : "") +
+          "请填写实际的 iCloud IMAP 登录邮箱并保存，再配置收件授权。", "warn")
+      : m.id && !fixed ? note("更改收件设置后需重新授权并确认收件起点。更换实际邮箱请单独添加主邮箱。") : "";
+    return `<details class="connection-options" id="mailAdvanced"${pending ? " open" : ""}><summary>高级收件设置</summary>
+      ${settings}${hint}</details>`;
   }
   function newMainSettings(service, draft = {}) {
-    const hint = service === "ICLOUD" ? "使用完整的 IMAP 登录邮箱直收。收件和 iCloud 登录分别授权。"
+    const hint = service === "ICLOUD" ? "使用完整的 IMAP 登录邮箱直收。收件和 iCloud 登录分别授权。选择「稍后配置」可暂不填登录名。"
       : "自动添加主邮箱直收地址，创建 Duck 地址需另行授权。";
     return imapSecret(service) + `<div class="imap-options muted-t">${connectionOptions({ ...draft, service })}
       <span class="line">${ico("shield", 14)}IMAP · TLS · 993</span></div>` +
@@ -1984,7 +1992,7 @@
           <div class="muted-t">${esc(m.folder || "INBOX")} · ${m.tlsEnabled === false ? "待启用 TLS" : "安全连接"} · 手动收取</div></div>${imap}</div>
         <details class="connection-options mail-receive-info"><summary>收件详情</summary>
           ${pair("收件起点", m.initializedAt ? fullDate(m.initializedAt) : "首次验证后记录")}
-          ${pair("直收地址", direct?.directIssue ? "待确认" : m.service === "ICLOUD" ? addr(m.imapLogin || m.email) : "主邮箱本身")}
+          ${pair("直收地址", direct?.directIssue || needsLogin(m) ? "待确认" : m.service === "ICLOUD" ? addr(m.imapLogin) : "主邮箱本身")}
           ${pair("GPT 账号", direct && matched(direct) ? pill("已匹配账号", "good") : "未匹配")}
         </details>
         <div class="pair"><div class="grow"><div class="line"><strong>${canLogin(m) ? "iCloud 登录" : aliasService(m) + " 别名服务"}</strong>${authPill(m)}</div>
@@ -2003,7 +2011,7 @@
     if (ui.modal?.kind !== "manage") return;
     if (ui.modal.conflict) throw Error("资料已变化，请重新打开管理窗口。");
     const { folder, imapLogin } = connectionFields(m, m.email);
-    if (state() !== m.state || folder !== (m.folder || "INBOX") || imapLogin !== (m.imapLogin || m.email).trim())
+    if (state() !== m.state || folder !== (m.folder || "INBOX") || imapLogin !== savedLogin(m))
       throw Error("请先保存或撤销登录名、文件夹或启用状态的修改，再操作收件授权。");
     return { label: $("mailLabel").value, advanced: $("mailAdvanced").open, scroll: dialog().querySelector(".dialog-main")?.scrollTop || 0 };
   }
@@ -2012,13 +2020,19 @@
     if (channel === "SERVICE" && m.service === "ICLOUD") return cloudLogin(m);
     const imap = channel === "IMAP";
     if (imap && imapBlocked(m)) throw Error("请在主窗口启用安全收件，并等待当前任务完成。");
+    if (imap && needsLogin(m)) {
+      if (ui.modal?.kind !== "manage") return manageDialog(m);
+      $("mailAdvanced").open = true;
+      $("mailLogin").focus?.();
+      throw Error("请填写实际的 iCloud IMAP 登录邮箱并保存，再配置收件授权。");
+    }
     const draft = imap ? imapDraft(m) : undefined;
     const update = imap && imapLabel(m) === "更新授权";
     present(
       { kind: "auth", account: m, channel, draft },
       imap ? (update ? "更新收件授权" : "配置收件授权") : "配置 Duck 别名授权", "shield",
-      `<div class="line">${badge(logo(m, true), true)}<div class="grow"><h3>${addr(imap ? m.imapLogin || m.email : m.email)}</h3>
-        <p class="muted-t">${imap ? masterName(m) + " · IMAP · TLS · " + esc(m.folder || "INBOX") : "Duck 隐私地址"}</p></div></div>` +
+      `<div class="line">${badge(logo(m, true), true)}<div class="grow"><h3>${addr(imap ? savedLogin(m) : m.email)}</h3>
+        <p class="muted-t">${masterName(m)} · ${imap ? "IMAP · TLS · " + esc(m.folder || "INBOX") : "Duck 隐私地址"}</p></div></div>` +
         (imap ? imapSecret(m.service, update) + note(update
           ? "验证成功后立即更新授权。相同收件范围保留收件进度和本地邮件，验证失败保留原授权。"
           : "首次验证仅记录收件起点，不导入历史邮件。收件授权与隐私服务相互独立。")
@@ -2099,7 +2113,7 @@
       { kind: "range", account: m, draft, updated, uidValidity: result.uidValidity, nextUid: result.nextUid },
       "确认新的收件起点", "warn",
       `<p>${updated ? "授权已更新，收件起点待确认。" : "收件编号或范围已变化。"}确认前暂停收件，现有本地邮件将保留。</p>
-        <div class="details">${pair("主邮箱", addr(m.email))}${pair("文件夹", esc(m.folder))}
+        <div class="details">${pair("主邮箱", masterAddress(m))}${pair("文件夹", esc(m.folder))}
           ${pair("新起点", "UID " + esc(result.nextUid))}</div>` +
         note("确认后，下次手动收取只检查新起点之后的邮件。此前未保存的来信需在原邮箱查看。", "warn"),
       btn("暂不修改", "close", "", "ghost") + primary("确认新起点", "resetCursor")
@@ -2107,8 +2121,9 @@
   }
   function bulkDialog(id, page, previous) {
     const rows = previous?.rows || ui.data.accounts;
-    const selection = previous?.selection || new Set(id ? [id] : []);
-    page ??= Math.max(0, Math.floor(rows.findIndex(m => m.id === id) / pageSize));
+    const index = id ? rows.findIndex(m => m.id === id) : -1;
+    const selection = previous?.selection || new Set(index >= 0 && !rows[index].deletedAt ? [id] : []);
+    page ??= Math.max(0, Math.floor(index / pageSize));
     present(
       { kind: "bulk", rows, selection },
       "批量管理主邮箱",
@@ -2126,9 +2141,9 @@
             const count = ui.aliasCounts.get(m.id) || 0;
             return [
               m.deletedAt
-                ? addr(m.email)
+                ? masterAddress(m)
                 : check(
-                    addr(m.email),
+                    masterAddress(m),
                     "mailBulk" + i,
                     selection.has(m.id),
                     `data-bulk="${esc(m.id)}" ${writable() ? "" : "disabled"}`
@@ -2179,7 +2194,7 @@
         table(
           ["主邮箱", "处理结果", "状态"],
           results.map(r => [
-            addr(owner(r.id)?.email),
+            masterAddress(owner(r.id)),
             esc(r.message),
             r.state === "OK" ? pill("成功", "good") : r.state === "UNCHANGED" ? pill("未变化") : pill("失败", "warn"),
           ])
@@ -2201,7 +2216,7 @@
       { kind: "removeMain", rows },
       "从本机移除主邮箱？",
       "warn",
-      `<div class="details">${rows.map((m, i) => pair("主邮箱 " + (i + 1), addr(m.email))).join("")}</div>` +
+      `<div class="details">${rows.map((m, i) => pair("主邮箱 " + (i + 1), masterAddress(m))).join("")}</div>` +
         note(
           (rows.some(m => isDirect(ui.aliases.get(m.id))) ? "直收地址会随主邮箱一同移除。" : "") +
             "仍有独立隐私地址的主邮箱将跳过。" +
@@ -2228,7 +2243,7 @@
     present(
       { kind: "baseline", account: m },
       added ? "已添加主邮箱" : "收件授权已生效", "ok",
-      `<div class="line">${badge(logo(m, true), true)}<div class="grow"><h3>${addr(m.imapLogin || m.email)}</h3>
+      `<div class="line">${badge(logo(m, true), true)}<div class="grow"><h3>${addr(savedLogin(m))}</h3>
         <span class="muted-t">${masterName(m)} · IMAP 收件</span></div>${pill("连接正常", "good")}</div>
         <div class="details">${pair("收件起点", fullDate(result.initializedAt || m.initializedAt))}
           ${pair("收件范围", esc(m.folder || "INBOX"))}${pair("本次下载", "0 封")}</div>` +
@@ -2243,20 +2258,38 @@
         : i === index ? pill(["正在连接", "正在验证", "正在读取", "正在保存"][i], "info-b") : pill("等待中"))
     ).join("");
   }
-  function connectionFields(m, email) {
+  function connectionFields(m, email, later = false) {
     if (netease(m)) return { folder: "INBOX", imapLogin: email };
-    return { folder: $("mailFolder").value.trim() || "INBOX", imapLogin: $("mailLogin").value.trim() || email };
+    // 稍后配置或只改显示名称时，空值不能重新占用另一张主卡的收件地址。
+    const fallback = needsLogin(m) || (later && m.service === "ICLOUD") ? "" : email;
+    return { folder: $("mailFolder").value.trim() || "INBOX", imapLogin: $("mailLogin").value.trim() || fallback };
   }
   async function addMain(later) {
     const { service } = ui.modal;
     const email = addressKey(validEmail("mailEmail"));
     if (!email || (netease(ui.modal) && !email.endsWith("@163.com")))
       throw Error(netease(ui.modal) ? "请填写以 @163.com 结尾的完整邮箱地址。" : "请填写有效的邮箱地址。");
-    const same = row => addressKey(row.email) === email;
-    const duplicate = ui.data.accounts.find(same) || ui.data.aliases.find(same);
-    if (duplicate) throw Error("该地址已存在，" + (duplicate.deletedAt ? "请先恢复已移除的邮箱。" : "请在已有邮箱中管理。"));
-    const fields = connectionFields(ui.modal, email);
-    if (service === "ICLOUD" && !addressKey(fields.imapLogin)) throw Error("请填写完整的 iCloud IMAP 登录邮箱。");
+    const same = row => row.email?.trim().toLowerCase() === email;
+    const duplicate = ui.data.accounts.find(m => m.service === service && same(m));
+    if (duplicate) {
+      const removed = duplicate.deletedAt;
+      $("mailError").innerHTML = note(`${masterName(duplicate)} 主邮箱已存在。` +
+        (removed ? "请先在批量管理中恢复。" : ""), "warn",
+        link(removed ? "批量管理" : "管理已有邮箱", (removed ? "bulk:" : "manage:") + duplicate.id));
+      return;
+    }
+    // 直收入口复用主邮箱 ID，不能被当成普通子地址再次拦截。
+    const alias = ui.data.aliases.find(a => !isDirect(a) && same(a));
+    if (alias) throw Error(alias.deletedAt ? "该地址属于已移除的隐私地址，不能直接添加为主邮箱。" : "该地址已用作隐私地址。");
+    const fields = connectionFields(ui.modal, email, later);
+    if (service === "ICLOUD" && (fields.imapLogin || !later)) {
+      const login = addressKey(fields.imapLogin);
+      if (!login) throw Error("请填写完整的 iCloud IMAP 登录邮箱。");
+      if (login === email && ui.data.accounts.some(same)) {
+        $("mailAdvanced").open = true;
+        throw Error("该地址已用于其他主邮箱。请填写实际的 iCloud IMAP 登录邮箱，或留空并选择「稍后配置」。");
+      }
+    }
     const args = { email, label: $("mailLabel").value.trim(), service, ...fields };
     const input = $("mailSecret");
     if (later) {
@@ -2270,6 +2303,8 @@
       return;
     }
     if (!input.value.trim()) throw Error("请填写" + credentials[service].name + "。");
+    // 验证使用的默认登录名不能写回输入框，否则失败后选择「稍后配置」会占用直收地址。
+    const draftLogin = $("mailLogin")?.value;
     const secret = input.value.trim();
     input.value = "";
     const requestId = crypto.randomUUID();
@@ -2286,7 +2321,7 @@
       if (ui?.modal !== modal) return;
       modal.jobId = null;
       if (modal.cancelling && errorText(e).includes("已取消验证")) return closeDialog();
-      newMainDialog(service, args);
+      newMainDialog(service, { ...args, imapLogin: draftLogin });
       throw e;
     }
     modal.jobId = null;
@@ -2674,9 +2709,8 @@
   async function preview() {
     const result = await call("importPreview");
     if (result.cancelled) return;
-    if (result.alreadyImported) return importDone(result, null);
-    const firstEmail = result.firstEmail ?? result.rows.find(r => r.kind === "ACCOUNT" && r.state === "NEW" && !r.deletedAt)?.email;
-    previewDialog({ kind: "preview", result, firstEmail, pageVersion: 0, requestId: crypto.randomUUID() });
+    if (result.alreadyImported) return importDone(result);
+    previewDialog({ kind: "preview", result, pageVersion: 0, requestId: crypto.randomUUID() });
   }
   async function previewPage(modal, page, filter) {
     if (modal.submitting) return;
@@ -2762,7 +2796,7 @@
           ["邮箱资料", "所属主邮箱", "处理方式"],
           rows.map(r => [
             addr(r.email) +
-              `<small>${r.kind === "ACCOUNT" ? "主邮箱" : "隐私地址"}${
+              `<small>${Object.hasOwn(providers, r.service) ? masterName(r) + " " : ""}${r.kind === "ACCOUNT" ? "主邮箱" : "隐私地址"}${
                 r.deletedAt ? " · 已移除" : r.addressState === "DISABLED" ? " · 已停用" : ""
               }</small>`,
             r.localAccount && r.localAccount !== r.account
@@ -2781,8 +2815,9 @@
   }
   async function applyPreview() {
     if (!$("mailConfirm").checked) return;
-    const { sync, result, requestId, firstEmail } = ui.modal;
-    ui.modal.submitting = true;
+    const modal = ui.modal;
+    const { sync, result, requestId } = modal;
+    modal.submitting = true;
     let summary;
     try {
       summary = await call(sync ? "syncApply" : "importApply", { previewId: result.previewId, requestId });
@@ -2806,16 +2841,19 @@
       return refresh(false);
     }
     ui.tab = "masters";
-    importDone(summary, firstEmail);
     await refresh(false);
+    if (ui?.modal === modal) importDone(summary);
   }
-  function importDone(summary, firstEmail) {
+  function importDone(summary) {
     const { added, duplicates = 0, invalid = 0, conflicts = 0, alreadyImported } = summary;
+    // 预览地址可能同时属于多个服务，只有提交结果的新增主卡 ID 可以用于配置。
+    const first = !alreadyImported && owner(summary.firstAccountId);
+    const configure = enabled(first);
     const info = alreadyImported
       ? "此资料包已经导入过，以下为原批次结果。本次没有重复写入。"
       : "资料已保存在本机。请验证收件授权并按需重新设置定时创建。";
     present(
-      { kind: "importDone", email: firstEmail },
+      { kind: "importDone", accountId: configure ? first.id : null },
       alreadyImported ? "此资料包已导入" : "邮箱资料已导入",
       "ok",
       stats([
@@ -2823,10 +2861,10 @@
         ["已跳过", duplicates + invalid + conflicts],
         ["待授权主邮箱", summary.pendingAuth || 0],
       ]) +
-        `<div class="details">${firstEmail ? pair("首个新增主邮箱", addr(firstEmail)) : ""}
+        `<div class="details">${configure ? pair("首个新增主邮箱", masterAddress(first)) : ""}
       ${pair("跳过项目", `${duplicates} 条重复，${conflicts} 条冲突，${invalid} 条无效`)}</div>` +
         note(info, "good"),
-      firstEmail ? btn("稍后设置", "masters", "", "ghost") + primary("去配置", "configureImport") : done
+      configure ? btn("稍后设置", "masters", "", "ghost") + primary("去配置", "configureImport") : done
     );
   }
 
@@ -2875,7 +2913,7 @@
       "定时创建隐私邮箱",
       "calendar",
       `<div class="schedule-summary"><div class="line">${badge(m.service === "ICLOUD" ? "cloud" : "duck", true)}
-        <div><h3>${addr(m.email)}</h3><p class="muted-t">${aliasService(m)} 别名服务</p></div></div>
+        <div><h3>${addr(m.email)}</h3><p class="muted-t">${m.service === "ICLOUD" ? "iCloud" : masterName(m) + " · Duck"} 别名服务</p></div></div>
         ${toggle(running ? "已启用" : "已暂停", "mailPlanSwitch", running)}</div>
       <div id="mailScheduleFields" class="stack">
         <div class="fields">${select("重复频率", "mailFrequency", frequencies, frequency)}
@@ -2985,12 +3023,12 @@
     await refresh(false);
   }
   function jobAddress(job) {
+    const m = owner(job.accountId);
     if (job.wait) {
       const target = ui.aliases.get(job.aliasId);
-      return target?.directIssue ? "待确认收件地址" : target?.email;
+      return masterAddress(m, target?.directIssue ? "待确认收件地址" : target?.email || "已移除地址");
     }
-    const m = owner(job.accountId);
-    return job.kind === "RECEIVE" ? receiptAddress(m) : m?.email;
+    return masterAddress(m, job.kind === "RECEIVE" ? receiptAddress(m) : m?.email);
   }
   function jobName(j) {
     if (j.kind === "RECEIVE") return j.wait ? "等待新邮件" : "手动收件";
@@ -3018,12 +3056,12 @@
       <span class="muted-t">最近 100 条 · 按时间倒序</span></div>`;
     const rows = jobs.slice(0, 100).map(j => j.kind === "REARCHIVE" ? [
       fullDate(j.createdAt),
-      `整理历史邮件<small>${addr(owner(j.sourceId)?.email)} → ${addr(receiptAddress(owner(j.targetId)))}</small>`,
+      `整理历史邮件<small>${masterAddress(owner(j.sourceId))} → ${masterAddress(owner(j.targetId), receiptAddress(owner(j.targetId)))}</small>`,
       routeProgress(j),
       pill(routeState[j.state], j.state === "DONE" ? "good" : j.state === "FAILED" ? "bad" : ""),
     ] : [
       fullDate(j.createdAt),
-      jobName(j) + `<small>${addr(jobAddress(j))}</small>`,
+      jobName(j) + `<small>${jobAddress(j)}</small>`,
       esc(j.summary) + `<div>${link("查看详情", "job:" + j.id)}</div>`,
       resultPill(j.state),
     ]);
@@ -3097,8 +3135,7 @@
       esc(job.counts[key]) + " 封",
       job.gptCounts?.[key] == null ? "—" : esc(job.gptCounts[key]) + " 封",
     ]);
-    const target = jobAddress(job);
-    const intro = `<div class="line spread"><span>${addr(target)}　·　${fullDate(job.createdAt)}</span>${resultPill(
+    const intro = `<div class="line spread"><span>${jobAddress(job)}　·　${fullDate(job.createdAt)}</span>${resultPill(
       job.state
     )}</div>`;
     let content = intro + (job.summary ? `<p>${esc(job.summary)}</p>` : "");
@@ -3634,8 +3671,8 @@
       case "applyPreview":
         return applyPreview();
       case "configureImport": {
-        const account = ui.data.accounts.find(v => addressKey(v.email) === addressKey(modal.email));
-        return account ? manageDialog(account) : navigate("masters");
+        const account = owner(modal.accountId);
+        return enabled(account) ? manageDialog(account) : navigate("masters");
       }
     }
   }

@@ -45,7 +45,8 @@ fn backup_path(path: &Path) -> Result<std::path::PathBuf> {
         }
     }
     Ok(path.with_file_name(format!(
-        "mail.before-v10-{}.sqlite3",
+        "mail.before-v{}-{}.sqlite3",
+        storage::SCHEMA_VERSION,
         hex::encode(hash.finalize())
     )))
 }

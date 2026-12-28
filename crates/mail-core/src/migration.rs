@@ -70,12 +70,12 @@ fn existing(path: &Path, writable: bool) -> Result<Connection> {
     Ok(db)
 }
 
-// 表名来自固定清单。同时核对所需表是否存在及其记录数，不读取授权内容或邮件原件。
-fn counts(db: &Connection) -> Result<Vec<i64>> {
-    if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != storage::SCHEMA_VERSION {
-        return Err("邮箱库版本不兼容，请先在原目录完成邮箱升级".into());
-    }
-    [
+// 重定位或重启验收可能早于主窗口首次打开旧库。在这里验证原版本，禁止顺带升级。
+fn counts(db: &Connection) -> Result<(i64, Vec<i64>)> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    storage::check_schema(db, version)?;
+    // 只统计固定清单中的表，不读取授权内容或邮件原件。
+    let rows = [
         "mail_account",
         "mail_alias",
         "mail_address",
@@ -100,10 +100,11 @@ fn counts(db: &Connection) -> Result<Vec<i64>> {
         })
         .map_err(|_| "邮箱库表结构不完整".into())
     })
-    .collect()
+    .collect::<Result<Vec<_>>>()?;
+    Ok((version, rows))
 }
 
-fn validate(path: &Path, writable: bool, full: bool) -> Result<Vec<i64>> {
+fn validate(path: &Path, writable: bool, full: bool) -> Result<(i64, Vec<i64>)> {
     let mut db = existing(path, writable)?;
     // 验证写事务能启动，始终回滚且不改业务表。
     let behavior = if writable {
@@ -120,7 +121,7 @@ fn validate(path: &Path, writable: bool, full: bool) -> Result<Vec<i64>> {
         "PRAGMA quick_check"
     };
     if tx.query_row(check, [], |r| r.get::<_, String>(0))? != "ok"
-        || !storage::valid_relations(&tx)?
+        || !storage::valid_relations(&tx, rows.0)?
         || !tx
             .prepare("SELECT 1 FROM mail_route_epoch WHERE id=1")?
             .exists([])?

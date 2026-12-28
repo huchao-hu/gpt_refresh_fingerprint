@@ -1,6 +1,228 @@
 use super::*;
 use crate::migration::{snapshot, verify};
 
+fn seed_v10(db: &Connection) {
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    for script in [
+        include_str!("../schema.sql"),
+        include_str!("../migrate_v2.sql"),
+        include_str!("../migrate_v3.sql"),
+        include_str!("../migrate_v4.sql"),
+        include_str!("../migrate_v5.sql"),
+        include_str!("../migrate_v6.sql"),
+        include_str!("../migrate_v7.sql"),
+        include_str!("../migrate_v8.sql"),
+        include_str!("../migrate_v9.sql"),
+        include_str!("../migrate_v10.sql"),
+    ] {
+        db.execute_batch(script).unwrap();
+    }
+    db.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at)
+          VALUES('a','ACCOUNT','a@163.com','a@163.com',1,1),('b','ALIAS','b@icloud.com','b@icloud.com',2,2);
+         INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+          VALUES('a','ICLOUD','imap.mail.me.com',993,' A@163.com ','INBOX',1,1,1);
+         INSERT INTO mail_alias(id,account_id,service,created_at,updated_at)
+          VALUES('b','a','ICLOUD',2,2);
+         INSERT INTO mail_auth(account_id,channel,status,protected_value,created_at,updated_at)
+          VALUES('a','SERVICE','READY',X'1234',1,1),('a','IMAP','PENDING',X'',1,1);"
+    ).unwrap();
+}
+
+fn version(db: &Connection) -> i64 {
+    db.pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn cold_v10_relocation_preserves_version_until_first_writer_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("mail.sqlite3");
+    let db = Connection::open(&src).unwrap();
+    seed_v10(&db);
+    verify(&src, false).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let dst = target.path().join("mail.sqlite3");
+    let _guard = snapshot(dir.path(), None, &dst, &AtomicBool::new(false), |_, _| {}).unwrap();
+    verify(&dst, true).unwrap();
+    assert_eq!(version(&db), 10);
+    let mut moved = Connection::open(&dst).unwrap();
+    assert!(storage::init(&mut moved, true).is_err());
+    assert_eq!(version(&moved), 10);
+    moved
+        .execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+        UPDATE mail_address SET label='pending WAL' WHERE id='b'",
+        )
+        .unwrap();
+    storage::init(&mut moved, false).unwrap();
+    storage::init(&mut moved, false).unwrap();
+    assert_eq!(version(&moved), storage::SCHEMA_VERSION);
+    verify(&dst, false).unwrap();
+    assert!(moved
+        .prepare(
+            "SELECT 1 FROM mail_address d JOIN mail_account a ON d.id=a.id
+         JOIN mail_auth u ON u.account_id=a.id
+         WHERE d.id='a' AND d.account_service=a.service AND a.imap_login=' A@163.com '
+           AND a.imap_login_state='LEGACY' AND u.channel='SERVICE' AND u.protected_value=X'1234'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap());
+    assert!(moved
+        .prepare("SELECT 1 FROM mail_route_members WHERE target_id='a' AND id='b'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    let backups: Vec<_> = std::fs::read_dir(target.path())
+        .unwrap()
+        .flatten()
+        .filter(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("mail.before-v11-")
+        })
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let backup =
+        Connection::open_with_flags(backups[0].path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(version(&backup), 10);
+    assert!(backup
+        .prepare("SELECT 1 FROM mail_address WHERE id='b' AND label='pending WAL'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    moved.pragma_update(None, "user_version", 10).unwrap();
+    assert!(
+        verify(&dst, false).is_err(),
+        "不能仅凭版本号接受不匹配的表结构"
+    );
+}
+
+#[test]
+fn address_rebuild_rolls_back_and_reenables_foreign_keys_on_failure() {
+    let mut db = Connection::open_in_memory().unwrap();
+    seed_v10(&db);
+    db.execute_batch(
+        "INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at)
+         VALUES('orphan','ACCOUNT','old@163.com','old@163.com',1,1)",
+    )
+    .unwrap();
+    assert!(storage::init(&mut db, false).is_err());
+    assert_eq!(version(&db), 10);
+    assert!(db
+        .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+        .unwrap());
+    assert!(!db
+        .pragma_query_value(None, "legacy_alter_table", |r| r.get::<_, bool>(0))
+        .unwrap());
+    assert!(db
+        .prepare("SELECT account_service FROM mail_address")
+        .is_err());
+    assert_eq!(
+        db.execute("DELETE FROM mail_address WHERE id='orphan'", [])
+            .unwrap(),
+        1
+    );
+    storage::init(&mut db, false).unwrap();
+    assert_eq!(version(&db), storage::SCHEMA_VERSION);
+}
+
+#[test]
+fn incomplete_v11_cannot_be_reopened_or_accepted_for_relocation() {
+    let (dir, m, _, _) = setup();
+    m.db()
+        .unwrap()
+        .execute_batch("DROP TRIGGER address_kind_insert")
+        .unwrap();
+    drop(m);
+    assert!(verify(&dir.path().join("mail.sqlite3"), false).is_err());
+    assert!(Mailbox::open(dir.path(), true, |_| {}).is_err());
+}
+
+#[test]
+fn v10_upgrade_stops_on_corrupt_backup_or_insufficient_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("mail.sqlite3");
+    let mut db = Connection::open(&file).unwrap();
+    seed_v10(&db);
+    assert!(storage::init(&mut db, true).is_err());
+    crate::routing::backup(&db, 10).unwrap();
+    let backup = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("mail.before-v11-")
+        })
+        .unwrap()
+        .path();
+    std::fs::write(backup, b"corrupt").unwrap();
+    assert!(storage::init(&mut db, false).is_err());
+    assert_eq!(version(&db), 10);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mail_address", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+
+    // 仅限制临时库可用页数，模拟重建地址表时的 SQLITE_FULL，不填满真实磁盘。
+    let mut db = Connection::open_in_memory().unwrap();
+    seed_v10(&db);
+    db.execute_batch("VACUUM; PRAGMA max_page_count=1").unwrap();
+    assert!(storage::init(&mut db, false).is_err());
+    assert_eq!(version(&db), 10);
+    assert!(db
+        .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+        .unwrap());
+    db.execute_batch("PRAGMA max_page_count=10000").unwrap();
+    storage::init(&mut db, false).unwrap();
+    assert_eq!(version(&db), storage::SCHEMA_VERSION);
+}
+
+#[test]
+fn database_enforces_account_identity_and_global_alias_reservations() {
+    let mut db = Connection::open_in_memory().unwrap();
+    seed_v10(&db);
+    storage::init(&mut db, false).unwrap();
+    let insert = |id: &str, kind: &str, email: &str, service: &str| {
+        db.execute("INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at,account_service)
+           VALUES(?1,?2,?3,?3,1,1,?4)", params![id,kind,email,service])
+    };
+    assert!(insert("net", "ACCOUNT", "a@163.com", storage::NETEASE).is_ok());
+    let plan: String = db.query_row(
+        "EXPLAIN QUERY PLAN SELECT id FROM mail_address WHERE email_key=? AND account_service=?",
+        ["a@163.com", storage::NETEASE], |r| r.get(3)
+    ).unwrap();
+    assert!(
+        plan.contains("SEARCH") && plan.contains("email_key=? AND account_service=?"),
+        "{plan}"
+    );
+    assert!(insert("net2", "ACCOUNT", "a@163.com", storage::NETEASE).is_err());
+    assert!(insert("duplicate", "ALIAS", "a@163.com", "").is_err());
+    assert!(insert("collision", "ACCOUNT", "b@icloud.com", "ICLOUD").is_err());
+    assert!(insert("empty", "ACCOUNT", "unused@icloud.com", "").is_err());
+    assert!(db
+        .execute(
+            "UPDATE mail_address SET email_key='a@163.com' WHERE id='b'",
+            []
+        )
+        .is_err());
+    assert!(db
+        .execute(
+            "UPDATE mail_address SET account_service='DUCK' WHERE id='a'",
+            []
+        )
+        .is_err());
+    assert!(db.execute(
+        "INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+         VALUES('net','ICLOUD','imap.mail.me.com',993,'other@icloud.com','INBOX',1,1,1)", []
+    ).is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn protected_multipart_and_cursor_survive_reopen_in_a_different_directory() {

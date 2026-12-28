@@ -166,8 +166,10 @@ public static class InstallerChecks
             @"settings\preferences.json", @"settings\background.json", @"settings\legacy-background.json",
             @"settings\legacy-preferences.json", @"settings\images\My_image-3.webp" };
         string[] mail = { @"mail\mail.sqlite3", @"mail\mail.sqlite3-wal", @"mail\mail.sqlite3-shm",
-            @"mail\mail.sqlite3-journal", @"mail\mail.before-v10-" + new string('a',64) + ".sqlite3" };
+            @"mail\mail.sqlite3-journal", @"mail\mail.before-v10-" + new string('a',64) + ".sqlite3",
+            @"mail\mail.before-v11-" + new string('b',64) + ".sqlite3" };
         string[] other = { "notes.txt", @"profiles\account_profiles\a\unknown", @"mail\mail.before-v10-user.sqlite3",
+            @"mail\mail.before-v11-user.sqlite3", @"mail\mail.before-v12-" + new string('a',64) + ".sqlite3",
             @"settings\images\holiday.png", @"settings\images\a.b.webp" };
         foreach (int mode in new[] { 0, 1, 2, 3 })
         {

@@ -602,8 +602,15 @@ fn backups_are_confirmed_before_database_snapshot_and_profiles_follow_it() {
     .unwrap();
     assert!(dir.join("mail.sqlite3-wal").metadata().unwrap().len() > 0);
     let backups = (0..8)
-        .map(|i| format!("mail.before-v10-{i:064x}.sqlite3"))
+        .map(|i| format!("mail.before-v{}-{i:064x}.sqlite3", 10 + i % 2))
         .collect::<Vec<_>>();
+    let unrelated = [
+        "mail.before-v11-user.sqlite3".to_owned(),
+        format!("mail.before-v12-{}.sqlite3", "a".repeat(64)),
+    ];
+    for name in &unrelated {
+        write(dir.join(name), name);
+    }
     for name in &backups {
         write(dir.join(name), name);
     }
@@ -615,6 +622,10 @@ fn backups_are_confirmed_before_database_snapshot_and_profiles_follow_it() {
     for name in &backups {
         assert_eq!(fs::read_to_string(new.join(name)).unwrap(), *name);
         assert!(!dir.join(name).exists());
+    }
+    for name in &unrelated {
+        assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), *name);
+        assert!(!new.join(name).exists());
     }
     let moved =
         Connection::open_with_flags(new.join(DB), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

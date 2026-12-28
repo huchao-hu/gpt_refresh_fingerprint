@@ -176,7 +176,8 @@ impl Address {
 /// ownership, including across account/alias boundaries and deleted addresses.
 fn collisions(file: &Package, keys: &[Result<String, &'static str>]) -> HashSet<usize> {
     let mut sources = HashMap::new();
-    let mut emails = HashMap::new();
+    let mut accounts = HashMap::new();
+    let mut aliases = HashMap::new();
     let mut identifiers = HashMap::new();
     let mut conflicts = HashSet::new();
     // 同一主卡的登录邮箱与展示邮箱可相同。不同记录占用同一收件地址时双方都不写入。
@@ -205,13 +206,22 @@ fn collisions(file: &Package, keys: &[Result<String, &'static str>]) -> HashSet<
                 conflicts.extend([i, other]);
             }
         }
-        let email = email.and_then(|key| emails.insert(key, i));
+        let email = email.and_then(|key| match r.details {
+            Details::Account { .. } => accounts.insert((key, &r.service), i),
+            Details::Alias { .. } => aliases.insert(key, i),
+        });
         let external = if r.external_id().is_empty() {
             None
         } else {
             identifiers.insert((r.kind(), &r.service, r.external_id()), i)
         };
         for other in [source, email, external].into_iter().flatten() {
+            conflicts.extend([i, other]);
+        }
+    }
+    // 同名主邮箱可以跨服务共存，但普通隐私地址不能占用其中任何一张主卡。
+    for ((key, _), i) in accounts {
+        if let Some(&other) = aliases.get(&key) {
             conflicts.extend([i, other]);
         }
     }
@@ -227,6 +237,8 @@ struct Local {
     mapped: Option<String>,
     external: Option<String>,
     changed_source: bool,
+    other_kind: bool,
+    review: bool,
 }
 
 // One indexed lookup per input address. Include tombstones and both kinds.
@@ -242,9 +254,13 @@ const LOOKUP_SQL: &str = "SELECT d.id, COALESCE(d.revision,0),
             m.address_id, COALESCE(ax.id,bx.id),
             EXISTS(SELECT 1 FROM mail_import_map old
                    WHERE old.address_id=d.id AND old.source_id=?15
-                   AND old.source_kind=?2 AND old.source_row_id<>?16)
+                   AND old.source_kind=?2 AND old.source_row_id<>?16),
+            CASE WHEN d.id IS NULL THEN EXISTS(
+                SELECT 1 FROM mail_address x WHERE x.email_key=?1 AND x.kind<>?2
+            ) ELSE 0 END, coalesce(a.imap_login_state='REVIEW',0)
          FROM (SELECT 1)
          LEFT JOIN mail_address d ON d.email_key=?1
+             AND d.account_service=CASE ?2 WHEN 'ACCOUNT' THEN ?6 ELSE '' END
          LEFT JOIN mail_account a ON a.id=d.id
          LEFT JOIN mail_alias b ON b.id=d.id
          LEFT JOIN mail_address owner ON owner.id=b.account_id
@@ -310,6 +326,8 @@ fn lookup(
                 mapped: row.get(4)?,
                 external: row.get(5)?,
                 changed_source: row.get(6)?,
+                other_kind: row.get(7)?,
+                review: row.get(8)?,
             })
         },
     )
@@ -396,15 +414,25 @@ pub(crate) fn prepare(data: &[u8]) -> Result<Prepared, String> {
     })
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum PreviewService {
+    Duck,
+    Icloud,
+    #[serde(rename = "")]
+    Unknown,
+}
+
 struct PreviewRow {
     email: Box<str>,
-    kind: &'static str,
+    account: bool,
+    service: PreviewService,
     state: &'static str,
     message: &'static str,
     // A large group of aliases shares one copy of its source account.
     parent: Option<usize>,
     local_account: Box<str>,
-    address_state: Box<str>,
+    address_state: Cow<'static, str>,
     deleted_at: i64,
 }
 
@@ -421,7 +449,8 @@ impl Rows {
             .skip(offset)
             .take(50)
             .map(|r| json!({
-                "email":r.email, "kind":r.kind, "state":r.state, "message":r.message,
+                "email":r.email, "kind":if r.account {"ACCOUNT"} else {"ALIAS"},
+                "service":r.service, "state":r.state, "message":r.message,
                 "account":r.parent.map_or("", |index| self.0[index].email.as_ref()),
                 "localAccount":r.local_account,"addressState":r.address_state,"deletedAt":r.deleted_at,
             }))
@@ -435,22 +464,66 @@ struct Plan {
     rows: Rows,
     snapshot: String,
     targets: Vec<Option<Target>>,
+    first_account: Option<usize>,
 }
 
 struct Target {
     id: String,
     insert: bool,
+    login: ImportLogin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportLogin {
+    Normal,
+    Legacy,
+    Review,
+}
+
+impl ImportLogin {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Normal => "NORMAL",
+            Self::Legacy => "LEGACY",
+            Self::Review => "REVIEW",
+        }
+    }
+}
+
+// 旧包不含授权和收件进度。仅新建的同名 iCloud 可暂存原登录名，
+// 不改写已有 iCloud 的配置，也不把已暂存的值当作实际直收地址。
+fn import_login(
+    db: &Connection,
+    key: &str,
+    local: &Local,
+    snapshot: &mut Sha256,
+) -> rusqlite::Result<ImportLogin> {
+    if local.review {
+        return Ok(ImportLogin::Review);
+    }
+    if local.id.is_some() {
+        return Ok(ImportLogin::Normal);
+    }
+    let owner = db
+        .prepare_cached(
+            "SELECT id,revision FROM mail_address
+             WHERE email_key=?1 AND account_service='NETEASE163'",
+        )?
+        .query_row([key], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .optional()?;
+    if let Some((id, revision)) = owner {
+        snapshot.update(id);
+        snapshot.update(revision.to_le_bytes());
+        Ok(ImportLogin::Review)
+    } else {
+        Ok(ImportLogin::Legacy)
+    }
 }
 
 impl Plan {
     fn into_preview(mut self, digest: &str) -> (Value, Rows) {
         self.summary["rowCount"] = json!(self.rows.0.len());
-        self.summary["firstEmail"] = json!(self
-            .rows
-            .0
-            .iter()
-            .find(|r| r.kind == "ACCOUNT" && r.state == "NEW" && r.deleted_at == 0)
-            .map(|r| &r.email));
+        self.summary["firstEmail"] = json!(self.first_account.map(|i| &self.rows.0[i].email));
         self.summary["snapshot"] = Value::String(self.snapshot);
         self.summary["digest"] = json!(digest);
         self.summary["alreadyImported"] = json!(false);
@@ -494,6 +567,7 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
     });
     let mut rows = Vec::with_capacity(if with_rows { keys.len() } else { 0 });
     let mut snapshot = Sha256::new();
+    let mut first_account = None;
     let (mut accounts, mut aliases, mut duplicates, mut blocked, mut invalid) = (0, 0, 0, 0, 0);
     for (i, r) in file.rows().enumerate() {
         let parent = match &r.details {
@@ -514,10 +588,22 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
         };
         // 直收入口没有独立的来源映射。复用主邮箱仍须按主卡地址、来源编号和配置精确匹配。
         let existing = local.id.as_deref().unwrap_or_default();
+        let login_key = r.login_key();
+        let login = match &keys[i] {
+            Ok(key) if r.service == "ICLOUD" && login_key.as_ref() == Some(key) => {
+                if has_local {
+                    import_login(db, key, &local, &mut snapshot).map_err(db_error)?
+                } else {
+                    ImportLogin::Legacy
+                }
+            }
+            _ => ImportLogin::Normal,
+        };
         let overlap = match &keys[i] {
             Ok(key) if has_local => match logins.icloud_owner(key, existing) {
                 Some(owner) => Some(owner.to_owned()),
-                None => match r.login_key() {
+                None if login == ImportLogin::Review => None,
+                None => match login_key {
                     Some(login) => logins
                         .conflict(db, &r.service, existing, &login)
                         .map_err(db_error)?,
@@ -531,6 +617,9 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             snapshot.update([0]);
         }
         snapshot.update(local.revision.to_le_bytes());
+        if r.kind() == "ACCOUNT" {
+            snapshot.update(login.code());
+        }
         if let Some(owner) = &overlap {
             snapshot.update(owner);
         }
@@ -548,7 +637,9 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             _ if local.external.is_some() && local.external != local.id => {
                 ("CONFLICT", "服务标识已被其他地址占用")
             }
-            _ if overlap.is_some() => ("CONFLICT", "地址或 IMAP 登录邮箱与已有收件地址冲突"),
+            _ if local.other_kind || overlap.is_some() => {
+                ("CONFLICT", "地址或 IMAP 登录邮箱与已有收件地址冲突")
+            }
             _ if local.same => ("DUPLICATE", "复用已有地址，保留本地配置和授权"),
             _ if local.id.is_some() => ("CONFLICT", "地址类型、归属、状态或配置不同"),
             _ if matches!(&r.details, Details::Account { tls_enabled, imap_port, .. }
@@ -558,6 +649,10 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             }
             _ if r.deleted_at != 0 => ("NEW", "保留已删除状态"),
             _ if r.state == "DISABLED" => ("NEW", "保留停用状态"),
+            _ if login == ImportLogin::Review => (
+                "NEW",
+                "同名网易 163 已直收，保留原登录名，待配置 iCloud 收件",
+            ),
             _ if r.kind() == "ACCOUNT" => ("NEW", "导入后待授权"),
             _ => ("NEW", "新增别名"),
         };
@@ -565,17 +660,25 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             "NEW" => {
                 if r.kind() == "ACCOUNT" {
                     accounts += 1;
+                    if r.state == "ACTIVE" && r.deleted_at == 0 {
+                        first_account.get_or_insert(i);
+                    }
                 } else {
                     aliases += 1;
                 }
                 Some(Target {
                     id: String::new(),
                     insert: true,
+                    login,
                 })
             }
             "DUPLICATE" => {
                 duplicates += 1;
-                local.id.map(|id| Target { id, insert: false })
+                local.id.map(|id| Target {
+                    id,
+                    insert: false,
+                    login,
+                })
             }
             "INVALID" => {
                 invalid += 1;
@@ -594,12 +697,21 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
         if with_rows {
             rows.push(PreviewRow {
                 email: r.display_email().into(),
-                kind: r.kind(),
+                account: r.kind() == "ACCOUNT",
+                service: match r.service.as_str() {
+                    "DUCK" => PreviewService::Duck,
+                    "ICLOUD" => PreviewService::Icloud,
+                    _ => PreviewService::Unknown,
+                },
                 state,
                 message,
                 parent,
                 local_account: overlap.unwrap_or(local.owner).into_boxed_str(),
-                address_state: r.state.as_str().into(),
+                address_state: match r.state.as_str() {
+                    "ACTIVE" => Cow::Borrowed("ACTIVE"),
+                    "DISABLED" => Cow::Borrowed("DISABLED"),
+                    _ => Cow::Owned(r.state.clone()),
+                },
                 deleted_at: r.deleted_at,
             });
         }
@@ -609,6 +721,7 @@ fn plan(db: &Connection, input: &Prepared, with_rows: bool) -> Result<Plan, Stri
             "pendingAuth": accounts, "duplicates": duplicates, "conflicts": blocked, "invalid": invalid}),
         rows: Rows(rows),
         targets,
+        first_account,
         snapshot: hex::encode(snapshot.finalize()),
     })
 }
@@ -640,6 +753,10 @@ pub(crate) fn preview_prepared(db: &Connection, input: &Prepared) -> Result<(Val
     // 整包在同一份只读快照中核对，避免每个地址查询都重新取得文件锁。
     let view = db.unchecked_transaction().map_err(db_error)?;
     let result = if let Some(mut summary) = previous(&view, &input.file, &input.digest)? {
+        // 历史批次仅供查看，不再把上次新增的主卡交给当前窗口配置。
+        if let Some(fields) = summary.as_object_mut() {
+            fields.remove("firstAccountId");
+        }
         summary["alreadyImported"] = json!(true);
         summary["rows"] = json!([]);
         summary["digest"] = json!(input.digest);
@@ -658,80 +775,150 @@ fn preview(db: &Connection, data: &[u8]) -> Result<Value, String> {
     Ok(result)
 }
 
-struct AddressWriter<'a> {
-    address: rusqlite::Statement<'a>,
-    account: rusqlite::Statement<'a>,
-    auth: rusqlite::Statement<'a>,
-    alias: rusqlite::Statement<'a>,
+// 触发器会用到 SQLite 语句日志。复用多行语句，避免每个地址单独创建日志。
+// 所有行只借用预览中复核过的字段，最多绑定 64 × 10 项，无需复制整份资料。
+fn insert_rows<'a, const N: usize>(
+    db: &Connection,
+    insert: &str,
+    mut rows: impl Iterator<Item = Result<[rusqlite::types::ToSqlOutput<'a>; N], &'static str>>,
+) -> Result<(), String> {
+    const BATCH: usize = 64;
+    let mut fields = Vec::with_capacity(BATCH * N);
+    let row = format!("({})", ["?"; N].join(","));
+    let sql = |count| format!("{insert} VALUES {}", vec![row.as_str(); count].join(","));
+    let mut full = None;
+    loop {
+        fields.clear();
+        for values in rows.by_ref().take(BATCH) {
+            fields.extend(values?);
+        }
+        let count = fields.len() / N;
+        if count == 0 {
+            return Ok(());
+        }
+        let args = rusqlite::params_from_iter(&fields);
+        if count < BATCH {
+            db.execute(&sql(count), args).map_err(db_error)?;
+            return Ok(());
+        }
+        let statement = match &mut full {
+            Some(statement) => statement,
+            None => full.insert(db.prepare(&sql(BATCH)).map_err(db_error)?),
+        };
+        statement.execute(args).map_err(db_error)?;
+    }
 }
 
-impl<'a> AddressWriter<'a> {
-    fn new(db: &'a Connection) -> rusqlite::Result<Self> {
-        Ok(Self {
-            address: db.prepare(
-                "INSERT INTO mail_address(id,kind,email,email_key,label,state,deleted_at,revision,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8,?8)")?,
-            account: db.prepare(
-                "INSERT INTO mail_account(id,service,service_login,region,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)")?,
-            auth: db.prepare(
-                "INSERT INTO mail_auth(account_id,channel,status,created_at,updated_at)
-                 VALUES(?1,'IMAP','PENDING',?2,?2),(?1,'SERVICE','PENDING',?2,?2)")?,
-            alias: db.prepare(
-                "INSERT INTO mail_alias(id,account_id,service,remote_id,created_at,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?5)")?,
-        })
-    }
+fn write_targets(
+    tx: &rusqlite::Transaction<'_>,
+    input: &Prepared,
+    targets: &[Option<Target>],
+    time: i64,
+) -> Result<(), String> {
+    let file = &input.file;
+    let addresses = file
+        .rows()
+        .zip(targets)
+        .zip(&input.keys)
+        .filter_map(|((r, target), key)| target.as_ref().filter(|t| t.insert).map(|t| (r, t, key)))
+        .map(|(r, t, key)| {
+            let service = if r.kind() == "ACCOUNT" {
+                r.service.as_str()
+            } else {
+                ""
+            };
+            Ok([
+                t.id.as_str().into(),
+                r.kind().into(),
+                r.email.trim().into(),
+                key.as_deref().map_err(|e| *e)?.into(),
+                r.label.as_str().into(),
+                r.state.as_str().into(),
+                r.deleted_at.into(),
+                time.into(),
+                time.into(),
+                service.into(),
+            ])
+        });
+    insert_rows(tx, "INSERT INTO mail_address(id,kind,email,email_key,label,state,deleted_at,created_at,updated_at,account_service)", addresses)?;
 
-    fn insert(
-        &mut self,
-        r: &Address,
-        key: &str,
-        target: &str,
-        parent: &str,
-        time: i64,
-    ) -> rusqlite::Result<()> {
-        self.address.execute(params![
-            target,
-            r.kind(),
-            r.email.trim(),
-            key,
-            r.label,
-            r.state,
-            r.deleted_at,
-            time
-        ])?;
-        match &r.details {
-            Details::Account {
+    let mut account = tx.prepare(
+        "INSERT INTO mail_account(id,service,service_login,region,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at,imap_login_state)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10,?11)").map_err(db_error)?;
+    let mut auth = tx
+        .prepare(
+            "INSERT INTO mail_auth(account_id,channel,status,created_at,updated_at)
+         VALUES(?1,'IMAP','PENDING',?2,?2),(?1,'SERVICE','PENDING',?2,?2)",
+        )
+        .map_err(db_error)?;
+    let mut parents = HashMap::new();
+    let (masters, children) = targets.split_at(file.accounts.len());
+    for (r, target) in file.accounts.iter().zip(masters) {
+        let Some(t) = target else { continue };
+        parents.insert(&r.source_row_id, t.id.as_str());
+        if !t.insert {
+            continue;
+        }
+        let Details::Account {
+            service_login,
+            region,
+            imap_host,
+            imap_port,
+            imap_login,
+            folder,
+            tls_enabled,
+        } = &r.details
+        else {
+            return Err("主邮箱资料无效".into());
+        };
+        account
+            .execute(params![
+                t.id,
+                r.service,
                 service_login,
                 region,
-                imap_host,
+                imap_host.to_ascii_lowercase(),
                 imap_port,
                 imap_login,
                 folder,
                 tls_enabled,
-            } => {
-                self.account.execute(params![
-                    target,
-                    r.service,
-                    service_login,
-                    region,
-                    imap_host.to_ascii_lowercase(),
-                    imap_port,
-                    imap_login,
-                    folder,
-                    tls_enabled,
-                    time
-                ])?;
-                self.auth.execute(params![target, time])?;
-            }
-            Details::Alias { remote_id, .. } => {
-                self.alias
-                    .execute(params![target, parent, r.service, remote_id, time])?;
-            }
-        }
-        Ok(())
+                time,
+                t.login.code()
+            ])
+            .map_err(db_error)?;
+        auth.execute(params![t.id, time]).map_err(db_error)?;
     }
+
+    let aliases = file
+        .aliases
+        .iter()
+        .zip(children)
+        .filter_map(|(r, target)| target.as_ref().filter(|t| t.insert).map(|t| (r, t)))
+        .map(|(r, t)| {
+            let Details::Alias {
+                source_account_id,
+                remote_id,
+            } = &r.details
+            else {
+                return Err("隐私地址资料无效");
+            };
+            let parent = *parents
+                .get(source_account_id)
+                .ok_or("主邮箱映射不完整，请重新预览")?;
+            Ok([
+                t.id.as_str().into(),
+                parent.into(),
+                r.service.as_str().into(),
+                remote_id.as_str().into(),
+                time.into(),
+                time.into(),
+            ])
+        });
+    insert_rows(
+        tx,
+        "INSERT INTO mail_alias(id,account_id,service,remote_id,created_at,updated_at)",
+        aliases,
+    )
 }
 
 #[cfg(test)]
@@ -785,7 +972,13 @@ pub(crate) fn apply_prepared(
     {
         target.id = key.to_string();
     }
-    let summary = checked.summary;
+    let mut summary = checked.summary;
+    if let Some(index) = checked.first_account {
+        let account = checked.targets[index]
+            .as_ref()
+            .ok_or("首个主邮箱映射异常")?;
+        summary["firstAccountId"] = json!(account.id);
+    }
     let batch = id();
     let time = now();
     tx.execute(
@@ -798,45 +991,23 @@ pub(crate) fn apply_prepared(
              VALUES(?1,?2,?3,?4,?5,?6,?6)
              ON CONFLICT(source_id,source_kind,source_row_id) DO NOTHING"
         ).map_err(db_error)?;
-    let mut parents = HashMap::new();
-    let mut writer = AddressWriter::new(&tx).map_err(db_error)?;
-    for ((r, target), key) in file.rows().zip(&checked.targets).zip(&input.keys) {
-        let Some(Target {
-            id: target,
-            insert: is_new,
-        }) = target
-        else {
+    write_targets(&tx, input, &checked.targets, time)?;
+    for (r, target) in file.rows().zip(&checked.targets) {
+        let Some(target) = target else {
             continue;
         };
-        let parent = match &r.details {
-            Details::Account { .. } => {
-                parents.insert(&r.source_row_id, target.as_str());
-                ""
-            }
-            Details::Alias {
-                source_account_id, ..
-            } => *parents
-                .get(source_account_id)
-                .ok_or("主邮箱映射不完整，请重新预览")?,
-        };
-        if *is_new {
-            writer
-                .insert(r, key.as_deref().map_err(|e| *e)?, target, parent, time)
-                .map_err(db_error)?;
-        }
         // Never redirect an older mapping, even when reusing a local address.
         mapping
             .execute(params![
                 file.source_id,
                 r.kind(),
                 r.source_row_id,
-                target,
+                target.id,
                 batch,
                 time
             ])
             .map_err(db_error)?;
     }
-    drop(writer);
     drop(mapping);
     tx.execute(
         "UPDATE mail_import SET summary_json=?1 WHERE id=?2",
@@ -896,6 +1067,131 @@ mod tests {
     }
 
     #[test]
+    fn import_distinguishes_same_address_across_services_in_either_order() {
+        for reverse in [false, true] {
+            let mut db = database();
+            let mut file = example();
+            let cloud = cloud_file();
+            file["accounts"][0]["state"] = json!("DISABLED");
+            file["accounts"][0]["email"] = json!(" PRIMARY+X@example.test ");
+            file["accounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(cloud["accounts"][0].clone());
+            file["aliases"]
+                .as_array_mut()
+                .unwrap()
+                .push(cloud["aliases"][0].clone());
+            if reverse {
+                file["accounts"].as_array_mut().unwrap().reverse();
+            }
+            let data = serde_json::to_vec(&file).unwrap();
+            let before = preview(&db, &data).unwrap();
+            assert_eq!(before["added"], 4);
+            assert_eq!(before["firstEmail"], cloud["accounts"][0]["email"]);
+            assert_eq!(before["rows"][usize::from(!reverse)]["service"], "ICLOUD");
+            let summary = apply(&mut db, &data, &id(), &before).unwrap();
+            let added: String = db
+                .query_row(
+                    "SELECT a.id FROM mail_account a JOIN mail_alias b ON b.account_id=a.id
+                 WHERE a.service='ICLOUD' AND b.remote_id='remote-a'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(summary["firstAccountId"], added);
+            assert_eq!(
+                count(&db, "mail_address WHERE email_key='primary+x@example.test'"),
+                2
+            );
+            file["packageId"] = json!(id());
+            let repeated = commit(&mut db, &file);
+            assert_eq!(repeated["duplicates"], 4);
+            assert!(repeated.get("firstAccountId").is_none());
+            assert_eq!(count(&db, "mail_import_map"), 4);
+
+            // 同名子地址会使所有关联主卡都产生冲突，不能由包内排序决定归属。
+            file["aliases"][0]["email"] = json!("primary+x@example.test");
+            let empty = database();
+            let p = preview(&empty, &serde_json::to_vec(&file).unwrap()).unwrap();
+            assert_eq!(p["conflicts"], 4);
+        }
+    }
+
+    #[test]
+    fn import_does_not_reuse_163_for_icloud_or_claim_its_direct_address() {
+        for (login, expected) in [("Inbox@icloud.com", "NORMAL"), (" DEMO@163.com ", "REVIEW")] {
+            let mut db = database();
+            let mut file = cloud_file();
+            file["accounts"][0]["email"] = json!("Demo@163.com");
+            file["accounts"][0]["imapLogin"] = json!(login);
+            let data = serde_json::to_vec(&file).unwrap();
+            let empty = preview(&db, &data).unwrap();
+            let tx = db.transaction().unwrap();
+            let account = serde_json::from_value(
+                json!({"service": storage::NETEASE, "email":"demo@163.com"}),
+            )
+            .unwrap();
+            let owner = storage::NewAccount::later(&tx, &account).unwrap();
+            tx.commit().unwrap();
+            let before = preview(&db, &data).unwrap();
+            assert_eq!(before["added"], 2);
+            if expected == "REVIEW" {
+                assert!(before["rows"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("待配置"));
+                assert!(apply(&mut db, &data, &id(), &empty)
+                    .unwrap_err()
+                    .contains("重新预览"));
+                db.execute(
+                    "UPDATE mail_address SET revision=revision+1 WHERE id=?",
+                    [&owner],
+                )
+                .unwrap();
+                assert!(apply(&mut db, &data, &id(), &before)
+                    .unwrap_err()
+                    .contains("重新预览"));
+            }
+            let summary = commit(&mut db, &file);
+            let cloud_id = summary["firstAccountId"].as_str().unwrap();
+            assert_ne!(cloud_id, owner);
+            let saved: (String, String) = db.query_row(
+                "SELECT imap_login,imap_login_state FROM mail_account WHERE service='ICLOUD' AND id=?",
+                [cloud_id], |r| Ok((r.get(0)?, r.get(1)?))
+            ).unwrap();
+            assert_eq!(saved, (login.to_owned(), expected.to_owned()));
+            assert_eq!(count(&db, "mail_cursor"), 0);
+            assert!(storage::ImapLogins::load(&db)
+                .unwrap()
+                .icloud_owner("demo@163.com", "")
+                .is_none());
+            let replay = preview(&db, &data).unwrap();
+            assert_eq!(replay["alreadyImported"], true);
+            assert!(replay.get("firstAccountId").is_none());
+            file["packageId"] = json!(id());
+            assert_eq!(commit(&mut db, &file)["duplicates"], 2);
+            assert_eq!(count(&db, "mail_import_map"), 2);
+        }
+    }
+
+    #[test]
+    fn ordinary_aliases_and_main_addresses_remain_mutually_exclusive() {
+        let mut db = database();
+        commit(&mut db, &example());
+        let mut file = cloud_file();
+        file["accounts"][0]["email"] = json!("Private-A@duck.com");
+        assert_eq!(commit(&mut db, &file)["conflicts"], 2);
+        file["packageId"] = json!(id());
+        file["accounts"][0]["email"] = json!("another@example.test");
+        file["aliases"][0]["email"] = json!("PRIMARY+x@example.test");
+        let result = commit(&mut db, &file);
+        assert_eq!(result["conflicts"], 1);
+        assert_eq!(result["added"], 1);
+        assert_eq!(count(&db, "mail_address WHERE kind='ALIAS'"), 1);
+    }
+
+    #[test]
     fn icloud_direct_import_conflicts_on_both_sides_even_in_empty_library() {
         let mut db = database();
         let mut file = cloud_file();
@@ -918,6 +1214,10 @@ mod tests {
         let mut same = cloud_file();
         same["accounts"][0]["email"] = json!("inbox@icloud.com");
         assert_eq!(commit(&mut db, &same)["added"], 2);
+        assert_eq!(
+            count(&db, "mail_account WHERE imap_login_state='LEGACY'"),
+            1
+        );
         assert_eq!(
             count(&db, "mail_alias WHERE id=account_id AND remote_id=''"),
             1
@@ -1128,12 +1428,12 @@ mod tests {
                 .get_status(rusqlite::StatementStatus::Run)
         };
         assert_eq!(lookups(&db), 0);
-        db.execute(
-            "INSERT INTO mail_address(id,kind,email,email_key,deleted_at,created_at,updated_at)
-             VALUES('removed','ACCOUNT','other@example.test','other@example.test',1,1,1)",
-            [],
-        )
-        .unwrap();
+        let mut removed = example();
+        removed["accounts"][0]["email"] = json!("other@example.test");
+        removed["accounts"][0]["serviceLogin"] = json!("");
+        removed["accounts"][0]["deletedAt"] = json!(1);
+        removed["aliases"] = json!([]);
+        assert_eq!(commit(&mut db, &removed)["added"], 1);
         assert_eq!(preview(&db, &data).unwrap(), first);
         assert!(lookups(&db) > 0);
         db.execute(
@@ -1143,7 +1443,7 @@ mod tests {
         .unwrap();
         assert!(apply(&mut db, &data, &id(), &first).is_err());
         assert_eq!(count(&db, "mail_address"), 1);
-        assert_eq!(count(&db, "mail_import"), 0);
+        assert_eq!(count(&db, "mail_import"), 1);
     }
 
     #[test]
@@ -1391,6 +1691,50 @@ mod tests {
         file["aliases"][0]["remoteId"] = json!("new-remote");
         assert_eq!(commit(&mut db, &file)["conflicts"], 1);
         assert_eq!(count(&db, "mail_alias WHERE id<>account_id"), 1);
+    }
+
+    #[test]
+    fn multi_batch_import_preserves_ids_and_rolls_back_on_the_last_alias() {
+        let mut db = database();
+        let data = crate::perf_tests::import_fixture(130);
+        let expected = preview(&db, &data).unwrap();
+        assert_eq!(expected["added"], 130);
+        db.execute_batch(
+            "CREATE TEMP TRIGGER fail_last BEFORE INSERT ON mail_alias
+            WHEN (SELECT email FROM mail_address WHERE id=NEW.id)='user129@duck.com'
+            BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+        assert!(apply(&mut db, &data, &id(), &expected).is_err());
+        for table in [
+            "mail_address",
+            "mail_account",
+            "mail_alias",
+            "mail_auth",
+            "mail_import_map",
+            "mail_import",
+        ] {
+            assert_eq!(count(&db, table), 0);
+        }
+        db.execute_batch("DROP TRIGGER fail_last").unwrap();
+        let result = apply(&mut db, &data, &id(), &expected).unwrap();
+        assert_eq!(result["added"], 130);
+        assert_eq!(count(&db, "mail_import_map"), 130);
+        let owner = result["firstAccountId"].as_str().unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM mail_alias WHERE account_id=? AND id<>account_id",
+                [owner],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            129
+        );
+        assert!(!db
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap());
     }
 
     #[test]

@@ -257,7 +257,7 @@ internal sealed class AegisData : IDisposable
         // 与便携版共用，持有独占句柄后才允许移除。未知文件和链接始终保留。
         using (File.Open(guard, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
         {
-            RemoveMatching(dir, @"\Amail\.before-v10-[a-f0-9]{64}\.sqlite3\z");
+            RemoveMatching(dir, @"\Amail\.before-v(?:10|11)-[a-f0-9]{64}\.sqlite3\z");
             foreach (string suffix in new[] { "", "-journal", "-wal", "-shm" })
                 RemoveFile(dir, "mail.sqlite3" + suffix);
         }

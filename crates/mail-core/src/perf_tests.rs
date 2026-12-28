@@ -287,8 +287,9 @@ fn seed(db: &Connection) {
             printf('test%05d@',x) || CASE WHEN owner<=30 THEN '163.com'
               WHEN owner>70 THEN 'icloud.com' WHEN x<=100 THEN 'qq.com' ELSE 'duck.com' END email
           FROM addresses;
-        INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at)
-          SELECT id,CASE WHEN x<=100 THEN 'ACCOUNT' ELSE 'ALIAS' END,email,email,'项目 '||x,x,x FROM inbox;
+        INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at,account_service)
+          SELECT id,CASE WHEN x<=100 THEN 'ACCOUNT' ELSE 'ALIAS' END,email,email,'项目 '||x,x,x,
+            CASE WHEN x<=100 THEN service ELSE '' END FROM inbox;
         INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
           SELECT id,service,CASE service WHEN 'NETEASE163' THEN 'imap.163.com'
             WHEN 'DUCK' THEN 'imap.qq.com' ELSE 'imap.mail.me.com' END,993,email,'INBOX',1,x,x

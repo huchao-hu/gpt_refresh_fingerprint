@@ -5,6 +5,7 @@ use serde_json::json;
 
 pub struct NoFiles;
 mod icloud_direct;
+mod identity;
 mod migration;
 mod privacy;
 mod routing;
@@ -447,7 +448,7 @@ fn upgrades_v1_without_losing_addresses_and_filters_legacy_mail_before_paging() 
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        10
+        storage::SCHEMA_VERSION as u32
     );
     assert!(db
         .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))
@@ -477,7 +478,7 @@ fn v2_mailbox_requires_a_writer_then_upgrades_qq_indexes_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        10
+        storage::SCHEMA_VERSION as u32
     );
     assert_eq!(
         db.query_row(
@@ -509,7 +510,7 @@ fn v3_summary_date_upgrade_requires_writer_and_runs_once() {
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
             .unwrap(),
-        10
+        storage::SCHEMA_VERSION as u32
     );
     assert!(db.prepare("SELECT summary_date FROM mail_message").is_ok());
 }
@@ -1305,7 +1306,17 @@ fn v4_upgrade_keeps_auth_and_direct_mail_then_deletes_only_the_selected_copy() {
         db.execute_batch(sql).unwrap();
     }
     let tx = db.transaction().unwrap();
-    let direct = storage::insert_163(&tx, "fixture@163.com".into(), "test".into()).unwrap();
+    // 用 v4 原始字段构造旧库，避免依赖当前版本的插入路径。
+    let direct = "fixture";
+    tx.execute_batch(
+        "INSERT INTO mail_address(id,kind,email,email_key,label,created_at,updated_at)
+           VALUES('fixture','ACCOUNT','fixture@163.com','fixture@163.com','test',1,1);
+         INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+           VALUES('fixture','NETEASE163','imap.163.com',993,'fixture@163.com','INBOX',1,1,1);
+         INSERT INTO mail_alias(id,account_id,service,created_at,updated_at)
+           VALUES('fixture','fixture','NETEASE163',1,1);
+         INSERT INTO mail_auth(account_id,channel,created_at,updated_at) VALUES('fixture','SERVICE',1,1);",
+    ).unwrap();
     tx.execute(
         "INSERT INTO mail_auth(account_id,channel,protected_value,status,created_at,updated_at)
         VALUES(?1,'IMAP',X'1234','READY',1,1)",

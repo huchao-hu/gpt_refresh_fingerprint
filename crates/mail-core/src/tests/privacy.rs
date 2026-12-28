@@ -187,7 +187,11 @@ fn direct_addresses_coexist_with_duck_and_can_never_be_purged() {
     let netease = {
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
-        let key = storage::insert_163(&tx, "owner@163.com".into(), "网易".into()).unwrap();
+        let account = serde_json::from_value(
+            json!({"service":storage::NETEASE,"email":"owner@163.com","label":"网易"}),
+        )
+        .unwrap();
+        let key = storage::NewAccount::later(&tx, &account).unwrap();
         tx.commit().unwrap();
         key
     };

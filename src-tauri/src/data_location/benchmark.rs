@@ -65,8 +65,8 @@ fn seed(f: &Fixture) {
         "PRAGMA foreign_keys=ON;
          PRAGMA journal_mode=WAL;
          BEGIN;
-         INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at)
-           VALUES('owner','ACCOUNT','main@example.test','main@example.test',1,1);
+         INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at,account_service)
+           VALUES('owner','ACCOUNT','main@example.test','main@example.test',1,1,'ICLOUD');
          INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
            VALUES('owner','ICLOUD','imap.example.test',993,'main@example.test','INBOX',1,1,1);
          CREATE TEMP TABLE n AS WITH RECURSIVE numbers(i) AS
