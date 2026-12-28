@@ -6,11 +6,13 @@
   const keys = [
     "cg_privacy", "cg_view_mode", "cg_retired_view_mode", "cg_mail_master_view_mode",
     "cg_accounts_page_size", "cg_retired_page_size", "cg_mail_master_page_size",
+    "cg_accounts_order_v1", "cg_retired_order_v1", "cg_mail_master_order_v1",
     "cg_plan_interval_minutes", "cg_plan_badges_v1",
     "aegis.update", "aegis.pendingReleaseNotes",
   ];
   let boot = {}, values = {}, queue = Promise.resolve();
   let frozen = false;
+  let resumeOrder = null;
   const pending = new Set();
 
   function select(source) {
@@ -79,7 +81,16 @@
   window.AppPreferences = {
     get boot() { return boot; },
     get frozen() { return frozen; },
-    freeze(value) { frozen = value; },
+    freeze(value) {
+      frozen = value;
+      if (!value && resumeOrder) {
+        const save = resumeOrder;
+        resumeOrder = null;
+        save();
+      }
+    },
+    // 迁移取消才在原目录补存最后一次切号。迁移成功由新进程接收切号信息。
+    deferAccountOrder(save) { resumeOrder = save; },
     getItem(key) {
       if (boot.failed) return key === "cg_privacy" ? "1" : null;
       return boot.unified ? values[key] ?? null : localStorage.getItem(key);

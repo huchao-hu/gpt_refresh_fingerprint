@@ -149,7 +149,7 @@ pub enum Reservation {
 /// 必须在同一写事务中完成资格检查、去重与逐项登记。
 pub fn reserve(db: &Connection, work: Work, request_id: &str, due: i64) -> Result<Reservation> {
     let control = Control::for_work(&work);
-    reserve_with(db, work, request_id, due, control)
+    reserve_with(db, work, request_id, due, control, None)
 }
 
 fn reserve_with(
@@ -158,10 +158,18 @@ fn reserve_with(
     request_id: &str,
     due: i64,
     stop: Arc<Control>,
+    expected_receiver: Option<&str>,
 ) -> Result<Reservation> {
     let (account, alias, kind, label, count) = match work {
         Work::Receive { alias_id } | Work::Wait { alias_id, .. } => {
             let account = crate::routing::receiver(db, &alias_id)?;
+            // 总览读到的路由可能在提交前被整组转移，不能改为收取另一个主邮箱。
+            if let Some(expected) = expected_receiver {
+                if expected != account {
+                    return Err("收件主邮箱已更改，请刷新后重试".into());
+                }
+                crate::receive::check_route_target(db, &account)?;
+            }
             ready(db, &account, "IMAP")?;
             (account, alias_id, "RECEIVE", String::new(), 0)
         }
@@ -277,7 +285,12 @@ pub fn recover(db: &mut Connection) -> Result<()> {
 }
 
 impl Mailbox {
-    pub(crate) fn submit(self: &Arc<Self>, work: Work, request_id: String) -> Result<Value> {
+    pub(crate) fn submit(
+        self: &Arc<Self>,
+        work: Work,
+        request_id: String,
+        expected_receiver: Option<&str>,
+    ) -> Result<Value> {
         if request_id.trim().is_empty()
             || request_id.len() > 128
             || request_id.starts_with("timer:")
@@ -296,7 +309,7 @@ impl Mailbox {
             }
             jobs.insert(key.clone(), Arc::clone(&stop));
         }
-        let reserved = self.prepare_job(work, &request_id, stop);
+        let reserved = self.prepare_job(work, &request_id, stop, expected_receiver);
         if let Some(key) = pending {
             if !matches!(&reserved, Ok(Reservation::Started(_))) {
                 self.jobs.lock().map_err(|_| "无法结束任务")?.remove(&key);
@@ -310,7 +323,13 @@ impl Mailbox {
         self.launch(job)?;
         Ok(reply)
     }
-    fn prepare_job(&self, work: Work, request_id: &str, stop: Arc<Control>) -> Result<Reservation> {
+    fn prepare_job(
+        &self,
+        work: Work,
+        request_id: &str,
+        stop: Arc<Control>,
+        expected_receiver: Option<&str>,
+    ) -> Result<Reservation> {
         let mut db = self.db()?;
         let tx = db.transaction()?;
         if let Some(key) = tx
@@ -323,7 +342,7 @@ impl Mailbox {
         {
             return Ok(Reservation::Joined(key));
         }
-        let job = reserve_with(&tx, work, request_id, 0, stop)?;
+        let job = reserve_with(&tx, work, request_id, 0, stop, expected_receiver)?;
         tx.commit()?;
         Ok(job)
     }
@@ -350,13 +369,10 @@ impl Mailbox {
             "jobId":job.id, "sequence":progress.checked, "progress":progress}));
     }
 
-    pub(crate) fn attach_progress(&self, snapshot: &mut Value) {
-        let Some(rows) = snapshot["jobs"].as_array_mut() else {
-            return;
-        };
+    pub(crate) fn attach_progress<'a>(&self, rows: impl IntoIterator<Item = &'a mut Value>) {
         let Ok(jobs) = self.jobs.lock() else { return };
         for row in rows
-            .iter_mut()
+            .into_iter()
             .filter(|r| r["state"] == "RUNNING" && r["kind"] == "RECEIVE")
         {
             let Some(control) = row["id"].as_str().and_then(|id| jobs.get(id)) else {
@@ -542,7 +558,7 @@ impl Mailbox {
     }
 }
 
-pub fn history(db: &Connection) -> Result<Vec<Value>> {
+pub(crate) fn job_header(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     // Skip the per-address maps when listing recent jobs. Older summaries may lack fields.
     #[derive(Deserialize, Default)]
     #[serde(default)]
@@ -553,6 +569,30 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
         progress: Option<Progress>,
         wait: Option<Status>,
     }
+    let key: String = r.get(0)?;
+    let state: String = r.get(5)?;
+    let report: Header = serde_json::from_str(r.get_ref(7)?.as_str()?).unwrap_or_default();
+    let summary = if state == "RUNNING" {
+        "处理中".to_owned()
+    } else {
+        report.summary
+    };
+    let mut row = json!({
+        "id":key, "accountId":r.get::<_,String>(1)?, "aliasId":r.get::<_,String>(2)?,
+        "kind":r.get::<_,String>(3)?, "origin":r.get::<_,String>(4)?,
+        "summary":summary, "state":state, "createdAt":r.get::<_,i64>(6)?,
+        "unmatched":report.unmatched, "added":report.added
+    });
+    if let Some(progress) = report.progress {
+        row["progress"] = json!(progress);
+    }
+    if let Some(wait) = report.wait {
+        row["wait"] = json!(wait);
+    }
+    Ok(row)
+}
+
+pub fn history(db: &Connection) -> Result<Vec<Value>> {
     let mut list = db.prepare_cached(
         "SELECT id,account_id,alias_id,kind,origin,state,created_at,summary_json FROM mail_job
          WHERE id IN (SELECT id FROM mail_job ORDER BY created_at DESC,id LIMIT 100)
@@ -560,29 +600,7 @@ pub fn history(db: &Connection) -> Result<Vec<Value>> {
          ORDER BY created_at DESC,id",
     )?;
     let rows = list
-        .query_map([], |r| {
-            let key: String = r.get(0)?;
-            let state: String = r.get(5)?;
-            let report: Header = serde_json::from_str(r.get_ref(7)?.as_str()?).unwrap_or_default();
-            let summary = if state == "RUNNING" {
-                "处理中".to_owned()
-            } else {
-                report.summary
-            };
-            let mut row = json!({
-                "id":key, "accountId":r.get::<_,String>(1)?, "aliasId":r.get::<_,String>(2)?,
-                "kind":r.get::<_,String>(3)?, "origin":r.get::<_,String>(4)?,
-                "summary":summary, "state":state, "createdAt":r.get::<_,i64>(6)?,
-                "unmatched":report.unmatched, "added":report.added
-            });
-            if let Some(progress) = report.progress {
-                row["progress"] = json!(progress);
-            }
-            if let Some(wait) = report.wait {
-                row["wait"] = json!(wait);
-            }
-            Ok(row)
-        })?
+        .query_map([], job_header)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows)
 }

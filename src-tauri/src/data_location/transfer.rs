@@ -397,6 +397,7 @@ pub(super) struct Job<'a> {
     pub values: Value,
     pub background: Value,
     pub watcher: bool,
+    pub account_transition: Option<AccountTransition>,
 }
 impl Transfer {
     fn prepare_stage(&self) -> R<Paths> {
@@ -555,6 +556,10 @@ impl Job<'_> {
             ready: false,
             created: pv.sub,
             watcher: self.watcher,
+            account_transition: self
+                .account_transition
+                .as_ref()
+                .and_then(|event| prefs::pending_transition(&self.values, event)),
             digest: String::new(),
             archived: Vec::new(),
             background: files

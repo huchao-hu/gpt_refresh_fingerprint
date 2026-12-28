@@ -14,6 +14,7 @@ mod transfer;
 use super::AppRuntimeState;
 pub(crate) use commands::*;
 use fs2::FileExt;
+use gpt_refresh_core::infra::storage::AccountTransition;
 pub(crate) use handoff::{handoff_active, run_progress_window};
 use handoff::{Cleanup, Link, Phase};
 use paths::*;
@@ -54,6 +55,9 @@ struct Transfer {
     ready: bool,
     created: bool,
     watcher: bool,
+    // 只用于跨重启交接，旧版本或无待提交顺序时省略。解析失败不影响数据目录核验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_transition: Option<Value>,
     #[serde(default)]
     digest: String,
     // 旧记录缺省为同步清理。新进程在核对清单后才能交给后台继续处理。
@@ -348,6 +352,7 @@ struct Session {
     progress: Value,
     notice: String,
     success: bool,
+    account_transition: Option<AccountTransition>,
     // 原进程和接手进程先后占用同一进度通道。普通启动不创建窗口和线程。
     link: Option<Link>,
     preparing: Option<String>,
@@ -374,6 +379,13 @@ pub(crate) struct Storage {
     pub flush: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
 }
 impl Storage {
+    pub(crate) fn take_account_transition(&self) -> Option<AccountTransition> {
+        if self.recovery {
+            return None;
+        }
+        self.session().account_transition.take()
+    }
+
     pub(crate) fn resuming(&self) -> bool {
         self.session()
             .link
@@ -422,6 +434,11 @@ impl Storage {
                 return Err(BUSY.into());
             }
             access.exclusive()?;
+            // activate 成功后 pending 会变为 cleanup，切号提示不能跟着清理记录反复生效。
+            let incoming = rec
+                .pending
+                .as_mut()
+                .and_then(|op| op.account_transition.take());
             let (message, enabled) = home.activate(&mut rec, |done, total| {
                 if let Some(link) = &mut session.link {
                     link.step(Phase::Activating, done, total)
@@ -429,6 +446,9 @@ impl Storage {
             })?;
             watcher = enabled;
             session.success = rec.cleanup.is_some();
+            if session.success {
+                session.account_transition = incoming.and_then(prefs::decode_transition);
+            }
             session.notice = message;
             access.downgrade()?;
         }

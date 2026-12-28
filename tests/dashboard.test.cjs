@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const source = readFileSync(join(__dirname, "../ui/app.js"), "utf8");
+const source = ["card-order.js", "app.js"].map(name => readFileSync(join(__dirname, "../ui", name), "utf8")).join("\n");
 
 function dashboard(hidden = false, event, saved = new Map()) {
   const timers = new Set();
@@ -46,6 +46,100 @@ function dashboard(hidden = false, event, saved = new Map()) {
   return { page, timers, requests, versions, renders, document };
 }
 
+test("房卡柜只消费最新一次成功切换，置顶在线账号，第二位可移动且刷新和重启不覆盖", () => {
+  const saved = new Map(), { page } = dashboard(false, null, saved);
+  const order = vm.runInContext("cardPages.accounts.order", page);
+  const snapshot = (current, previous, n) => ({
+    accounts: ["A", "B", "C", "D"].map(accountKey => ({ accountKey, isOnline: current === accountKey })),
+    accountTransition: previous ? { previous, current, id: "session:" + n } : null,
+  });
+  page.applySnapshot(snapshot("A"));
+  assert.equal(order.move(order.ids, "B", "A"), false);
+  assert.equal(order.move(order.ids, "A", "C"), false);
+  assert.equal(saved.size, 0);
+  // 后台先切到 B 再切到 C，界面只看到后一次。
+  const latest = snapshot("C", "B", 2);
+  page.applySnapshot(latest);
+  assert.deepEqual([...order.ids], ["C", "B", "A", "D"]);
+  assert.ok(order.move(order.ids, "B", "D"));
+  const moved = ["C", "A", "D", "B"];
+  assert.deepEqual([...order.ids], moved);
+  page.applySnapshot(snapshot("B", "A", 1));
+  assert.deepEqual([...order.ids], moved);
+  page.applySnapshot({ ...latest, logs: ["无关更新"] });
+  assert.deepEqual([...order.ids], moved);
+  assert.deepEqual(latest.accounts.map(a => a.accountKey), ["A", "B", "C", "D"]);
+  const restarted = dashboard(false, null, saved).page;
+  const restored = vm.runInContext("cardPages.accounts.order", restarted);
+  restarted.applySnapshot(snapshot("C"));
+  restarted.applySnapshot(latest);
+  assert.deepEqual([...restored.ids], moved);
+  // C → B → C 后在线账号相同，仍要提升刚刚下线的 B。
+  restarted.applySnapshot(snapshot("C", "B", 4));
+  assert.deepEqual([...restored.ids], ["C", "B", "A", "D"]);
+  restarted.applySnapshot(snapshot(null));
+  assert.ok(restored.move(restored.ids, "C", "B"));
+  assert.deepEqual([...restored.ids], ["B", "C", "A", "D"]);
+});
+
+test("房卡柜和作废库独立保存，按文件夹区分同号档案，新增档案在前，新增离线账号在后", () => {
+  const saved = new Map([["cg_retired_order_v1", "格式损坏"],
+    ["cg_accounts_order_v1", JSON.stringify({ ids: ["x", "B", "B", "A"] })]]);
+  const { page } = dashboard(false, null, saved);
+  const { accounts, retired } = vm.runInContext("cardPages", page);
+  const data = {
+    accounts: ["C", "A", "B"].map(accountKey => ({ accountKey })),
+    retired: ["d3", "d2", "d1"].map(folderName => ({ folderName, accountKey: "A" })),
+  };
+  page.applySnapshot(data);
+  assert.deepEqual([...accounts.order.ids], ["B", "A", "C"]);
+  assert.ok(retired.order.move(["d3", "d2", "d1"], "d3", "d1"));
+  assert.deepEqual(JSON.parse(saved.get("cg_retired_order_v1")).ids, ["d2", "d1", "d3"]);
+  page.applySnapshot({
+    accounts: [{ accountKey: "D" }, ...data.accounts.slice(0, 2)],
+    retired: [{ folderName: "d4", accountKey: "B" }, ...data.retired],
+  });
+  assert.deepEqual([...accounts.order.ids], ["A", "C", "D"]);
+  assert.deepEqual([...retired.order.ids], ["d4", "d2", "d1", "d3"]);
+  page.applySnapshot({ ...data, retired: [data.retired[0], ...data.retired] });
+  assert.equal(retired.order.items.length, 4);
+  assert.equal(retired.order.move(["d3", "d2"], "d2", "d3"), false);
+});
+
+test("大列表按搜索结果当前页插入，其他页和未命中的槽位不动，拒绝陈旧或越界的页", () => {
+  const { page } = dashboard();
+  const order = vm.runInContext("cardPages.accounts.order", page);
+  const ids = Array.from({ length: 1001 }, (_, i) => "account-" + i);
+  page.applySnapshot({ accounts: ids.map((accountKey, i) => ({ accountKey, isOnline: i === 0 })) });
+  const visible = ids.filter((_, i) => i % 3 === 1).slice(50, 100);
+  const expected = ids.slice();
+  const changed = visible.slice();
+  changed.unshift(changed.pop());
+  visible.forEach((id, i) => { expected[ids.indexOf(id)] = changed[i]; });
+  assert.equal(order.move(visible, visible[0], ids[2]), false);
+  assert.equal(order.move(visible, visible[0], visible[0]), false);
+  assert.ok(order.move(visible, visible.at(-1), visible[0]));
+  assert.equal(order.move(visible, visible[1], visible[2]), false);
+  assert.deepEqual([...order.ids], expected);
+  assert.ok(order.move(changed, changed[0], changed.at(-1)));
+  assert.deepEqual([...order.ids], ids);
+});
+
+test("在线身份有歧义时仍展示原始数据，不写顺序，明确后再消费切号事件", () => {
+  const saved = new Map();
+  const { page } = dashboard(false, null, saved);
+  const order = vm.runInContext("cardPages.accounts.order", page);
+  const accounts = ["A", "B", "C", "D"].map(accountKey => ({ accountKey, isOnline: "AC".includes(accountKey) }));
+  const accountTransition = { previous: "D", current: "A", id: "session:1" };
+  page.applySnapshot({ accounts, accountTransition });
+  assert.equal(order.items, accounts);
+  assert.equal(order.move(["B", "D"], "B", "D"), false);
+  assert.equal(saved.size, 0);
+  page.applySnapshot({ accounts: accounts.filter(a => a.accountKey !== "C"), accountTransition });
+  assert.deepEqual([...order.ids], ["A", "D", "B"]);
+  assert.equal(saved.size, 1);
+});
+
 function copyButton() {
   const classes = new Set();
   return {
@@ -55,6 +149,157 @@ function copyButton() {
     get copied() { return classes.has("copied"); },
   };
 }
+
+function overview() {
+  const { page, document, requests } = dashboard();
+  const nodes = {};
+  const get = document.getElementById = id => nodes[id] ??= {
+    dataset: {}, textContent: "", querySelectorAll: () => [],
+  };
+  const render = vm.runInContext(`(snapshot, privacy = false) => {
+    const previous = uiState.snapshot;
+    uiState.privacyMode = privacy;
+    uiState.snapshot = snapshot;
+    renderTab(previous);
+  }`, page);
+  const initial = {
+    activeSlot: "A", observedAuth: "A", currentEmail: "demo@example.test", currentMaskedEmail: "d***@example.test",
+    currentInstallationId: "id-a", currentStatsigId: "stable-a", accounts: [{ accountKey: "A" }], retired: [],
+    switchSummary: { status: "ready", switches: 3, accounts: 2 }, watcherRunning: true, codexRunning: false,
+    envChecks: [
+      { id: "cockpit_switch", status: "ok", detail: "codex_launch_on_switch=false" },
+      { id: "config_toml", status: "ok", detail: "配置检查通过" },
+      { id: "remote_control", status: "ok", detail: "0" },
+    ],
+  };
+  return { page, document, get, render, initial, requests };
+}
+
+test("总览首次读取失败时结束加载提示，重试成功后恢复真实状态", async () => {
+  const { page, get, render, initial, requests } = overview();
+  const failed = page.fetchSnapshot();
+  requests[0](Promise.reject(new Error("unavailable")));
+  await failed;
+  assert.match(get("ovEmail").textContent, /刷新重试/);
+  assert.equal(get("ovSwitchNotice").textContent, "统计暂不可用");
+  assert.equal(get("mGuardState").textContent, "守护状态未知");
+  render(initial);
+  assert.equal(get("ovEmail").textContent, initial.currentEmail);
+  assert.equal(get("ovSwitchNotice").hidden, true);
+  assert.equal(get("mGuardState").textContent, "守护运行中");
+});
+
+test("总览按当前绑定账号绘制缓存套餐与设备信息，切号中、退出、空白槽不显示旧资料", () => {
+  const { page, get, render, initial } = overview();
+  const paints = [];
+  page.window.planBadges = { paint(node) {
+    paints.push(node.dataset.planKey);
+    node.textContent = node.dataset.planKey === "A" ? "BUSINESS" : "TEAM";
+  } };
+  render(initial);
+  assert.equal(get("ovEmail").textContent, initial.currentEmail);
+  assert.equal(get("ovPlan").textContent, "BUSINESS");
+  assert.equal(get("ovInstallId").textContent, "id-a");
+  assert.equal(get("ovStatsigId").textContent, "stable-a");
+  assert.equal(get("btnRetireOnlineQuick").hidden, false);
+  render({ ...initial, recentLogs: ["后台活动"] });
+  assert.deepEqual(paints, ["A"]);
+  for (const [activeSlot, observedAuth, changing] of [
+    ["A", "updating...", true], ["A", "B", true], ["A", "signed_out", false],
+    ["fresh_pending", undefined, false], ["fresh_forced", "signed_out", false],
+  ]) {
+    const snapshot = { ...initial, activeSlot, observedAuth };
+    render(snapshot);
+    assert.equal(page.overviewIdentity(snapshot).changing, changing);
+    assert.equal(page.overviewIdentity(snapshot).key, "");
+    assert.equal(get("ovPlan").hidden, true);
+    assert.equal(get("ovPlan").dataset.planKey, "");
+    assert.doesNotMatch(get("ovEmail").textContent, /example/);
+    for (const id of ["ovAccountKey", "ovInstallId", "ovStatsigId"]) assert.equal(get(id).textContent, "");
+    assert.equal(get("btnRetireOnlineQuick").hidden, true);
+  }
+  assert.match(get("ovAccountNotice").textContent, /强制全新/);
+  render({ ...initial, activeSlot: "B", observedAuth: undefined, currentStatsigId: "<pending-init>" }, true);
+  assert.equal(get("ovEmail").textContent, initial.currentMaskedEmail);
+  assert.equal(get("ovPlan").textContent, "TEAM");
+  assert.equal(get("ovStatsigIdCopy").disabled, true);
+  assert.deepEqual(paints, ["A", "B"]);
+});
+
+test("总览作废确认期间切换账号时，拒绝对旧账号继续操作", async () => {
+  const { page, render, initial } = overview();
+  render(initial);
+  let confirm, warning;
+  page.openConfirmModal = (title, message, submit) => { confirm = submit; };
+  page.showToast = message => { warning = message; };
+  page.triggerRetireModal("A", initial.currentEmail, true);
+  render({ ...initial, observedAuth: "B" });
+  await confirm();
+  assert.match(warning, /当前账号已变化/);
+});
+
+test("总览自检使用实际结果，异常可展开修复，沿用房卡柜统计的缺失与零值口径", () => {
+  const { get, render, initial } = overview();
+  render(initial);
+  assert.equal(get("ovCheckSummary").textContent, "3 项正常");
+  assert.equal(get("mCodexState").textContent, "Codex 未运行");
+  assert.equal(get("mGuardState").textContent, "守护运行中");
+  assert.equal(get("mAccountCount").textContent, "1");
+  assert.equal(get("mRetiredCount").textContent, "0");
+  assert.equal(get("ovSwitchCount").textContent, "3");
+  assert.equal(get("ovSwitchAccounts").textContent, "2");
+  const list = get("envCheckList");
+  assert.doesNotMatch(list.innerHTML, /data-fix-id=/);
+  list.querySelectorAll = () => [
+    { dataset: { check: "config_toml" }, className: "ok", open: true },
+    { dataset: { check: "cockpit_switch" }, className: "ok", open: false },
+  ];
+  const [cockpit, ...rest] = initial.envChecks;
+  render({ ...initial, watcherRunning: false, codexRunning: true, switchSummary: { status: "incomplete" },
+    envChecks: [{ ...cockpit, status: "warn", fixable: true, detail: "<script>unsafe</script>" }, ...rest] });
+  assert.equal(get("mGuardState").textContent, "守护已暂停");
+  assert.equal(get("mCodexState").textContent, "Codex 运行中");
+  assert.equal(get("ovCheckSummary").textContent, "1 项需处理");
+  assert.match(list.innerHTML, /data-check="config_toml"[^>]* open>/);
+  assert.match(list.innerHTML, /data-check="cockpit_switch"[^>]* open>/);
+  assert.match(list.innerHTML, /data-fix-id="cockpit_switch"/);
+  assert.doesNotMatch(list.innerHTML, /<script>/);
+  assert.equal(get("ovSwitchNumbers").hidden, true);
+  assert.equal(get("ovSwitchCount").textContent, "");
+  assert.match(get("ovSwitchNotice").textContent, /记录不全/);
+  render({ ...initial, envChecks: [], switchSummary: { status: "ready", switches: 0, accounts: 0 } });
+  assert.equal(get("ovSwitchCount").textContent, "0");
+  assert.equal(get("ovSwitchNotice").hidden, true);
+  assert.equal(get("ovCheckSummary").textContent, "暂无结果");
+});
+
+test("总览邮箱仅在窗口和总览都可见时活跃，传入有效身份及切换中状态", () => {
+  const { page, document, render, initial } = overview();
+  let context;
+  page.window.OverviewMail = { update(value) { context = value; } };
+  page.syncOverviewMail();
+  assert.equal(context.identity.changing, true);
+  render(initial, true);
+  page.syncOverviewMail();
+  assert.equal(context.identity.key, "A");
+  assert.equal(context.privacy, true);
+  assert.equal(context.visible, true);
+  render({ ...initial, observedAuth: "B" });
+  page.syncOverviewMail();
+  assert.equal(context.identity.changing, true);
+  assert.equal(context.identity.key, "");
+  document.hidden = true;
+  page.syncVisibility();
+  assert.equal(context.visible, false);
+  document.hidden = false;
+  vm.runInContext('uiState.tab = "accounts"', page);
+  page.syncOverviewMail();
+  assert.equal(context.visible, false);
+  let target;
+  page.switchTab = (tab, alias) => { target = [tab, alias]; };
+  context.openMail({ aliasId: "selected" });
+  assert.deepEqual(target, ["mail", { aliasId: "selected" }]);
+});
 
 test("房卡柜独立更新两项本机统计，数据不全或不可用时不显示旧值或假零值", () => {
   const { page, document } = dashboard();
@@ -320,6 +565,11 @@ test("房卡柜、档案库、主邮箱独立切换并在重开后恢复，其�
   function open() {
     const { page, document } = dashboard(false, undefined, saved);
     const controls = { logTerminal: { replaceChildren() {} } };
+    let launchLabel;
+    controls.btnLaunchCodex = { classList: { toggle(name, on) {
+      assert.equal(name, "on-overview");
+      launchLabel = on;
+    } } };
     const buttons = ["list", "grid"].map(view => ({
       dataset: { view }, setAttribute(key, value) { this[key] = value; },
     }));
@@ -337,6 +587,7 @@ test("房卡柜、档案库、主邮箱独立切换并在重开后恢复，其�
     }
     function check(tab, view) {
       page.switchTab(tab);
+      assert.equal(launchLabel, tab === "overview");
       checkButtons(tab + "Container", view);
       if (view) assert.equal(controls[tab + "Container"].className, "accounts-container " + view);
     }

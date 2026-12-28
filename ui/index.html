@@ -13,6 +13,9 @@
   <link rel="stylesheet" href="storage.css" />
   <link rel="stylesheet" href="select.css" />
   <link rel="stylesheet" href="mail.css" />
+  <link rel="stylesheet" href="card-drag.css" />
+  <link rel="stylesheet" href="overview.css" />
+  <link rel="stylesheet" href="overview-mail.css" />
 </head>
 <body>
   <div class="app-shell" id="appShell">
@@ -86,11 +89,15 @@
       <header class="topbar">
         <div class="topbar-title-group">
           <h1 class="page-title" id="pageTitle">总览仪表盘</h1>
-          <p class="page-subtitle" id="pageSubtitle">双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号</p>
+          <p class="page-subtitle" id="pageSubtitle" hidden></p>
+          <div class="page-subtitle ov-runtime" id="ovRuntime">
+            <span id="mGuardState">守护状态读取中</span>
+            <span id="mCodexState">Codex 状态读取中</span>
+          </div>
         </div>
 
         <div class="topbar-actions">
-          <div class="search-box" id="searchBox">
+          <div class="search-box" id="searchBox" style="display:none;">
             <svg viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="5.5" stroke="currentColor" stroke-width="1.6"/><path d="M13.2 13.2L16.8 16.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
             <input type="text" id="searchInput" placeholder="搜索邮箱、acct_ID 或日志..." />
           </div>
@@ -121,13 +128,14 @@
             </svg>
           </button>
 
-          <button type="button" class="btn btn-secondary topbar-action" id="btnLaunchCodex"
+          <button type="button" class="btn btn-secondary topbar-action on-overview" id="btnLaunchCodex"
                   aria-label="打开 Codex App" aria-description="沿用 Codex 自身的登录状态，已运行时唤起原窗口">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M12 20.5H7A4 4 0 0 1 3 16.5v-9a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4V10"/>
               <path d="m7 8 3 3-3 3m4.5 0h2"/>
               <path d="M16 13.5v8l6-4z" fill="currentColor" stroke-width="1.5"/>
             </svg>
+            <span>打开 Codex</span>
           </button>
 
           <button type="button" class="btn btn-primary topbar-action" id="btnForceFresh"
@@ -157,92 +165,75 @@
       <div class="content-scroll">
         <!-- 1. 总览仪表盘 -->
         <section class="tab-panel active" id="panel-overview">
-          <div class="metrics-grid">
-            <div class="metric-card">
-              <div class="metric-label">守护运行状态</div>
-              <div class="metric-value-row">
-                <span class="metric-value" id="mGuardState">运行中</span>
-                <span class="status-chip ok" id="mGuardChip">双通道监听</span>
+          <div class="ov-main">
+            <article class="ov-card ov-account" aria-labelledby="ovAccountTitle">
+              <svg class="ov-print" viewBox="-32 29 180 180" aria-hidden="true">
+                <path d="M24 76C34-6 156-4 160 83M16 123c8-12 8-19 8-34M41 57C68 6 153 27 151 87c0 28-6 51-13 68M23 130c9-10 11-36 11-51M31 137c9-19 12-37 12-54 0-47 65-68 91-24M140 75c4 43-9 79-14 86M40 143c7-12 12-35 12-58 0-54 81-54 80 0 0 29-8 63-19 80M49 149c10-15 12-47 12-65 0-38 57-45 61-4M122 92c0 18-7 56-20 74M58 154c2-4 8-14 10-32M69 109c4-13-5-36 15-44 16-6 30 5 29 22-2 35-8 56-21 78M68 159c10-18 13-46 12-73-1-16 24-18 24-1-1 14-2 23-5 36M97 131c-2 9-9 23-14 33M91 85c-1 22-2 47-11 64"/>
+              </svg>
+              <header>
+                <h2 id="ovAccountTitle">当前账号 <span class="ov-pill" id="ovSlotBadge">读取中</span></h2>
+                <span id="ovPlan" class="plan-badge" hidden></span>
+              </header>
+              <div class="ov-identity">
+                <span class="ov-avatar">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M5 20v-1a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v1"/></svg>
+                </span>
+                <div>
+                  <div id="ovEmail">正在读取当前账号…</div>
+                  <code id="ovAccountKey"></code>
+                </div>
               </div>
-              <div class="metric-foot">0.4s 轻量轮询 · 1.0s 防抖</div>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">Codex App 进程</div>
-              <div class="metric-value-row">
-                <span class="metric-value" id="mCodexState">未运行</span>
-                <span class="status-chip muted" id="mCodexChip">待机</span>
+              <div class="ov-identifiers" id="ovIdentifiers" hidden>
+                <div>
+                  <div><span>installation_id</span><code id="ovInstallId">-</code></div>
+                  <button type="button" id="ovInstallIdCopy" class="copy-btn" aria-label="复制" aria-description="installation_id" data-copy-target="ovInstallId"></button>
+                </div>
+                <div>
+                  <div><span>statsig-stable-id</span><code id="ovStatsigId">-</code></div>
+                  <button type="button" id="ovStatsigIdCopy" class="copy-btn" aria-label="复制" aria-description="statsig-stable-id" data-copy-target="ovStatsigId"></button>
+                </div>
               </div>
-              <div class="metric-foot">自动匹配 WindowsApps 最新版</div>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">已隔离健康档案</div>
-              <div class="metric-value-row">
-                <span class="metric-value tabular" id="mAccountCount">0</span>
-                <span class="status-chip info">永不过期</span>
-              </div>
-              <div class="metric-foot">每号 1:1 专属指纹，互不连坐</div>
-            </div>
-            <div class="metric-card">
-              <div class="metric-label">已作废降智指纹</div>
-              <div class="metric-value-row">
-                <span class="metric-value tabular" id="mRetiredCount">0</span>
-                <span class="status-chip danger-soft">_retired</span>
-              </div>
-              <div class="metric-foot">已隔离封存，重登自动发新指纹</div>
-            </div>
+              <p class="ov-notice" id="ovAccountNotice" hidden></p>
+              <footer>
+                <button type="button" class="btn btn-ghost-sm" id="btnOpenCodexDir">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V6a2 2 0 0 1 2-2h5l2 3h6a2 2 0 0 1 2 2v1M3 19l3-9h16l-3 10H4z"/></svg>
+                  打开 .codex 目录
+                </button>
+                <button type="button" class="btn" id="btnRetireOnlineQuick" hidden>
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15m-8 4v7m4-7v7"/></svg>
+                  作废当前指纹
+                </button>
+              </footer>
+            </article>
+            <article class="ov-card ov-health" aria-labelledby="ovCheckTitle">
+              <header>
+                <h2 id="ovCheckTitle">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 5v6c0 5 3.9 8.7 9 11 5.1-2.3 9-6 9-11V5zM8 11.5l2.7 2.8 5.6-6"/></svg>
+                  环境自检
+                </h2>
+                <span class="ov-pill" id="ovCheckSummary">检查中</span>
+              </header>
+              <div id="envCheckList"></div>
+            </article>
           </div>
 
-          <div class="overview-two-col">
-            <!-- 当前在线账号高亮卡 -->
-            <div class="surface-card active-session-card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">当前活跃指纹槽位</h2>
-                  <p class="card-desc">实时同步自 <code>~/.codex/auth.json</code> 与本机设备标识</p>
-                </div>
-                <span class="status-chip ok" id="ovSlotBadge">fresh_pending</span>
-              </div>
+          <div id="overviewMail"></div>
 
-              <div class="kv-list">
-                <div class="kv-row">
-                  <span class="kv-key">当前登录邮箱</span>
-                  <span class="kv-val strong" id="ovEmail">暂无在线账号（全新空白指纹待认领）</span>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key">账号唯一隔离键</span>
-                  <span class="kv-val mono" id="ovAccountKey">fresh_pending</span>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key">installation_id</span>
-                  <div class="kv-copy-wrap">
-                    <span class="kv-val mono" id="ovInstallId">-</span>
-                    <button type="button" class="copy-btn" aria-label="复制" data-copy-target="ovInstallId"></button>
-                  </div>
-                </div>
-                <div class="kv-row">
-                  <span class="kv-key">statsig-stable-id</span>
-                  <div class="kv-copy-wrap">
-                    <span class="kv-val mono" id="ovStatsigId">-</span>
-                    <button type="button" class="copy-btn" aria-label="复制" data-copy-target="ovStatsigId"></button>
-                  </div>
-                </div>
-              </div>
-
-              <div class="card-actions">
-                <button class="btn btn-ghost-sm" id="btnOpenCodexDir">打开 ~/.codex 目录</button>
-                <button class="btn btn-danger-ghost" id="btnRetireOnlineQuick" style="display:none;">作废当前在线降智指纹</button>
-              </div>
+          <div class="ov-stats tabular">
+            <div class="ov-card">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><circle cx="8" cy="11" r="2"/><path d="M5 16c0-3 6-3 6 0m3-6h5m-5 4h3"/></svg>
+              <div>账号房卡柜<div><b id="mAccountCount">—</b> 个账号</div></div>
             </div>
-
-            <!-- 环境健康自检卡 -->
-            <div class="surface-card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">环境健康自检</h2>
-                  <p class="card-desc">实时核验防抢跑开关、配置文件与多号残留</p>
-                </div>
+            <div class="ov-card">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v10q0 1 1 1h14q1 0 1-1V9M10 13h4"/><rect x="2" y="4" width="20" height="5" rx="1.5"/></svg>
+              <div>作废档案库<div><b id="mRetiredCount">—</b> 份档案</div></div>
+            </div>
+            <div class="ov-card">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h17l-4-4m5 14H4l4 4M20 7l-4 4M4 17l4-4"/></svg>
+              <div>近 30 分钟切换
+                <div id="ovSwitchNumbers" hidden><b id="ovSwitchCount"></b> 次 · <span id="ovSwitchAccounts"></span> 个账号</div>
+                <div id="ovSwitchNotice">统计中…</div>
               </div>
-              <div class="check-list" id="envCheckList"></div>
             </div>
           </div>
         </section>
@@ -671,10 +662,14 @@
   </dialog>
 
   <script src="preferences.js"></script>
+  <script src="card-order.js"></script>
+  <script src="card-drag.js"></script>
   <script src="plans.js"></script>
   <script src="mail-model.js"></script>
   <script src="mail-view.js"></script>
+  <script src="mail-receive.js"></script>
   <script src="mail.js"></script>
+  <script src="overview-mail.js"></script>
   <script src="app.js"></script>
   <script src="close-window.js"></script>
   <script src="background.js"></script>

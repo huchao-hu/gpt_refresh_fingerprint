@@ -500,6 +500,7 @@ pub(crate) async fn storage_start(
                 values,
                 background: background.unwrap_or(Value::Null),
                 watcher: enabled,
+                account_transition: state.engine.latest_account_transition(),
             };
             job.perform(|phase, done, total| {
                 let message = match phase {

@@ -30,7 +30,7 @@ fn v8_upgrade_preserves_sessions_history_and_blocked_addresses() {
     db.execute_batch(
         "INSERT INTO mail_address(id,kind,email,email_key,state,deleted_at,created_at,updated_at)
          VALUES ('active','ACCOUNT','card@example.org','card@example.org','ACTIVE',0,1,1),
-                ('removed','ACCOUNT','old@icloud.com','old@icloud.com','ACTIVE',4,1,1),
+                ('removed','ACCOUNT','old@icloud.com','old@icloud.com','ACTIVE',4,2,4),
                 ('disabled','ACCOUNT','off@icloud.com','off@icloud.com','DISABLED',0,1,1),
                 ('child','ALIAS','child@icloud.com','child@icloud.com','DISABLED',9,1,1);
          INSERT INTO mail_account(id,service,service_login,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
@@ -87,6 +87,9 @@ fn v8_upgrade_preserves_sessions_history_and_blocked_addresses() {
         assert_eq!(active["email"], "active@icloud.com");
         assert!(active.get("directIssue").is_none());
         let card = &data["accounts"][0];
+        assert_eq!(card["createdAt"], 1);
+        assert_eq!(data["accounts"][2]["id"], "removed");
+        assert_eq!(data["accounts"][2]["createdAt"], 2);
         assert_eq!(card["email"], "card@example.org");
         assert_eq!(card["appleLogin"], "apple-active");
         assert_eq!(card["imapLogin"], "Active@iCloud.com");

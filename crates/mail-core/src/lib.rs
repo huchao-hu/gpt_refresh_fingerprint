@@ -1,5 +1,6 @@
 //! 独立邮箱：地址、消息、任务与导入。
 mod api;
+mod dashboard;
 mod icloud;
 mod imap;
 mod import;

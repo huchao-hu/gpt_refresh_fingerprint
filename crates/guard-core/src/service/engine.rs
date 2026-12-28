@@ -10,11 +10,60 @@ use crate::domain::state::{classify_transition, ObservedAuth, SlotOwner, Transit
 use crate::infra::cockpit_identity::{self, CockpitAlignResult};
 use crate::infra::logger::AuditLogger;
 use crate::infra::process::ProcessController;
-use crate::infra::storage::{self, DashboardSnapshot};
+use crate::infra::storage::{self, AccountTransition, DashboardSnapshot};
 
 /// 切号前若 Codex 已被外部（Cockpit）关停，换完指纹后观察外部是否自动拉起的默认移交窗口
 /// （适配 Codex 26.1218+ 实测 ~1.8s~2.5s 的 MSIX 冷启动耗时，杜绝双开撞车与二次重连）
 const DEFAULT_LAUNCH_HANDOFF_WAIT: Duration = Duration::from_millis(3500);
+
+// 仅保留最近一次成功的切换。序号区分 A → B → A，普通刷新和同号登录不生成新事件。
+#[derive(Default)]
+struct AccountHistory {
+    session: Option<uuid::Uuid>,
+    sequence: u64,
+    signed_out: Option<String>,
+    latest: Option<AccountTransition>,
+}
+
+impl AccountHistory {
+    fn completed(&mut self, decision: TransitionDecision) {
+        let (previous, current) = match decision {
+            TransitionDecision::Noop => return,
+            TransitionDecision::ManualLogout { previous } => {
+                self.latest = None;
+                self.signed_out = Some(previous);
+                return;
+            }
+            TransitionDecision::ClaimFresh { target, .. } => (self.signed_out.take(), target),
+            TransitionDecision::SwitchAccount { previous, target } => {
+                self.signed_out = None;
+                (Some(previous), target)
+            }
+        };
+        self.latest = previous.filter(|key| *key != current).map(|previous| {
+            self.sequence += 1;
+            let session = self.session.get_or_insert_with(uuid::Uuid::new_v4);
+            AccountTransition {
+                id: format!("{}:{}", session.simple(), self.sequence),
+                previous,
+                current,
+            }
+        });
+    }
+
+    fn forget(&mut self, key: &str) {
+        if self.signed_out.as_deref() == Some(key) {
+            self.signed_out = None;
+        }
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|e| e.previous == key || e.current == key)
+        {
+            self.latest = None;
+        }
+    }
+}
 
 /// 业务核心引擎：通过泛型注入 ProcessController，保障 100% 离线单元测试与并发安全
 pub struct FingerprintGuardEngine<P: ProcessController> {
@@ -23,6 +72,8 @@ pub struct FingerprintGuardEngine<P: ProcessController> {
     logger: Arc<AuditLogger>,
     /// 串行化所有指纹迁移与作废操作，杜绝后台守护与前端按钮并发竞态
     op_lock: Mutex<()>,
+    // 快照只短暂读取，不必等待切号过程中的进程移交。
+    account_history: Mutex<AccountHistory>,
     storage_paused: std::sync::atomic::AtomicBool,
     /// 防双开移交观察窗口（单元测试可设为 0 或更短时间）
     launch_handoff_wait: Duration,
@@ -36,6 +87,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             process,
             logger,
             op_lock: Mutex::new(()),
+            account_history: Mutex::default(),
             storage_paused: std::sync::atomic::AtomicBool::new(false),
             launch_handoff_wait: DEFAULT_LAUNCH_HANDOFF_WAIT,
         }
@@ -53,6 +105,22 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
 
     pub fn logger(&self) -> &Arc<AuditLogger> {
         &self.logger
+    }
+
+    fn history(&self) -> std::sync::MutexGuard<'_, AccountHistory> {
+        self.account_history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 仅在数据迁移暂停守护后交接尚未写入界面偏好的事件。
+    pub fn latest_account_transition(&self) -> Option<AccountTransition> {
+        self.history().latest.clone()
+    }
+
+    pub fn with_account_transition(self, event: Option<AccountTransition>) -> Self {
+        self.history().latest = event;
+        self
     }
 
     /// Windows 更新器成功启动时会直接退出进程，必须等档案写入完成，并阻止新的迁移。
@@ -104,21 +172,26 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         let active_owner = storage::read_slot_owner(&self.paths);
         let decision = classify_transition(&active_owner, &observed_auth);
 
-        match decision {
-            TransitionDecision::Noop => Ok(None),
+        let result = match &decision {
+            TransitionDecision::Noop => return Ok(None),
             TransitionDecision::ClaimFresh {
                 target,
                 skip_cockpit_align,
             } => {
                 let email = identity_opt.map(|i| i.email.as_str()).unwrap_or_default();
-                self.handle_claim_fresh(&target, email, skip_cockpit_align)
+                self.handle_claim_fresh(target, email, *skip_cockpit_align)
             }
-            TransitionDecision::ManualLogout { previous } => self.handle_manual_logout(&previous),
+            TransitionDecision::ManualLogout { previous } => self.handle_manual_logout(previous),
             TransitionDecision::SwitchAccount { previous, target } => {
                 let email = identity_opt.map(|i| i.email.as_str()).unwrap_or_default();
-                self.handle_switch_account(&previous, &target, email)
+                self.handle_switch_account(previous, target, email)
             }
+        };
+        // 写入槽位之后仍可能启动失败。只有完整处理成功才让房卡柜调整上个账号。
+        if matches!(result, Ok(Some(_))) {
+            self.history().completed(decision);
         }
+        result
     }
 
     /// 针对新号或已作废旧档的账号初始化指纹：
@@ -435,6 +508,11 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         // 标记为 FreshForced：赋予用户“一票否决权”，下次登录 100% 跳过 Cockpit 对齐（防仅在 Cockpit 降智的号借用脏 ID）
         storage::write_slot_owner(&self.paths, &SlotOwner::FreshForced)
             .map_err(|e| e.to_string())?;
+        {
+            let mut history = self.history();
+            history.latest = None;
+            history.signed_out = None;
+        }
         storage::clear_active_meta(&self.paths);
         let _ = self.process.launch_codex_app()?;
 
@@ -461,6 +539,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
                 let (old_id, new_uuid, dst) =
                     storage::retire_online_snapshot(&self.paths, key, "manual_retire_online")
                         .map_err(|e| e.to_string())?;
+                self.history().forget(key);
                 self.logger.info(&format!(
                     "[定点作废当前在线指纹] account={key} old_id={old_id} -> {} | 新空白指纹={new_uuid}",
                     dst.display()
@@ -476,6 +555,7 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             .map_err(|e| e.to_string())?
         {
             Some((old_id, dst)) => {
+                self.history().forget(key);
                 self.logger.info(&format!(
                     "[定点作废已归档指纹] account={key} old_id={old_id} -> {}",
                     dst.display()
@@ -558,6 +638,16 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
         };
 
         let (recent_logs, switch_summary) = self.logger.dashboard_logs();
+        let accounts = storage::list_account_cards(&self.paths);
+        let account_transition = self.latest_account_transition().filter(|event| {
+            owner.as_marker() == event.current
+                && accounts
+                    .first()
+                    .is_some_and(|a| a.is_online && a.account_key == event.current)
+                && accounts
+                    .iter()
+                    .any(|a| !a.is_online && a.account_key == event.previous)
+        });
         DashboardSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             watcher_running,
@@ -570,7 +660,8 @@ impl<P: ProcessController> FingerprintGuardEngine<P> {
             current_masked_email,
             current_installation_id: storage::read_installation_id(&self.paths),
             current_statsig_id: storage::read_statsig_stable_id(&self.paths.roaming_web_dir),
-            accounts: storage::list_account_cards(&self.paths),
+            accounts,
+            account_transition,
             retired: storage::list_retired_cards(&self.paths),
             env_checks: storage::inspect_environment(&self.paths),
             recent_logs,
@@ -598,6 +689,7 @@ mod tests {
     #[derive(Default)]
     struct MockProcessController {
         running: AtomicBool,
+        fail_launch: AtomicBool,
         stops: AtomicUsize,
         launches: AtomicUsize,
     }
@@ -619,6 +711,9 @@ mod tests {
 
         fn launch_codex_app(&self) -> Result<String, String> {
             self.launches.fetch_add(1, Ordering::SeqCst);
+            if self.fail_launch.load(Ordering::SeqCst) {
+                return Err("模拟启动失败".into());
+            }
             self.running.store(true, Ordering::SeqCst);
             Ok("mock://ChatGPT.exe".to_string())
         }
@@ -674,6 +769,90 @@ mod tests {
             "al***h@e***e.com"
         );
         assert_eq!(mask_email_hint("ab@xy.io"), "a***@x***.io");
+    }
+
+    #[test]
+    fn account_transition_is_stable_across_refresh_and_distinct_for_repeated_switches() {
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
+        let login = |id: &str| {
+            write_fake_auth(&paths.auth_file(), id, "demo", "test@example.com");
+            engine
+                .process_observed_auth(&extract_auth_identity(&paths.auth_file()))
+                .unwrap();
+        };
+        let snapshot = || engine.build_snapshot(true, false, None);
+        login("A");
+        assert!(serde_json::to_value(snapshot())
+            .unwrap()
+            .get("accountTransition")
+            .is_none());
+        login("B");
+        let first = snapshot().account_transition.unwrap();
+        assert_eq!(first.previous, hash_identity_key("A"));
+        assert_eq!(first.current, hash_identity_key("B"));
+        assert!(first.id.ends_with(":1"));
+        login("B");
+        assert_eq!(
+            serde_json::to_value(snapshot()).unwrap()["accountTransition"]["id"],
+            first.id
+        );
+        // 中间一次推送未被窗口消费，最终仍可获得最新的前后账号。
+        login("A");
+        login("B");
+        let latest = snapshot().account_transition.unwrap();
+        assert_eq!(latest.previous, first.previous);
+        assert_eq!(latest.current, first.current);
+        assert_eq!(
+            latest.id,
+            format!("{}:3", first.id.split_once(':').unwrap().0)
+        );
+        fs::remove_file(paths.auth_file()).unwrap();
+        engine
+            .process_observed_auth(&AuthReadResult::SignedOut)
+            .unwrap();
+        assert!(snapshot().account_transition.is_none());
+        login("C");
+        let after_logout = snapshot().account_transition.unwrap();
+        assert_eq!(after_logout.previous, hash_identity_key("B"));
+        assert_eq!(after_logout.current, hash_identity_key("C"));
+        engine.retire_account(&after_logout.previous).unwrap();
+        assert!(engine.latest_account_transition().is_none());
+        login("A");
+        assert!(snapshot().account_transition.is_some());
+        engine.retire_account(&hash_identity_key("A")).unwrap();
+        login("C");
+        assert!(snapshot().account_transition.is_none());
+    }
+
+    #[test]
+    fn failed_launch_does_not_publish_a_switch_or_a_stale_transition() {
+        let (_tmp, paths) = build_sandbox();
+        storage::initialize_fresh_fingerprint(&paths).unwrap();
+        let engine = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_launch_handoff_wait(Duration::ZERO);
+        let login = |id: &str| {
+            write_fake_auth(&paths.auth_file(), id, "demo", "test@example.com");
+            engine.process_observed_auth(&extract_auth_identity(&paths.auth_file()))
+        };
+        login("A").unwrap();
+        login("B").unwrap();
+        let last = engine.latest_account_transition().unwrap();
+        let resumed = FingerprintGuardEngine::new(paths.clone(), MockProcessController::default())
+            .with_account_transition(Some(last.clone()));
+        assert_eq!(
+            resumed.build_snapshot(true, false, None).account_transition,
+            Some(last)
+        );
+        engine.process.fail_launch.store(true, Ordering::SeqCst);
+        assert_eq!(login("C").unwrap_err(), "模拟启动失败");
+        for instance in [&engine, &resumed] {
+            let snapshot = instance.build_snapshot(true, false, None);
+            assert_eq!(snapshot.active_slot, hash_identity_key("C"));
+            assert!(snapshot.account_transition.is_none());
+        }
     }
 
     #[test]

@@ -1,0 +1,17 @@
+/* 三个列表共用拖拽反馈。按钮和文本保持各自的鼠标操作。 */
+.master, .account-card:not(.online) { cursor: grab; }
+.account-email, .account-key-pill, .account-card .mono, .master-line .mailid, .account-card code { cursor: text; }
+/* 指针由容器捕获。避免起拖和松手时让整页几千个后代节点重新计算样式。 */
+.card-drag-active { overflow-anchor: none; cursor: grabbing; }
+.card-drag-origin { opacity: .2; outline: 2px dashed var(--ct-primary); outline-offset: -2px; }
+.card-drag-preview, .card-drag-preview * { pointer-events: none !important; }
+.card-drag-preview {
+  position: fixed;
+  inset: 0 auto auto 0;
+  z-index: 95;
+  opacity: .94;
+  border-color: var(--ct-primary) !important;
+  background: var(--ct-panel) !important;
+  box-shadow: 0 12px 30px #02061766, 0 0 0 3px var(--ct-ring) !important;
+  will-change: translate;
+}

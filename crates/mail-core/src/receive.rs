@@ -46,9 +46,22 @@ impl Settings {
     }
 }
 pub(crate) fn check_route_target(db: &Connection, account: &str) -> Result<()> {
+    check_receiver(db, account, None)
+}
+
+pub(crate) fn check_receiver(
+    db: &Connection,
+    account: &str,
+    logins: Option<&storage::ImapLogins>,
+) -> Result<()> {
     let cfg = settings(db, account)?;
     if cfg.icloud() {
-        storage::icloud_direct_key(db, account, &cfg.login)?;
+        // 总览一页可能包含多个 iCloud 主邮箱，共用同一读事务内的登录索引。
+        if let Some(index) = logins {
+            index.direct_email(db, account)??;
+        } else {
+            storage::icloud_direct_key(db, account, &cfg.login)?;
+        }
     }
     if !db
         .prepare_cached("SELECT 1 FROM mail_alias WHERE id=? AND id=account_id")?

@@ -1,0 +1,237 @@
+/* 双栏断点以内容宽度为准，展开侧栏时无需监听窗口大小。 */
+#panel-overview.active {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  container-type: inline-size;
+}
+
+#overviewMail:empty, .ov-card [hidden], .ov-runtime[hidden] { display: none; }
+.ov-runtime, .ov-runtime span, .ov-account h2 .ok {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ov-runtime { gap: 3px 15px; flex-wrap: wrap; color: var(--text-placeholder); }
+.ov-runtime span::before, .ov-account h2 .ok::before {
+  content: "";
+  border-radius: 50%;
+  width: 6px;
+  height: 6px;
+  background: var(--text-secondary);
+}
+.ov-runtime .ok::before, .ov-account h2 .ok::before {
+  background: var(--success-text);
+  box-shadow: 0 0 0 3px var(--success-soft);
+}
+.ov-runtime .warn::before { background: var(--amber); }
+#btnLaunchCodex span { display: none; }
+@media (min-width: 1020px) {
+  #btnLaunchCodex.on-overview {
+    width: auto;
+    padding: 0 11px;
+    font-size: 12px;
+    color: var(--text-info);
+  }
+  #btnLaunchCodex.on-overview span { display: inline; }
+}
+
+.ov-main, .ov-stats {
+  display: grid;
+  grid-template-columns: minmax(0, 1.36fr) minmax(0, 1fr);
+  gap: 14px;
+}
+.ov-card {
+  min-width: 0;
+  padding: 16px 18px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--ct-panel);
+  box-shadow: var(--ct-shadow);
+  line-height: 1.48;
+  font-size: 12px;
+  color: var(--text-placeholder);
+  overflow-wrap: anywhere;
+}
+.ov-main .ov-card { display: flex; flex-direction: column; }
+.ov-card svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ov-card header, .ov-card footer, .ov-card h2 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ov-card header, .ov-card footer { justify-content: space-between; }
+.ov-card h2 { font-size: 14px; color: var(--text-primary); }
+.ov-pill {
+  background: var(--ct-ring);
+  color: var(--text-info);
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.ov-pill.ok { background: var(--success-soft); color: var(--success-text); }
+.ov-pill.warn { background: var(--amber-soft); color: #f8c67f; }
+
+.ov-account {
+  position: relative;
+  overflow: hidden;
+  border-color: #395679;
+  background: linear-gradient(125deg, #203552, #1b2b42 37%, #1b2a40 64%, #19384a 140%);
+}
+.ov-account .ov-print {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 181px;
+  height: 181px;
+  color: #68cde9;
+  stroke-width: 2.8;
+  opacity: .12;
+  pointer-events: none;
+}
+.ov-print path { transform: rotate(23deg); transform-box: fill-box; transform-origin: center; }
+.ov-account > :not(.ov-print) { position: relative; }
+#ovPlan[data-plan="BUSINESS"] { color: #9ac3ff; border-color: #3d64a0; }
+#ovPlan[data-plan="ENTERPRISE"] { color: #ffcc85; }
+.ov-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px 0 17px;
+}
+.ov-avatar {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 45px;
+  height: 45px;
+  border-radius: 13px;
+  color: #d9f8ff;
+  background: linear-gradient(145deg, #3665a7, #147985);
+  box-shadow: inset 0 0 0 1px #a6e8ff29;
+}
+.ov-avatar svg { width: 26px; height: 26px; }
+#ovEmail {
+  font-size: clamp(16px, 2.3cqw, 21px);
+  color: var(--text-primary);
+  font-weight: 680;
+  letter-spacing: -.35px;
+  user-select: text;
+}
+#ovAccountKey { color: #a8c0dc; }
+.ov-identifiers {
+  flex: 1;
+  display: grid;
+  gap: 9px;
+  align-content: center;
+  padding: 10px 0;
+  border-top: 1px solid var(--ct-border);
+}
+.ov-identifiers > div, .ov-identifiers > div > div {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ov-identifiers > div > div {
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  justify-content: space-between;
+}
+.ov-identifiers code { color: #d7e3f5; }
+.ov-identifiers .copy-btn:disabled { opacity: .4; cursor: default; }
+.ov-identifiers .copy-btn:disabled::after { content: none; }
+.ov-account footer {
+  margin-top: auto;
+  border-top: 1px solid var(--ct-border);
+  padding-top: 12px;
+}
+.ov-notice { padding-bottom: 18px; }
+.ov-account footer svg { width: 15px; height: 15px; }
+.ov-account footer button { padding: 0 10px; font-size: 12px; color: var(--text-placeholder); border-radius: 8px; }
+#btnRetireOnlineQuick { background: transparent; color: #f6a0a9; padding: 0 4px; height: 32px; }
+#btnRetireOnlineQuick:hover { background: var(--danger-soft); }
+
+.ov-health h2 svg { color: #77c9ee; }
+#envCheckList { display: flex; flex-direction: column; flex: 1; margin-top: 7px; }
+.ov-health details { flex: 1; align-content: center; }
+.ov-health details + details { border-top: 1px solid var(--ct-border); }
+.ov-health summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  padding: 11px 0;
+  list-style: none;
+  border-radius: 4px;
+}
+.ov-health summary:focus-visible { outline: 2px solid var(--ct-primary); outline-offset: 2px; }
+.ov-health summary:hover { background: var(--ct-line); }
+.ov-health summary span { flex: 1; }
+.ov-health summary strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ov-health .ov-mark { color: var(--success-text); }
+.ov-health .warn summary { color: #f8c67f; }
+.ov-health .warn .ov-mark { color: inherit; }
+.ov-health .ov-arrow { width: 15px; height: 15px; }
+.ov-health [open] .ov-arrow { transform: rotate(90deg); }
+.ov-health details > div {
+  margin-bottom: 8px;
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bg-surface-hover);
+  color: var(--text-info);
+  user-select: text;
+}
+.ov-health .btn-amber {
+  display: block;
+  height: 28px;
+  padding: 0 10px;
+  margin-top: 8px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+.ov-stats { grid-template-columns: 1fr 1fr 1.2fr; }
+.ov-stats .ov-card { display: flex; align-items: center; padding: 15px; gap: 12px; }
+.ov-stats svg { width: 37px; height: 37px; padding: 8px; border-radius: 11px; background: #233f61; color: #80bfff; }
+.ov-stats > :nth-child(2) svg { background: #40343a; color: #ffbf82; }
+.ov-stats > :last-child svg { background: #343056; color: #beadff; }
+.ov-stats .ov-card > div > div { margin-top: 3px; }
+.ov-stats b { font-size: 23px; font-weight: 650; line-height: 1.28; color: var(--text-primary); }
+@container (max-width: 810px) {
+  .ov-main { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+  .ov-main, .ov-stats { gap: 12px; }
+  .ov-main .ov-card { padding: 14px; }
+  .ov-stats .ov-card { padding: 12px; gap: 8px; }
+  .ov-stats svg { width: 31px; height: 31px; padding: 6px; }
+  .ov-health summary { gap: 6px; }
+}
+@container (max-width: 630px) {
+  .ov-main { grid-template-columns: minmax(0, 1fr); }
+  .ov-stats { gap: 7px; }
+  .ov-stats svg { display: none; }
+  .ov-stats .ov-card { padding: 10px; }
+  .ov-stats b { font-size: 19px; }
+}
+@container (max-width: 420px) {
+  .ov-stats { grid-template-columns: 1fr; }
+  .ov-avatar { display: none; }
+  .ov-identifiers code { font-size: 11px; }
+}

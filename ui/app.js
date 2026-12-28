@@ -10,7 +10,7 @@ const displayStore = window.AppPreferences ?? localStorage;
 const TAB_META = {
   overview: {
     title: "总览仪表盘",
-    subtitle: "双通道自动隔离：兼容 Cockpit 切号与 Codex App 原生退出换号",
+    subtitle: "",
     showSearch: false,
   },
   accounts: {
@@ -114,7 +114,7 @@ function applyDisplayPrefs() {
   $("privacyLabel").textContent = uiState.privacyMode ? "隐私打码" : "完整邮箱";
 }
 
-function switchTab(tabName) {
+function switchTab(tabName, mailTarget) {
   if (!TAB_META[tabName]) return;
   const enteringMail = tabName === "mail" && uiState.tab !== "mail";
   if (uiState.tab === "mail" && tabName !== "mail") {
@@ -150,22 +150,47 @@ function switchTab(tabName) {
 
   const meta = TAB_META[tabName];
   $("pageTitle").textContent = meta.title;
+  $("ovRuntime").hidden = tabName !== "overview";
+  $("btnLaunchCodex").classList.toggle("on-overview", tabName === "overview");
+  $("pageSubtitle").hidden = tabName === "overview";
   $("pageSubtitle").textContent = meta.subtitle;
   $("searchBox").style.display = meta.showSearch ? "flex" : "none";
   applyCardView();
 
-  if (enteringMail) window.MailUI?.open(mailContext());
+  if (enteringMail) window.MailUI?.open({ ...mailContext(), target: mailTarget });
   window.StoragePanel?.visible(tabName === "settings" && !$("generalSettings").hidden);
   renderSnapshot();
+}
+
+// 登录态写入和守护更新档案可能相差一帧。两者明确一致前不显示旧账号，不触发新账号操作。
+function overviewIdentity(snapshot) {
+  if (!snapshot) return { key: "", changing: true };
+  const { activeSlot, observedAuth } = snapshot;
+  if (observedAuth === "signed_out") return { key: "", changing: false };
+  const key = activeSlot && activeSlot !== "fresh_pending" && activeSlot !== "fresh_forced" ? activeSlot : "";
+  if (observedAuth && observedAuth !== key) return { key: "", changing: true };
+  return { key, changing: false };
+}
+
+function syncOverviewMail() {
+  window.OverviewMail?.update({
+    snapshot: uiState.snapshot,
+    identity: overviewIdentity(uiState.snapshot),
+    privacy: uiState.privacyMode,
+    visible: uiState.tab === "overview" && !document.hidden,
+    openMail: target => switchTab("mail", target),
+  });
 }
 
 function mailContext() {
   // 邮箱页只读关联地址，不传指纹、安装 ID 或其他账号资料。
   const accounts = (uiState.snapshot?.accounts || []).map(({ email }) => ({ email }));
-  return { privacy: uiState.privacyMode, accounts, masterView: masterCards.view, onMasterVisible, onMasterPage };
+  return { privacy: uiState.privacyMode, accounts, masterView: masterCards.view,
+    masterOrder: masterCards.order, onMasterVisible, onMasterPage };
 }
 
 function openConfirmModal(title, body, onConfirm) {
+  activeList?.drag?.cancel();
   $("modalTitle").textContent = title;
   $("modalBody").textContent = body;
   uiState.confirmAction = onConfirm;
@@ -179,6 +204,7 @@ function closeConfirmModal() {
 
 function renderSnapshot(previous) {
   const snap = uiState.snapshot;
+  syncOverviewMail();
   if (!snap) return;
 
   $("appVersionBadge").textContent = `v${snap.appVersion} · 指纹隔离`;
@@ -215,11 +241,13 @@ function renderTab(previous) {
     if (!previous || !sameSnapshot(snap.switchSummary, previous.switchSummary)) {
       renderSwitchSummary(snap.switchSummary);
     }
-    if (snap.accounts !== previous?.accounts) renderAccounts(snap.accounts);
+    if (snap.accounts !== previous?.accounts || !sameSnapshot(snap.accountTransition, previous?.accountTransition)) {
+      renderAccounts(cardPages.accounts.order.items ?? snap.accounts);
+    }
     return;
   }
   if (uiState.tab === "retired") {
-    if (snap.retired !== previous?.retired) renderRetired(snap.retired);
+    if (snap.retired !== previous?.retired) renderRetired(cardPages.retired.order.items ?? snap.retired);
     return;
   }
   if (uiState.tab === "logs") {
@@ -229,58 +257,110 @@ function renderTab(previous) {
     return;
   }
 
-  // 4 联指标卡
-  $("mGuardState").textContent = snap.watcherRunning ? "运行中" : "已暂停";
-  $("mGuardChip").textContent = snap.watcherRunning ? "双通道监听" : "未拦截";
-  $("mGuardChip").className = `status-chip ${snap.watcherRunning ? "ok" : "muted"}`;
+  if (snap.watcherRunning !== previous?.watcherRunning || snap.singletonConflict !== previous?.singletonConflict) {
+    const guard = $("mGuardState");
+    guard.textContent = snap.singletonConflict ? "守护只读" : snap.watcherRunning ? "守护运行中" : "守护已暂停";
+    guard.className = snap.watcherRunning && !snap.singletonConflict ? "ok" : "warn";
+  }
+  if (snap.codexRunning !== previous?.codexRunning) {
+    $("mCodexState").textContent = snap.codexRunning ? "Codex 运行中" : "Codex 未运行";
+    $("mCodexState").className = snap.codexRunning ? "ok" : "";
+  }
+  if (snap.accounts.length !== previous?.accounts?.length) $("mAccountCount").textContent = String(snap.accounts.length);
+  if (snap.retired.length !== previous?.retired?.length) $("mRetiredCount").textContent = String(snap.retired.length);
+  if (!previous || !sameSnapshot(snap.switchSummary, previous.switchSummary)) {
+    renderSwitchSummary(snap.switchSummary, "ovSwitch");
+  }
+  if (!previous || snap.envChecks !== previous.envChecks) renderEnvironment(snap.envChecks);
+  // 日志等无关更新不打断设备标识的文本选择或复制反馈。
+  if (!previous || snap.activeSlot !== previous.activeSlot || snap.observedAuth !== previous.observedAuth ||
+      snap.currentEmail !== previous.currentEmail || snap.currentMaskedEmail !== previous.currentMaskedEmail ||
+      snap.currentInstallationId !== previous.currentInstallationId || snap.currentStatsigId !== previous.currentStatsigId) {
+    renderOverviewAccount(snap);
+  }
+}
 
-  $("mCodexState").textContent = snap.codexRunning ? "运行中" : "未运行";
-  $("mCodexChip").textContent = snap.codexRunning ? "在线" : "待机";
-  $("mCodexChip").className = `status-chip ${snap.codexRunning ? "ok" : "muted"}`;
+function renderOverviewAccount(snap) {
+  const { key: slot, changing: syncing } = overviewIdentity(snap);
+  const forced = snap.activeSlot === "fresh_forced" && !syncing;
+  const bound = !!slot;
+  const badge = $("ovSlotBadge");
+  badge.textContent = bound ? "已绑定" : syncing ? "同步中" : forced ? "强制全新就绪"
+    : snap.activeSlot === "fresh_pending" ? "待绑定" : "已退出";
+  badge.className = bound ? "ov-pill ok" : "ov-pill";
+  $("ovEmail").textContent = bound ? pickDisplayEmail(snap.currentEmail, snap.currentMaskedEmail)
+    : syncing ? "正在确认当前账号…" : "尚未绑定账号";
+  $("ovAccountKey").textContent = bound ? slot : "";
+  $("ovIdentifiers").hidden = !bound;
+  $("btnRetireOnlineQuick").hidden = !bound;
+  const notice = $("ovAccountNotice");
+  notice.hidden = bound;
+  notice.textContent = bound ? "" : forced ? "已启用强制全新指纹，下次登录将跳过 Cockpit 对齐。"
+    : syncing ? "同步完成后显示账号和设备标识。" : "完成 Codex 登录后，这里会显示账号和设备标识。";
 
-  $("mAccountCount").textContent = String(snap.accounts.length);
-  $("mRetiredCount").textContent = String(snap.retired.length);
+  const plan = $("ovPlan");
+  plan.hidden = !bound;
+  plan.dataset.planKey = bound ? slot : "";
+  // 沿用房卡柜的套餐缓存与更新事件，不额外发起同步。
+  if (bound && window.planBadges) window.planBadges.paint(plan);
+  else {
+    plan.dataset.plan = "";
+    plan.textContent = bound ? "—" : "";
+    plan.title = bound ? "套餐未知" : "";
+  }
+  for (const [id, value] of [["ovInstallId", snap.currentInstallationId], ["ovStatsigId", snap.currentStatsigId]]) {
+    const node = $(id);
+    const actual = bound && value && value !== "-" && !value.startsWith("<");
+    const text = !bound ? "" : actual ? value : value === "<pending-init>" ? "待初始化" : "暂无";
+    if (node.textContent !== text) {
+      const button = $(id + "Copy");
+      copyResets.get(button)?.();
+      button.disabled = !actual;
+      node.textContent = text;
+    }
+  }
+}
 
-  // 当前活跃槽位卡
-  const isForced = snap.activeSlot === "fresh_forced";
-  const isPending = snap.activeSlot === "fresh_pending" || isForced || !snap.activeSlot;
-  $("ovSlotBadge").textContent = isForced
-    ? "强制全新就绪"
-    : isPending
-      ? "全新空白就绪"
-      : "已绑定在线账号";
-  $("ovSlotBadge").className = `status-chip ${isPending ? "info" : "ok"}`;
-  $("ovEmail").textContent = isForced
-    ? "暂无在线账号（已启用强制全新指纹，下次登录将跳过 Cockpit 对齐）"
-    : isPending
-      ? "暂无在线账号（已就绪全新空白指纹，可直接切号或登录）"
-      : pickDisplayEmail(snap.currentEmail, snap.currentMaskedEmail);
-  $("ovAccountKey").textContent = snap.activeSlot || "fresh_pending";
-  $("ovInstallId").textContent = snap.currentInstallationId || "-";
-  $("ovStatsigId").textContent = snap.currentStatsigId || "-";
-  $("btnRetireOnlineQuick").style.display = isPending ? "none" : "inline-flex";
-
-  // 环境自检列表
-  if (snap.envChecks === previous?.envChecks) return;
-  const checkList = $("envCheckList");
-  checkList.innerHTML = snap.envChecks
-    .map((item) => {
-      const chipCls = item.status === "ok" ? "ok" : "warn";
-      const chipText = item.status === "ok" ? "正常" : "需处理";
-      const fixBtn = item.fixable
-        ? `<button class="btn btn-amber" style="height:28px;padding:0 10px;font-size:11.5px;" data-fix-id="${escapeHtml(item.id)}">一键修复</button>`
-        : `<span class="status-chip ${chipCls}">${chipText}</span>`;
-      return `
-        <div class="check-row">
-          <div>
-            <div class="check-title">${escapeHtml(item.title)}</div>
-            <div class="check-detail">${escapeHtml(item.detail)}</div>
-          </div>
-          ${fixBtn}
-        </div>
-      `;
-    })
-    .join("");
+function renderEnvironment(checks = []) {
+  const list = $("envCheckList");
+  const summary = $("ovCheckSummary");
+  const issues = checks.filter(item => item.status !== "ok").length;
+  summary.textContent = !checks.length ? "暂无结果" : issues ? `${issues} 项需处理` : `${checks.length} 项正常`;
+  summary.className = !checks.length ? "ov-pill" : issues ? "ov-pill warn" : "ov-pill ok";
+  // 自检变化时保留已展开的条目，新出现的异常自动展开。
+  const existing = new Map(Array.from(list.querySelectorAll("details"), el => [el.dataset.check, el]));
+  list.innerHTML = checks.map(({ id, status, title, detail, fixable }) => {
+    const ok = status === "ok";
+    const previous = existing.get(id);
+    const open = previous?.open || (!ok && previous?.className !== "warn");
+    let label = title, line = ok ? "正常" : "需处理";
+    let icon = '<rect x="2" y="4" width="20" height="14" rx="2"/><path d="M8 21h8m-4-3v3"/>';
+    if (id === "cockpit_switch") {
+      label = "Cockpit 切号设置";
+      line = !ok ? "重复启动风险 · 可修复" : detail.includes("codex_launch_on_switch") ? "由守护程序接管启动" : "使用原生 Codex 模式";
+      icon = '<path d="M3 7h17l-4-4m5 14H4l4 4M20 7l-4 4M4 17l4-4"/>';
+    } else if (id === "config_toml") {
+      label = "Codex 配置文件";
+      line = ok ? "config.toml 未发现异常" : "检测到已废弃的配置项";
+      icon = '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zm0 0v6h6M8 13h8m-8 4h6"/>';
+    } else if (id === "remote_control") {
+      label = "远程控制记录";
+      line = ok ? "未发现其他账号残留" : "发现多账号注册记录";
+    }
+    const mark = ok ? '<circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.6L16 9"/>'
+      : '<path d="M10.5 4a1.7 1.7 0 0 1 3 0L22 19a1.5 1.5 0 0 1-1.4 2H3.4A1.5 1.5 0 0 1 2 19zM12 10v4m0 3v.1"/>';
+    const repair = !ok && fixable && id === "cockpit_switch"
+      ? '<button type="button" class="btn btn-amber" data-fix-id="cockpit_switch">一键修复</button>' : "";
+    return `<details data-check="${escapeHtml(id)}" class="${ok ? "ok" : "warn"}"${open ? " open" : ""}>
+      <summary>
+        <svg viewBox="0 0 24 24" aria-hidden="true">${icon}</svg>
+        <span><strong>${escapeHtml(label)}</strong>${escapeHtml(line)}</span>
+        <svg class="ov-mark" viewBox="0 0 24 24" role="img" aria-label="${ok ? "正常" : "需处理"}">${mark}</svg>
+        <svg class="ov-arrow" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div>${escapeHtml(detail)}${repair}</div>
+    </details>`;
+  }).join("");
 }
 
 // 把首尾未挂载的整行换成等高留白。上下各预留一行，键盘也能移到下一行。
@@ -301,7 +381,7 @@ function cardRange(count, columns, pitch, offset, height) {
 let activeList = null;
 
 class CardList {
-  constructor(box, markup) {
+  constructor(box, markup, order) {
     this.box = box;
     this.markup = markup;
     this.scroller = box.closest(".content-scroll");
@@ -313,9 +393,19 @@ class CardList {
     this.resize.observe(box);
     this.scroller.addEventListener("scroll", this.paint, { passive: true });
     box.replaceChildren();
+    this.order = order;
+    this.drag = window.CardDrag?.attach(box, {
+      scroller: this.scroller, virtual: true,
+      getIds: () => order.valid ? this.pageIds : [],
+      locked: () => order.locked,
+      commit: (from, to) => {
+        if (activeList === this && order.move(this.pageIds, from, to)) renderTab();
+      },
+    });
   }
 
   destroy() {
+    this.drag?.destroy();
     this.resize.disconnect();
     this.scroller.removeEventListener("scroll", this.paint);
     this.box.replaceChildren();
@@ -323,7 +413,9 @@ class CardList {
   }
 
   update(items) {
+    this.drag?.cancel();
     this.items = items;
+    this.pageIds = items.map(item => item[this.order.field]);
     this.range = null;
     this.paint();
   }
@@ -349,6 +441,7 @@ class CardList {
     this.range = range;
     if (old?.start === range.start && old.end === range.end) return;
     this.reconcile(range.start, range.end);
+    this.drag?.paint();
   }
 
   reconcile(start, end) {
@@ -370,6 +463,7 @@ class CardList {
       }
       this.wrapper.innerHTML = this.markup(item);
       const node = this.wrapper.firstElementChild;
+      node.dataset.sortId = this.pageIds[i];
       window.planBadges?.paint(node.querySelector(".plan-badge"));
       if (old) old.node.replaceWith(node);
       else this.box.insertBefore(node, cursor);
@@ -405,11 +499,13 @@ function loadDisplayPrefs() {
   };
   masterCards.view = view(masterCards.viewKey);
   masterCards.size = pageSize(masterCards.sizeKey, 50);
+  masterCards.order = new window.CardOrder("mail_master", read, saveDisplayPref);
   for (const tab of ["accounts", "retired"]) {
     const sizeKey = "cg_" + tab + "_page_size";
     const viewKey = tab === "accounts" ? "cg_view_mode" : "cg_retired_view_mode";
     cardPages[tab] = {
       sizeKey, viewKey, page: 1,
+      order: new window.CardOrder(tab, read, saveDisplayPref),
       size: pageSize(sizeKey, PAGE_SIZES[0]),
       view: view(viewKey),
     };
@@ -420,6 +516,10 @@ if (!displayStore.ready) loadDisplayPrefs();
 async function saveDisplayPref(key, value) {
   if (displayStore.boot?.readonly) {
     showToast("当前为只读窗口，显示偏好仅在本次打开期间生效。");
+    return;
+  }
+  if (displayStore.frozen && key === "cg_accounts_order_v1") {
+    displayStore.deferAccountOrder(() => saveDisplayPref(key, value));
     return;
   }
   try { await displayStore.setItem(key, value); }
@@ -530,11 +630,11 @@ function renderCards(items, box, markup, empty) {
     box.innerHTML = empty;
     return;
   }
-  if (!activeList) activeList = new CardList(box, markup);
+  if (!activeList) activeList = new CardList(box, markup, cardPages[uiState.tab].order);
   activeList.update(pageItems);
 }
 
-function renderSwitchSummary(summary) {
+function renderSwitchSummary(summary, prefix = "switch") {
   // 旧版快照缺少统计时不能当作零次。搜索、翻页时也不重复播报相同的数字。
   const ready = summary?.status === "ready" &&
     [summary.accounts, summary.switches].every(n => Number.isSafeInteger(n) && n >= 0);
@@ -543,11 +643,11 @@ function renderSwitchSummary(summary) {
     const node = $(id);
     if (node.textContent !== text) node.textContent = text;
   };
-  setText("switchAccounts", ready ? String(summary.accounts) : "");
-  setText("switchCount", ready ? String(summary.switches) : "");
-  setText("switchNotice", ready ? "" : notice);
-  $("switchNumbers").hidden = !ready;
-  $("switchNotice").hidden = ready;
+  setText(prefix + "Accounts", ready ? String(summary.accounts) : "");
+  setText(prefix + "Count", ready ? String(summary.switches) : "");
+  setText(prefix + "Notice", ready ? "" : notice);
+  $(prefix + "Numbers").hidden = !ready;
+  $(prefix + "Notice").hidden = ready;
 }
 
 function renderAccounts(accounts) {
@@ -703,6 +803,7 @@ let pendingFetch = null;
 let pollTimer = null;
 
 function applySnapshot(snapshot, version = null) {
+  if (cardPages.accounts.order.isOlder(snapshot.accountTransition?.id)) return;
   revision++;
   // 操作结果和主动推送不带版本，下一次轮询必须重新校准。
   snapshotVersion = version;
@@ -717,6 +818,12 @@ function applySnapshot(snapshot, version = null) {
     }
     if (!changed) return;
   }
+  // 切号可能发生在后台或其他页。即使账号列表看起来没变，也要处理新的切换序号。
+  if (snapshot.accounts && (snapshot.accounts !== previous?.accounts ||
+      !sameSnapshot(snapshot.accountTransition, previous?.accountTransition))) {
+    cardPages.accounts.order.update(snapshot.accounts, snapshot.accountTransition);
+  }
+  if (snapshot.retired && snapshot.retired !== previous?.retired) cardPages.retired.order.update(snapshot.retired);
   uiState.snapshot = snapshot;
   renderSnapshot(previous);
   if (snapshot.accounts !== previous?.accounts || snapshot.retired !== previous?.retired) {
@@ -741,6 +848,12 @@ async function fetchSnapshot(silent = true) {
           applySnapshot({ ...uiState.snapshot, switchSummary: { status: "unavailable" } });
         } else {
           renderSwitchSummary(null);
+          renderSwitchSummary(null, "ovSwitch");
+          $("mGuardState").textContent = "守护状态未知";
+          $("mCodexState").textContent = "Codex 状态未知";
+          $("ovSlotBadge").textContent = "暂不可用";
+          $("ovCheckSummary").textContent = "暂无结果";
+          $("ovEmail").textContent = "无法读取账号，请刷新重试";
         }
         throw err;
       })
@@ -804,6 +917,7 @@ function bindEvents() {
     uiState.privacyMode = !uiState.privacyMode;
     saveDisplayPref("cg_privacy", uiState.privacyMode ? "1" : "0");
     applyDisplayPrefs();
+    syncOverviewMail();
     if (uiState.tab !== "logs") renderTab();
   });
 
@@ -853,6 +967,7 @@ function bindEvents() {
   // 刷新 / 启动 Codex / 强制全新指纹
   $("btnRefresh").addEventListener("click", () => {
     if (uiState.tab === "mail") window.MailUI?.refresh();
+    if (uiState.tab === "overview") window.OverviewMail?.refresh();
     fetchSnapshot(false);
   });
   $("btnLaunchCodex").addEventListener("click", openCodexApp);
@@ -875,7 +990,7 @@ function bindEvents() {
   // 快捷作废当前在线号
   $("btnRetireOnlineQuick").addEventListener("click", () => {
     const snap = uiState.snapshot;
-    if (!snap || !snap.activeSlot || snap.activeSlot === "fresh_pending") return;
+    if (!overviewIdentity(snap).key) return;
     const displayEmail = pickDisplayEmail(snap.currentEmail, snap.currentMaskedEmail);
     triggerRetireModal(snap.activeSlot, displayEmail, true);
   });
@@ -954,11 +1069,16 @@ function bindEvents() {
 }
 
 function triggerRetireModal(accountKey, displayEmail, isOnline) {
+  const fromOverview = uiState.tab === "overview";
   const detail = isOnline
     ? `目标账号：【当前在线】${displayEmail} (${accountKey})\n\n确认后将关闭 Codex App，把该账号当前降智指纹直接移入 _retired/ 作废（绝不存回房卡柜），并清空登录态重置为全新空白指纹。\n该号几天后恢复重登时将自动分配全新指纹，其他正常账号完全不受影响。`
     : `目标账号：【已归档】${displayEmail} (${accountKey})\n\n确认后仅将该账号的旧指纹档案移入 _retired/ 作废，【不会关闭当前 Codex App】，也绝不影响其他任何正常账号。\n该号几天后恢复重登时将自动分配全新指纹。`;
 
   openConfirmModal("确认作废该降智账号的旧指纹？", detail, async () => {
+    if (fromOverview && overviewIdentity(uiState.snapshot).key !== accountKey) {
+      showToast("当前账号已变化，请重新确认要作废的指纹。", "err");
+      return;
+    }
     try {
       const msg = await tauriCore.invoke("retire_account_fingerprint", { accountKey });
       showToast(msg);
@@ -973,6 +1093,7 @@ function syncVisibility() {
   clearInterval(pollTimer);
   pollTimer = null;
   document.documentElement.classList.toggle("in-tray", document.hidden);
+  syncOverviewMail();
   if (document.hidden) return;
   pollTimer = setInterval(() => fetchSnapshot(), 5000);
   return fetchSnapshot();

@@ -4,7 +4,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const source = readFileSync(join(__dirname, "../ui/app.js"), "utf8");
+const source = ["card-order.js", "app.js"].map(name => readFileSync(join(__dirname, "../ui", name), "utf8")).join("\n");
 
 function toolbar() {
   const requests = [], messages = [];

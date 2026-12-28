@@ -5,7 +5,7 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 
-const source = ["mail-model.js", "mail-view.js", "mail.js"].map(file => readFileSync(join(__dirname, "../ui", file), "utf8")).join("\n");
+const source = ["card-order.js", "mail-model.js", "mail-view.js", "mail-receive.js", "mail.js", "overview-mail.js"].map(file => readFileSync(join(__dirname, "../ui", file), "utf8")).join("\n");
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const account = {
   id: "owner",
@@ -45,6 +45,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       this.clientWidth = 884;
       this.scrollTop = 0;
       this.dataset = {};
+      this.style = {};
       this.html = "";
       this.open = false;
       this.value = "";
@@ -91,6 +92,8 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       return [];
     }
     querySelector(selector) {
+      if (this.id === "overviewMail" || this.id === "omPicker")
+        return new Element(selector);
       if (selector === '[data-mail="saveMain"]') return dom.get("saveMain");
       if (selector === '[data-mail="saveSchedule"]') return dom.get("saveSchedule");
       if (selector === '[data-mail="create"]') return dom.get("create");
@@ -103,6 +106,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       return false;
     }
     setAttribute() {}
+    focus() {}
     removeAttribute() {}
     showModal() {
       this.open = true;
@@ -115,6 +119,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
   const el = id => dom.get(id);
   const root = new Element("panel-mail");
   dom.set(root.id, root);
+  dom.set("overviewMail", new Element("overviewMail"));
   dom.set("saveMain", new Element("saveMain"));
   dom.set("saveSchedule", new Element("saveSchedule"));
   dom.set("create", new Element("create"));
@@ -205,6 +210,7 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
   };
   return {
     api: page.window.MailUI,
+    appWindow,
     async openInbox(options) {
       await page.window.MailUI.open(options);
       await click("inbox");
@@ -250,6 +256,392 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
     notify: (state, kind) => listeners.forEach(fn => fn({ payload: { accountId: account.id, jobId: "job", state, kind } })),
   };
 }
+
+
+// 同时加载两个页面，注入实际的摘要、分页和收件事件契约。
+function dashboardMail(handlers = {}) {
+  const rows = aliases.map(a => ({
+    ...a, direct: false, receiverId: account.id, receiverEmail: account.email, receiverService: account.service, blockedReason: "",
+  }));
+  const f = fixture({ handle: {
+    dashboardSummary({ email, aliasId, jobId, masked }) {
+      const selected = masked ? null : rows.find(row => aliasId ? row.id === aliasId : row.email === email);
+      const jobs = f.store.jobs;
+      const activeJob = jobs.find(j => j.state === "RUNNING" && j.accountId === selected?.receiverId);
+      const trackedJob = jobs.find(j => j.id === jobId);
+      return structuredClone({
+        counts: { masters: 1, aliases: rows.length }, availability: "ready", readOnly: f.store.readOnly,
+        selected, match: masked ? "masked" : selected ? "matched" : aliasId ? "missing" : "none",
+        activeJob, trackedJob,
+      });
+    },
+    dashboardAddresses: () => ({ availability: "ready", total: 120, items: rows }),
+    ...handlers,
+  } });
+  let target;
+  const host = f.el("overviewMail");
+  const update = (key = "A", options = {}) => f.appWindow.OverviewMail.update({
+    snapshot: { currentEmail: key === "A" ? " FIRST@EXAMPLE.TEST " : key === "B" ? aliases[1].email : "", ...options.snapshot },
+    visible: options.visible ?? true, privacy: options.privacy,
+    identity: { key, changing: !!options.changing }, openMail: value => { target = value; },
+  });
+  const click = (ov, extra) => host.onclick({ target: { closest: () => ({ dataset: { ov, ...extra } }) } });
+  return Object.assign(f, { update, rows, host, ov: click, target: () => target, summary: () => f.el("omSummary").html,
+    notice: () => f.el("omNotice").html, refresh: () => f.appWindow.OverviewMail.refresh() });
+}
+
+test("总览只读摘要匹配完整登录邮箱，守护刷新不重查，手选跨页有效，切号与 A→B→A 清空", async () => {
+  const v = dashboardMail();
+  v.update();
+  await tick();
+  assert.deepEqual(v.calls, [{ action: "dashboardSummary", email: aliases[0].email }]);
+  assert.match(v.summary(), /跟随当前账号.*未读 1 封/s);
+  assert.match(v.summary(), /Duck 隐私地址 → QQ owner@example.test/);
+  v.update();
+  assert.equal(v.calls.length, 1);
+  await v.ov("pick");
+  await tick();
+  await v.ov("select", { id: "alias-b" });
+  assert.match(v.summary(), /手动选择.*second@example.test/s);
+  v.ov("inbox");
+  assert.equal(v.target().aliasId, "alias-b");
+  v.update("A", { visible: false });
+  assert.equal(v.host.html, "");
+  assert.equal(v.listeners.size, 0);
+  v.update();
+  await tick();
+  assert.equal(v.calls.at(-1).aliasId, "alias-b");
+  v.update("", { changing: true });
+  assert.doesNotMatch(v.summary(), /second@example.test/);
+  v.update();
+  await tick();
+  assert.match(v.summary(), /手动选择/);
+  const snapshot = { accountTransition: { id: "new", current: "A", previous: "B" } };
+  v.update("A", { snapshot });
+  await tick();
+  assert.equal(v.calls.at(-1).email, aliases[0].email);
+  v.ov("pick");
+  await tick();
+  await v.ov("select", { id: "alias-b" });
+  v.update("A", { snapshot });
+  assert.match(v.summary(), /手动选择/);
+  v.update("B");
+  await tick();
+  assert.match(v.summary(), /跟随当前账号.*second@example.test/s);
+  v.update("");
+  await tick();
+  assert.deepEqual(v.calls.at(-1), { action: "dashboardSummary" });
+  assert.match(v.summary(), /请选择收件地址/);
+});
+
+test("总览切号丢弃旧摘要，仅补查最后目标，打码清空选择器且不传明文", async () => {
+  let resolve;
+  const v = dashboardMail({ dashboardSummary: request => {
+    if (request.email === aliases[0].email) return new Promise(done => { resolve = done; });
+    return { availability: "ready", counts: { masters: 1, aliases: 2 }, selected: request.masked ? null : v.rows[1] };
+  } });
+  v.update();
+  await tick();
+  for (const key of ["B", "A", "B"]) {
+    v.update(key);
+    await tick();
+  }
+  assert.equal(v.calls.length, 1);
+  resolve({ availability: "ready", selected: v.rows[0] });
+  await tick();
+  assert.equal(v.calls.length, 2);
+  assert.match(v.summary(), /second@example.test/);
+  v.ov("pick");
+  await tick();
+  assert.match(v.el("omItems").html, /当前账号/);
+  v.update("B", { privacy: true });
+  await tick();
+  assert.deepEqual(v.calls.at(-1), { action: "dashboardSummary", masked: true });
+  assert.doesNotMatch(v.summary(), /example.test|未读|开发/);
+  assert.equal(v.el("omPicker").html, "");
+  v.ov("wait");
+  v.ov("receive");
+  v.ov("pick");
+  assert.equal(v.calls.length, 4);
+  v.update("B", { visible: false });
+  assert.equal(v.timers.size, 0);
+});
+
+test("选择器每次读取 50 行，处理中文组词、筛选、深页越界和 Esc，不沿用失效选择", async () => {
+  let total = 120;
+  const v = dashboardMail({ dashboardAddresses: () => ({ availability: "ready", items: v.rows, total }) });
+  v.update();
+  await tick();
+  v.ov("pick");
+  await tick();
+  assert.equal(v.calls.at(-1).limit, 50);
+  assert.equal(v.calls.at(-1).selectedId, "alias-a");
+  const search = v.el("omSearch");
+  search.value = "开";
+  v.host.oninput({ target: search, isComposing: true });
+  await v.flushSearch();
+  assert.equal(v.calls.length, 2);
+  search.value = "开发%";
+  v.host.oncompositionend({ target: search });
+  await v.flushSearch();
+  assert.equal(v.calls.at(-1).query, "开发%");
+  v.ov("kind", { kind: "alias" });
+  await tick();
+  assert.equal(v.calls.at(-1).kind, "alias");
+  v.ov("next");
+  await tick();
+  assert.equal(v.calls.at(-1).offset, 50);
+  total = 1;
+  v.ov("next");
+  await tick();
+  assert.equal(v.calls.at(-1).offset, 0);
+  v.host.onkeydown({ key: "Escape", preventDefault() {} });
+  assert.equal(v.el("omPicker").html, "");
+  v.ov("pick");
+  await tick();
+  await v.ov("select", { id: "removed" });
+  assert.match(v.summary(), /原收件地址已不可用/);
+  v.refresh();
+  await tick();
+  assert.doesNotMatch(v.summary(), /first@example.test/);
+  await v.ov("follow");
+  assert.match(v.summary(), /first@example.test/);
+});
+
+test("从总览定位第二页及窄屏邮件列表，绝不展开正文或更改已读，失效地址不跳到首封", async () => {
+  const rows = Array.from({ length: 78 }, (_, i) => ({ ...aliases[0], id: "a" + i, email: i + "@example.test" }));
+  for (const width of [680, 1080]) {
+    const v = fixture({ data: { aliases: rows } });
+    v.root.clientWidth = width;
+    await v.api.open({ target: { aliasId: "a65" } });
+    assert.deepEqual(v.calls.filter(c => c.action === "messages").map(c => c.aliasId), ["a65"]);
+    assert.equal(v.calls.some(c => ["detail", "receive", "waitForMail", "markRead"].includes(c.action)), false);
+    assert.match(v.body(), /65@example.test/);
+    v.api.close();
+    v.calls.length = 0;
+    await v.api.open({ target: { aliasId: "gone" } });
+    assert.match(v.el("mailTip").html, /目标邮箱已不可用/);
+    assert.deepEqual(v.calls.map(c => c.action), ["snapshot"]);
+    v.api.close();
+    await v.api.open({ target: { accountId: account.id } });
+    assert.match(v.el("mailDialog").html, /管理主邮箱/);
+    v.api.close();
+  }
+});
+
+
+test("等待中切号不重开计时，共用同一主邮箱时能停止原等待，原地址的成功不能计给新地址", async () => {
+  const v = dashboardMail({ waitForMail: ({ requestId, startedAt, aliasId, expectedReceiverId }) => {
+    assert.equal(expectedReceiverId, account.id);
+    const job = { id: "wait-" + requestId, state: "RUNNING", aliasId, accountId: account.id,
+      kind: "RECEIVE", wait: { mode: "IDLE", deadline: startedAt + 60000 } };
+    v.store.jobs = [job];
+    return { jobId: job.id, joined: false };
+  }, cancel({ jobId }) {
+    assert.equal(jobId, v.store.jobs[0].id);
+    v.store.jobs[0].state = "SUCCEEDED";
+    v.store.jobs[0].wait.matched = 2;
+  } });
+  v.update();
+  await tick();
+  await Promise.all([v.ov("wait"), v.ov("wait"), v.ov("receive")]);
+  assert.equal(v.calls.filter(c => ["waitForMail", "receive"].includes(c.action)).length, 1);
+  v.resumeAfter(22000);
+  v.update("B");
+  await tick();
+  assert.match(v.summary(), /原地址等待中.*停止原等待/s);
+  assert.equal(v.el("omClock").textContent, "38 秒");
+  await v.ov("stop");
+  assert.equal(v.calls.filter(c => c.action === "cancel").length, 1);
+  assert.equal(v.notice(), "");
+  assert.doesNotMatch(v.summary(), /原地址等待中/);
+  v.update("B", { visible: false });
+  assert.equal(v.listeners.size + v.timers.size, 0);
+});
+
+test("提交中跨页仍防重，停止先于登记时只取消原请求，不误停已加入的任务", async () => {
+  for (const joined of [true, false]) {
+    let resolve;
+    const v = dashboardMail({
+      waitForMail: () => new Promise(done => { resolve = done; }),
+      cancel: () => { if (!v.store.jobs.length) throw Error("未登记"); },
+    });
+    v.update();
+    await tick();
+    const start = v.ov("wait");
+    v.update("A", { visible: false });
+    await v.api.open({ target: { aliasId: "alias-a" } });
+    assert.equal(v.listeners.size, 1);
+    await v.click("receive");
+    assert.equal(v.calls.some(c => c.action === "receive"), false);
+    const cancel = v.click("stopReceive");
+    await tick();
+    const id = joined ? "wait-other" : "wait-test-request-id";
+    v.store.jobs.push({ id, kind: "RECEIVE", state: "RUNNING", accountId: account.id, aliasId: "alias-a",
+      wait: { mode: "CONNECTING", deadline: Date.now() + 60000 } });
+    resolve({ jobId: id, joined });
+    await Promise.all([start, cancel]);
+    const requests = v.calls.filter(c => c.action === "cancel");
+    assert.equal(requests.length, joined ? 1 : 2);
+    assert.ok(requests.every(c => c.jobId === "wait-test-request-id"));
+    v.api.close();
+    assert.equal(v.listeners.size, 0);
+    assert.equal(v.appWindow.MailReceive.pending.size, 0);
+  }
+});
+
+test("手动收件回执按当前地址统计，终态回放不重复，打码可停止且不显示原地址", async () => {
+  const v = dashboardMail({ receive: request => {
+    assert.equal(request.expectedReceiverId, account.id);
+    v.store.jobs = [{ id: "job", aliasId: request.aliasId, accountId: account.id, kind: "RECEIVE",
+      state: "SUCCEEDED", counts: { "alias-a": 2, "alias-b": 10 } }];
+    return { jobId: "job", joined: false };
+  }, cancel: () => { v.store.jobs[0].state = "CANCELLED"; } });
+  v.update();
+  await tick();
+  await v.ov("receive");
+  assert.match(v.notice(), /此地址新增 2 封/);
+  assert.ok([...v.timers.values()].some(t => t.ms === 5000));
+  v.ov("dismiss");
+  v.notify("SUCCEEDED", "RECEIVE");
+  await v.flushSearch();
+  await tick();
+  assert.equal(v.notice(), "");
+  assert.equal(v.calls.filter(c => c.action === "jobDetail").length, 1);
+  v.store.jobs = [{ id: "wait-id", state: "RUNNING", accountId: account.id, aliasId: "alias-a",
+    kind: "RECEIVE", wait: { deadline: Date.now() + 30000 } }];
+  v.refresh();
+  await tick();
+  v.update("A", { privacy: true });
+  await tick();
+  assert.deepEqual(v.calls.at(-1), { action: "dashboardSummary", masked: true, jobId: "wait-id" });
+  assert.match(v.summary(), /停止等待/);
+  assert.doesNotMatch(v.summary(), /example\.test|未读/);
+  v.update("A", { privacy: true, visible: false });
+  assert.equal(v.timers.size, 0);
+  v.update("A", { privacy: true });
+  await tick();
+  assert.deepEqual(v.calls.at(-1), { action: "dashboardSummary", masked: true, jobId: "wait-id" });
+  assert.match(v.summary(), /停止等待/);
+  await v.ov("stop");
+  assert.equal(v.calls.filter(c => c.action === "cancel").at(-1).jobId, "wait-id");
+  assert.doesNotMatch(v.summary() + v.notice(), /example\.test|停止等待/);
+});
+
+test("慢搜索期间禁止点击旧行，换址后的迟到错误不覆盖新地址，转组竞态只提示重新点击", async () => {
+  let reject;
+  const v = dashboardMail({ receive: () => new Promise((_, fail) => { reject = fail; }) });
+  v.update();
+  await tick();
+  const start = v.ov("receive");
+  v.ov("pick");
+  await tick();
+  v.host.oninput({ target: v.el("omSearch") });
+  await v.ov("select", { id: "alias-b" });
+  assert.match(v.summary(), /first@example.test/);
+  await v.flushSearch();
+  await v.ov("select", { id: "alias-b" });
+  reject(Error("包含原地址 first@example.test 的迟到错误"));
+  await start;
+  assert.match(v.summary(), /second@example.test/);
+  assert.equal(v.notice(), "");
+  const retry = v.ov("receive");
+  reject(Error("收件主邮箱已更改，请刷新后重试"));
+  await retry;
+  assert.match(v.notice(), /收件主邮箱已更改/);
+  assert.equal(v.calls.filter(c => c.action === "receive").length, 2);
+});
+
+test("只读、未授权、未配置、库暂不可用都不发起收件，配置入口使用后端指定的主邮箱", async () => {
+  const v = dashboardMail();
+  v.rows[0].blockedReason = "请先验证授权";
+  v.rows[0].manageId = "receiving-host";
+  v.update();
+  await tick();
+  v.ov("configure");
+  assert.equal(v.target().accountId, "receiving-host");
+  v.ov("wait");
+  v.store.readOnly = true;
+  v.rows[0].blockedReason = "";
+  v.refresh();
+  await tick();
+  v.ov("receive");
+  assert.match(v.summary(), /当前窗口只读/);
+  assert.equal(v.calls.length, 2);
+  for (const availability of ["empty", "unavailable", "busy"]) {
+    const other = dashboardMail({ dashboardSummary: () => ({ availability, counts: { masters: 0, aliases: 0 } }) });
+    other.update();
+    await tick();
+    if (availability === "empty") assert.match(other.summary(), /尚未添加主邮箱/);
+    else assert.doesNotMatch(other.summary(), /主邮箱 <b>0/);
+    other.ov("receive");
+    other.ov("wait");
+    assert.equal(other.calls.length, 1);
+    other.update("A", { visible: false });
+    assert.equal(other.timers.size, 0);
+  }
+});
+
+
+test("任务进度乱序只改当前文本，通知丢失后仅查询本机，等待届满不重启", async () => {
+  const v = dashboardMail();
+  const job = { id: "job", state: "RUNNING", accountId: account.id, aliasId: "alias-a",
+    kind: "RECEIVE", progress: { checked: 5 } };
+  v.store.jobs = [job];
+  v.update();
+  await tick();
+  for (const checked of [7, 3, 7]) {
+    v.listeners.forEach(fn => fn({ payload: { kind: "RECEIVE_PROGRESS", jobId: "job",
+      accountId: account.id, sequence: checked, progress: { checked } } }));
+  }
+  assert.equal(v.el("omProgress").textContent, "已检查 7 封");
+  assert.equal(v.calls.length, 1);
+  assert.ok([...v.timers.values()].some(t => t.ms === 10000));
+  job.state = "PARTIAL";
+  job.summary = "网络中断，已保留进度";
+  v.advance(10001);
+  await tick();
+  assert.match(v.notice(), /部分邮件已收取.*网络中断/);
+  v.ov("dismiss");
+  v.store.jobs = [{ ...job, id: "waiting", state: "RUNNING", wait: { deadline: Date.now() + 60000 } }];
+  v.refresh();
+  await tick();
+  v.store.jobs[0].state = "TIMED_OUT";
+  v.advance(60000);
+  await tick();
+  assert.match(v.notice(), /已等满 60 秒/);
+  assert.ok(v.calls.every(c => c.action === "dashboardSummary"));
+  v.update("A", { visible: false });
+  assert.equal(v.timers.size, 0);
+});
+
+test("两个实际收件方独立执行，账号重复通知和旧切换序号均不清除临时选择", async () => {
+  const v = dashboardMail({ receive: q => {
+    assert.equal(q.expectedReceiverId, "other");
+    return { jobId: "new", joined: false };
+  } });
+  v.store.jobs = [{ id: "old", state: "RUNNING", accountId: account.id, aliasId: "alias-a",
+    kind: "RECEIVE", wait: { deadline: Date.now() + 60000 } }];
+  v.rows[1].receiverId = "other";
+  const switchToB = id => v.update("B", { snapshot: { accountTransition: { current: "B", previous: "A", id } } });
+  v.update();
+  await tick();
+  switchToB("session:5");
+  await tick();
+  await v.ov("receive");
+  assert.equal(v.calls.filter(c => c.action === "receive").length, 1);
+  assert.equal(v.calls.some(c => c.action === "cancel"), false);
+  v.ov("pick");
+  await tick();
+  await v.ov("select", { id: "alias-a" });
+  assert.match(v.summary(), /手动选择.*停止等待/s);
+  const length = v.calls.length;
+  switchToB("session:5");
+  switchToB("session:3");
+  await tick();
+  assert.equal(v.calls.length, length);
+  assert.match(v.summary(), /手动选择/);
+});
 
 test("每次进入默认先显示主邮箱，只查本机快照；查看地址后按主邮箱筛选", async () => {
   const view = fixture({ data: {
@@ -2065,7 +2457,7 @@ function routePreview({ sourceId, targetId }) {
   return { sourceId, previousId: "n163", targetId, count: 1, previousCount: 4, targetCount: 1, token: "token-" + targetId, blocked: "" };
 }
 
-const masterCards = view => view.body().split('<article class="paper master">').slice(1);
+const masterCards = view => view.body().split(/<article class="paper master"[^>]*>/).slice(1);
 function routeScenario() {
   let id = 40;
   const view = routingFixture({
@@ -2091,6 +2483,48 @@ function routeScenario() {
   });
   return view;
 }
+
+test("同名主邮箱按 ID 排序，只移动当前页的一个节点，恢复隐藏位置并追加新邮箱", async () => {
+  const removed = { ...account, id: "hidden", createdAt: 2, deletedAt: 100 };
+  const accounts = [{ ...netease, createdAt: 1 }, { ...sameNameCloud, createdAt: 3 },
+    { ...account, id: "last", createdAt: 4 }, removed];
+  const view = fixture({ data: { accounts, aliases: [ownAddress, cloudDirect] } });
+  let drag;
+  view.appWindow.CardDrag = { attach(list, callbacks) {
+    drag = callbacks;
+    return { cancel() {}, destroy() { drag = null; } };
+  } };
+  const writes = [];
+  const order = new view.appWindow.CardOrder("mail_master", () => null, (key, value) => writes.push([key, value]));
+  await view.api.open({ masterOrder: order });
+  const before = view.calls.length;
+  assert.deepEqual([...drag.getIds()], [netease.id, sameNameCloud.id, "last"]);
+  assert.deepEqual([...order.ids], [netease.id, "hidden", sameNameCloud.id, "last"]);
+  const list = view.el("mailMasterList");
+  list.children = drag.getIds().map(sortId => ({ dataset: { sortId } }));
+  const [first, second, last] = list.children;
+  list.moveBefore = (node, target) => {
+    assert.equal(node, last);
+    assert.equal(target, first);
+    list.children = [last, first, second];
+  };
+  drag.commit("last", netease.id);
+  assert.deepEqual([...drag.getIds()], ["last", netease.id, sameNameCloud.id]);
+  assert.equal(view.calls.length, before);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0][0], "cg_mail_master_order_v1");
+  assert.deepEqual(JSON.parse(writes[0][1]).ids, ["last", "hidden", netease.id, sameNameCloud.id]);
+  view.api.close();
+  assert.equal(drag, null);
+  assert.equal(order.items, null);
+  removed.deletedAt = 0;
+  accounts.push({ ...account, id: "new", createdAt: 5 });
+  const saved = new view.appWindow.CardOrder("mail_master", () => writes[0][1], () => assert.fail("打开不应写偏好"));
+  await view.api.open({ masterOrder: saved, masterView: "list" });
+  assert.deepEqual([...drag.getIds()], ["last", "hidden", netease.id, sameNameCloud.id, "new"]);
+  assert.deepEqual(accounts.map(m => m.id), [netease.id, sameNameCloud.id, "last", "hidden", "new"]);
+  view.api.close();
+});
 
 test("主邮箱搜索覆盖所有页的名称、类型、登记和实际收件地址，清空后返回首页且不触发收件", async () => {
   const qq = Array.from({ length: 51 }, (_, i) => ({
@@ -2523,7 +2957,7 @@ test("组内地址全被移除后仍能转回，当前任务不被旧的已替�
   view.store.aliases.find(a => a.id === "child").deletedAt = 1;
   view.store.rearchiveTasks = [routeTask, { ...routeTask, id: 13, state: "SUPERSEDED", targetId: "owner" }];
   await view.api.open();
-  const cards = view.body().split('<article class="paper master">').slice(1);
+  const cards = masterCards(view);
   assert.match(cards[2], /0 个 iCloud 隐私地址.*更改收件/s);
   assert.match(cards[1], /iCloud.*registered@163.com.*正在整理历史邮件/s);
   assert.doesNotMatch(cards[2], /正在整理历史邮件/);
@@ -2558,7 +2992,7 @@ test("代收方只展示未完成的历史整理，任务记录保留全量结�
   const view = routingFixture({ receiveRouteStatus: () => routeTask });
   view.store.rearchiveTasks = [routeTask, { ...routeTask, id: 15, sourceId: "owner", state: "DONE" }];
   await view.api.open();
-  const cards = view.body().split('<article class="paper master">').slice(1);
+  const cards = masterCards(view);
   assert.match(cards[1], /registered@163.com.*正在整理历史邮件.*routeLog:14/s);
   assert.doesNotMatch(view.body(), /历史邮件已整理|刷新进度|route-notice/);
   await view.click("jobs");
@@ -2685,6 +3119,28 @@ test("只读窗口不可更改关系或恢复任务，邮件详情显示合并�
   assert.match(view.body(), /实际收件来源.*original@icloud\.com.*studio@163\.com.*当前地址/s);
   view.api.context({ privacy: true });
   assert.doesNotMatch(view.body(), /direct@|original@|studio@|实际收件来源/);
+  view.api.close();
+});
+
+test("主邮箱拖动时保留同高度的收件进度更新，内容换行改变卡片高度才取消", async () => {
+  const view = masterFixture();
+  const job = { id: "in-progress", kind: "RECEIVE", state: "RUNNING", accountId: "cloud" };
+  view.store.jobs.push(job);
+  const drag = { active: true, cancel() { this.active = false; }, destroy() {} };
+  view.appWindow.CardDrag = { attach: () => drag };
+  await view.api.open({ masterOrder: new view.appWindow.CardOrder("mail_master", () => null, () => assert.fail()) });
+  const text = view.el("mailProgress-cloud");
+  const card = { get offsetHeight() { return text.textContent?.includes("200") ? 320 : 300; } };
+  text.closest = () => card;
+  const send = checked => view.listeners.forEach(fn => fn({ payload: {
+    kind: "RECEIVE_PROGRESS", jobId: job.id, accountId: job.accountId, progress: { checked, added: 0 },
+  } }));
+  send(10);
+  assert.match(text.textContent, /已检查 10 封/);
+  assert.equal(drag.active, true);
+  send(200);
+  assert.match(text.textContent, /已检查 200 封/);
+  assert.equal(drag.active, false);
   view.api.close();
 });
 

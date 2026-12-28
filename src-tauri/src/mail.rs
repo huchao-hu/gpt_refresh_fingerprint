@@ -19,6 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 pub(super) struct Runtime {
     slot: Mutex<Option<Arc<Mailbox>>>,
     paused: AtomicBool,
+    open_failed: AtomicBool,
     cold_writer: Mutex<Option<File>>,
 }
 fn directory(app: &AppHandle) -> PathBuf {
@@ -51,6 +52,45 @@ impl Runtime {
     #[cfg(test)]
     pub(super) fn set_test_mailbox(&self, mailbox: Arc<Mailbox>) {
         *self.slot.lock().unwrap() = Some(mailbox);
+    }
+
+    /// 总览不会调用首次初始化、升级或任务恢复。主实例等已有库被调度器打开，
+    /// 只读窗口则只允许用 SQLITE_OPEN_READ_ONLY 访问已有库。
+    fn dashboard_source(
+        &self,
+        dir: &Path,
+        primary: bool,
+        check_location: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Arc<Mailbox>, &'static str> {
+        let mut slot = self.slot.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => "busy",
+            TryLockError::Poisoned(_) => "unavailable",
+        })?;
+        self.ensure_available().map_err(|_| "busy")?;
+        if let Some(mail) = &*slot {
+            if !primary && !mail.read_only() {
+                return Err("busy");
+            }
+            return Ok(Arc::clone(mail));
+        }
+        check_location().map_err(|_| "unavailable")?;
+        if !dir
+            .join("mail.sqlite3")
+            .try_exists()
+            .map_err(|_| "unavailable")?
+        {
+            return Err("empty");
+        }
+        if primary {
+            return Err(if self.open_failed.load(Ordering::SeqCst) {
+                "unavailable"
+            } else {
+                "busy"
+            });
+        }
+        let mail = Mailbox::open(dir, false, |_| {}).map_err(|_| "unavailable")?;
+        *slot = Some(Arc::clone(&mail));
+        Ok(mail)
     }
 
     fn get(&self, app: &AppHandle, primary: bool) -> Result<Arc<Mailbox>, String> {
@@ -147,20 +187,19 @@ pub(super) fn start(app: &AppHandle, state: Arc<AppRuntimeState>) {
         .spawn(move || {
             let path = directory(&app).join("mail.sqlite3");
             let mut writer = None;
-            let mut open_failed = false;
             while !state.shutdown_flag.load(Ordering::SeqCst) {
                 if !state.singleton_conflict.load(Ordering::SeqCst)
                     && !state.mail.paused.load(Ordering::SeqCst)
                 {
                     if writer.is_none() && path.is_file() {
                         // 升级失败时不在每个调度周期重跑迁移。用户打开邮箱重试成功后复用新实例。
-                        let opened = if open_failed {
+                        let opened = if state.mail.open_failed.load(Ordering::SeqCst) {
                             state.mail.slot.lock().ok().and_then(|slot| slot.clone())
                         } else {
                             match state.mail.get(&app, true) {
                                 Ok(mail) => Some(mail),
                                 Err(_) => {
-                                    open_failed = true;
+                                    state.mail.open_failed.store(true, Ordering::SeqCst);
                                     None
                                 }
                             }
@@ -264,10 +303,28 @@ pub(super) async fn mail_command(
     }
     let runtime = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
+        let primary = !runtime.singleton_conflict.load(Ordering::SeqCst);
+        if matches!(
+            request["action"].as_str(),
+            Some("dashboardSummary" | "dashboardAddresses")
+        ) {
+            if runtime.storage.busy() {
+                return Ok(Mailbox::dashboard_status("busy", !primary));
+            }
+            return match runtime
+                .mail
+                .dashboard_source(&runtime.storage.paths.mail, primary, || {
+                    runtime.storage.check_location()
+                }) {
+                Ok(mail) => mail
+                    .handle(request, &Dialogs(window))
+                    .map_err(|e| e.to_string()),
+                Err(status) => Ok(Mailbox::dashboard_status(status, !primary)),
+            };
+        }
         if runtime.storage.busy() {
             return Err("正在切换应用数据位置，请稍后重试".into());
         }
-        let primary = !runtime.singleton_conflict.load(Ordering::SeqCst);
         let mail = runtime.mail.get(window.app_handle(), primary)?;
         mail.handle(request, &Dialogs(window))
             .map_err(|e| e.to_string())
@@ -279,6 +336,47 @@ pub(super) async fn mail_command(
 #[cfg(test)]
 mod tests {
     use super::{Mailbox, Runtime};
+
+    #[test]
+    fn dashboard_never_creates_or_upgrades_a_mailbox_or_waits_for_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::default();
+        let source = |primary| runtime.dashboard_source(dir.path(), primary, || Ok(()));
+        for primary in [true, false] {
+            assert_eq!(source(primary).err(), Some("empty"));
+        }
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+        {
+            let _opening = runtime.slot.lock().unwrap();
+            assert_eq!(source(true).err(), Some("busy"));
+        }
+        let writer = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        assert_eq!(source(true).err(), Some("busy"));
+        assert!(source(false).unwrap().read_only());
+        runtime.set_test_mailbox(writer);
+        assert!(!source(true).unwrap().read_only());
+        runtime.paused.store(true, super::Ordering::SeqCst);
+        assert_eq!(source(true).err(), Some("busy"));
+    }
+
+    #[test]
+    fn dashboard_leaves_a_legacy_database_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_file = dir.path().join("mail.sqlite3");
+        let db = rusqlite::Connection::open(&db_file).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
+        drop(db);
+        let before = std::fs::read(&db_file).unwrap();
+        let runtime = Runtime::default();
+        let source = |primary| runtime.dashboard_source(dir.path(), primary, || Ok(()));
+        assert_eq!(source(true).err(), Some("busy"));
+        assert_eq!(source(false).err(), Some("unavailable"));
+        runtime.open_failed.store(true, super::Ordering::SeqCst);
+        assert_eq!(source(true).err(), Some("unavailable"));
+        assert!(runtime.slot.lock().unwrap().is_none());
+        assert_eq!(std::fs::read(&db_file).unwrap(), before);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn cleanup_pins_cold_or_open_database_and_rejects_a_busy_or_read_only_slot() {

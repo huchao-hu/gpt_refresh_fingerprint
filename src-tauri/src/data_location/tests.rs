@@ -97,6 +97,7 @@ fn run(s: &Storage, pv: Preview, f: impl FnMut(&str, u64, u64)) -> R<()> {
         values: json!({"cg_privacy":"1"}),
         background: bg,
         watcher: false,
+        account_transition: None,
     };
     job.perform(f)
 }
@@ -115,6 +116,63 @@ fn finish_web(s: &Storage) {
         fs::remove_file(s.paths.settings.join(f)).unwrap();
     }
 }
+#[test]
+fn card_order_preferences_survive_migration_and_only_unseen_switches_are_forwarded() {
+    let event = AccountTransition {
+        id: "0123456789abcdef0123456789abcdef:7".into(),
+        previous: "acct_previous".into(),
+        current: "acct_current".into(),
+    };
+    let mut preferences = json!({
+        "cg_accounts_order_v1": r#"{"ids":["acct_previous","acct_current"]}"#,
+        "cg_retired_order_v1": r#"["archive_A","archive_B"]"#,
+        "cg_mail_master_order_v1": r#"["mail_B","mail_A"]"#,
+    });
+    prefs::check_values(&preferences).unwrap();
+    assert!(prefs::check_values(&json!({"cg_accounts_order_v1": ["a"]})).is_err());
+    assert!(prefs::check_values(&json!({"cg_unrecognized":"value"})).is_err());
+    assert!(prefs::decode_transition(json!({"id":"incomplete"})).is_none());
+    for rollback in [false, true] {
+        let f = fixture();
+        let s = f.open();
+        f.init();
+        let mail = crate::mail::Runtime::default();
+        mail.drain(Duration::from_secs(1), &s.stop).unwrap();
+        Job {
+            storage: &s,
+            mail: &mail,
+            preview: preview(&s, f.pick(), false),
+            values: preferences.clone(),
+            background: Value::Null,
+            watcher: true,
+            account_transition: Some(event.clone()),
+        }
+        .perform(|_, _, _| {})
+        .unwrap();
+        drop(s);
+        if rollback {
+            fs::remove_file(f.pick().join("logs/fingerprint_guard.log.old")).unwrap();
+        }
+        let activated = f.open();
+        if rollback {
+            assert!(activated.root().is_none());
+        } else {
+            assert_eq!(activated.take_account_transition(), Some(event.clone()));
+            assert_eq!(
+                load::<Value>(&activated.paths.settings.join(PREFS)).unwrap(),
+                preferences
+            );
+        }
+        assert!(activated.take_account_transition().is_none());
+        drop(activated);
+        assert!(f.open().take_account_transition().is_none());
+    }
+    preferences["cg_accounts_order_v1"] = Value::String(
+        json!({"ids":["acct_current","acct_previous"],"transition":event.id}).to_string(),
+    );
+    assert!(prefs::pending_transition(&preferences, &event).is_none());
+}
+
 #[test]
 fn full_roundtrip_keeps_external_files_and_only_cleans_after_restart() {
     let f = fixture();
@@ -325,6 +383,7 @@ fn live_cleanup_accepts_only_append_and_newer_badge_times_after_restart() {
         values: prefs(100),
         background: Value::Null,
         watcher: false,
+        account_transition: None,
     }
     .perform(|_, _, _| {})
     .unwrap();

@@ -1,0 +1,177 @@
+/* 首页邮箱栏随可用宽度换行，地址和操作始终可见。 */
+#omSummary {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 16px 22px;
+}
+.om-card button {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-info);
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.om-card button:hover:not(:disabled) { color: white; }
+.om-card button:disabled { cursor: default; opacity: .55; }
+.om-card button:focus-visible, .om-toolbar label:focus-within {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+.om-card .glyph { width: 15px; height: 15px; }
+.om-nav, .om-line, .om-actions, .om-counts, .om-icon, .om-change span,
+.om-message, .om-toolbar, .om-toolbar label, .om-filters, .om-pages, .om-item-title {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.om-nav {
+  border-right: 1px solid var(--border-strong);
+  padding: 8px 22px 8px 0;
+  gap: 12px;
+}
+.om-icon {
+  width: 39px;
+  height: 39px;
+  border-radius: 11px;
+  justify-content: center;
+  background: #0ea5e917;
+  color: #7dd3fc;
+  border: 1px solid #38bdf83b;
+}
+.om-icon .glyph { width: 21px; height: 21px; }
+.om-card .om-title { color: var(--text-primary); font-size: 15px; }
+.om-counts { margin-top: 5px; gap: 5px; }
+.om-counts span { margin-left: 8px; }
+.om-counts b { color: var(--text-primary); font-size: 14px; }
+.om-target { min-width: 0; }
+.om-line, .om-toolbar, .om-item-title { flex-wrap: wrap; gap: 4px 9px; }
+.om-mode, .om-unread {
+  background: var(--success-soft);
+  color: var(--success-text);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.om-manual, .om-unread { background: var(--ct-ring); color: var(--text-info); }
+.om-unread { margin-left: auto; }
+.om-card .om-change {
+  justify-content: space-between;
+  width: 100%;
+  text-align: left;
+  min-height: 37px;
+  background: #0f172a82;
+  border-radius: var(--radius-sm);
+  padding: 7px 11px;
+  margin: 6px 0;
+  border: 1px solid var(--border-strong);
+}
+.om-change strong { color: var(--text-primary); font-size: 14px; overflow-wrap: anywhere; }
+.om-change span { flex: none; gap: 5px; }
+.om-change .glyph { transform: rotate(90deg); }
+.om-change[aria-expanded="true"] .glyph { transform: rotate(-90deg); }
+.om-change[aria-expanded="true"], .om-card .om-change:hover:enabled { border-color: var(--ct-primary); }
+.om-route { font-size: 12px; overflow-wrap: anywhere; }
+.om-card .om-btn {
+  min-height: 36px;
+  padding: 7px 13px;
+  gap: 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid #416e95;
+  background: #233955;
+  box-shadow: var(--ct-shadow);
+}
+.om-card .om-btn:hover:enabled { filter: brightness(1.12); }
+.om-card .om-primary { color: white; background: var(--ct-gradient); border-color: #60cff999; }
+.om-card .om-stop { color: #fecaca; border-color: var(--danger-border); background: var(--danger-soft); }
+.om-running { min-width: 125px; }
+.om-running > div { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+#omClock { color: #7dd3fc; font-variant-numeric: tabular-nums; }
+.om-track { margin-top: 6px; background: var(--ct-control); border-radius: 6px; }
+#omBar { height: 4px; background: #38bdf8; border-radius: inherit; }
+.om-message {
+  margin-top: 12px;
+  border: 1px solid var(--success-border);
+  background: var(--success-soft);
+  color: var(--success-text);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+}
+.om-message span { flex: 1; }
+.om-message button { color: inherit; padding: 3px; }
+.om-error { color: #fecaca; background: var(--danger-soft); border-color: var(--danger-border); }
+#omPicker { border-top: 1px solid var(--border-strong); padding-top: 14px; margin-top: 16px; }
+.om-toolbar label {
+  flex: 1 1 190px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  background: #0f172a82;
+  max-width: 440px;
+}
+#omSearch {
+  outline: none;
+  min-width: 0;
+  width: 100%;
+  padding: 8px 0;
+  border: 0;
+  color: var(--text-primary);
+  font: inherit;
+  background: none;
+  user-select: text;
+}
+#omSearch::placeholder { color: var(--text-secondary); }
+.om-toolbar > button { margin-left: auto; padding: 6px; }
+.om-filters { gap: 3px; padding: 3px; border-radius: 8px; background: #0f172a82; }
+.om-filters button, .om-pages button { border-radius: 6px; padding: 5px 9px; color: var(--text-placeholder); }
+.om-filters button[aria-pressed="true"], .om-pages button:hover:enabled { color: white; background: var(--ct-control); }
+.om-items {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  max-height: clamp(180px, 34vh, 390px);
+  padding: 4px;
+  margin: 9px -4px;
+  gap: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.om-items > button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  font-weight: 400;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: #0f172a60;
+  color: var(--text-placeholder);
+}
+.om-items strong { color: var(--text-primary); font-size: 13px; }
+.om-items b { color: #93c5fd; }
+.om-items small { color: #fed7aa; font-size: 11px; }
+.om-items button:hover, .om-items button[aria-pressed="true"] {
+  border-color: var(--ct-primary);
+  background: var(--ct-ring);
+}
+#omTotal { flex: 1; }
+@container (max-width: 975px) {
+  #omSummary { grid-template-columns: minmax(0, 1fr) auto; gap: 12px 16px; }
+  .om-nav { grid-column: 1 / -1; border-right: 0; border-bottom: 1px solid var(--border-subtle); padding: 0 0 10px; }
+  .om-nav > div { display: flex; flex: auto; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+  .om-counts { margin-top: 0; }
+  .om-icon { height: 32px; width: 32px; }
+}
+@container (max-width: 685px) {
+  #omSummary, .om-items { grid-template-columns: minmax(0, 1fr); }
+  .om-actions { flex-wrap: wrap; }
+  .om-actions > * { flex: 1 1 auto; }
+}

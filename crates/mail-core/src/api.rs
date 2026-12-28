@@ -99,6 +99,8 @@ enum AuthOperation {
     rename_all_fields = "camelCase"
 )]
 enum Command {
+    DashboardSummary(crate::dashboard::Summary),
+    DashboardAddresses(crate::dashboard::Addresses),
     Snapshot {
         #[serde(default)]
         summary_only: bool,
@@ -205,11 +207,13 @@ enum Command {
     Receive {
         alias_id: String,
         request_id: String,
+        expected_receiver_id: Option<String>,
     },
     WaitForMail {
         alias_id: String,
         request_id: String,
         started_at: i64,
+        expected_receiver_id: Option<String>,
     },
     Cancel {
         job_id: String,
@@ -266,6 +270,8 @@ impl Mailbox {
             && !matches!(
                 cmd,
                 Snapshot { .. }
+                    | DashboardSummary(_)
+                    | DashboardAddresses(_)
                     | PreviewReceiveRoute { .. }
                     | ReceiveRouteStatus { .. }
                     | UnreadCounts { .. }
@@ -280,6 +286,8 @@ impl Mailbox {
             return Err("当前窗口只读，请在主窗口操作".into());
         }
         match cmd {
+            DashboardSummary(request) => self.dashboard_summary(request),
+            DashboardAddresses(request) => self.dashboard_addresses(request),
             PreviewReceiveRoute {
                 source_id,
                 target_id,
@@ -302,7 +310,9 @@ impl Mailbox {
                 let mut snapshot = self.read(|db| {
                     storage::snapshot(db, self.read_only, summary_only, known_aliases)
                 })?;
-                self.attach_progress(&mut snapshot);
+                if let Some(rows) = snapshot["jobs"].as_array_mut() {
+                    self.attach_progress(rows);
+                }
                 Ok(snapshot)
             }
             UnreadCounts { alias_ids } => self.read(|db| storage::unread_counts(db, &alias_ids)),
@@ -408,17 +418,24 @@ impl Mailbox {
             Receive {
                 alias_id,
                 request_id,
-            } => self.submit(jobs::Work::Receive { alias_id }, request_id),
+                expected_receiver_id,
+            } => self.submit(
+                jobs::Work::Receive { alias_id },
+                request_id,
+                expected_receiver_id.as_deref(),
+            ),
             WaitForMail {
                 alias_id,
                 request_id,
                 started_at,
+                expected_receiver_id,
             } => self.submit(
                 jobs::Work::Wait {
                     alias_id,
                     started_at,
                 },
                 request_id,
+                expected_receiver_id.as_deref(),
             ),
             Create {
                 account_id,
@@ -432,6 +449,7 @@ impl Mailbox {
                     count,
                 },
                 request_id,
+                None,
             ),
             Cancel { job_id } => self.cancel(&job_id),
             SchedulePreview { cron, zone } => schedule::preview(&cron, &zone),

@@ -289,10 +289,10 @@ fn run_checked() -> Result<(), String> {
         }
     }
     let paths = defaults.with_data_root(storage.root());
-    let engine = Arc::new(FingerprintGuardEngine::new(
-        paths.clone(),
-        WindowsProcessController,
-    ));
+    let engine = Arc::new(
+        FingerprintGuardEngine::new(paths.clone(), WindowsProcessController)
+            .with_account_transition(storage.take_account_transition()),
+    );
 
     let initial_enabled = !storage.recovery && !conflict && storage.watcher;
     if storage.recovery || conflict {

@@ -12,6 +12,9 @@ const copy = value => JSON.parse(JSON.stringify(value));
 const values = {
   cg_privacy: "1", cg_view_mode: "list", cg_retired_view_mode: "grid", cg_mail_master_view_mode: "list",
   cg_accounts_page_size: "50", cg_retired_page_size: "100", cg_mail_master_page_size: "100",
+  cg_accounts_order_v1: JSON.stringify({ ids: ["B", "A"], transition: "test:1" }),
+  cg_retired_order_v1: JSON.stringify({ ids: ["folder-2", "folder-1"] }),
+  cg_mail_master_order_v1: JSON.stringify({ ids: ["m2", "m1"] }),
   cg_plan_interval_minutes: "12",
   cg_plan_badges_v1: JSON.stringify([["A", "PLUS", 1700000000]]),
   "aegis.update": JSON.stringify({ auto: true, skip: "2.0.1", remind: false }),
@@ -133,6 +136,7 @@ function fixture({ boot = {}, commands = {}, saved = values, background, scripts
     window, document, localStorage, indexedDB, Blob, URL, Uint8Array, performance, crypto: { randomUUID }, Option: class {},
     setTimeout, clearTimeout, setInterval() {}, clearInterval() {}, requestAnimationFrame: queueMicrotask,
   });
+  if (scripts.includes("app")) vm.runInContext(source("card-order.js"), ctx, { filename: "card-order.js" });
   for (const name of scripts) vm.runInContext(source(name + ".js"), ctx, { filename: name + ".js" });
   const names = () => calls.map(call => call.name);
   const button = text => {
@@ -302,6 +306,51 @@ test("统一布局不读旧版存储，多个面板并发保存按顺序合并�
   assert.equal(f.calls.at(-1).args.background, null);
   assert(!f.names().includes("storage_image_write"));
   assert.equal(f.indexedDB.reads, 0);
+});
+
+test("迁移冻结期间切号不影响导出内容，取消迁移仅保存最新顺序，随后允许手动重排", async () => {
+  const f = fixture({ boot: { unified: true, preferences: values }, scripts: ["preferences", "app"] });
+  f.ctx.showToast = () => assert.fail("冻结时不应误报保存错误");
+  await f.document.DOMContentLoaded();
+  const order = vm.runInContext("cardPages.accounts.order", f.ctx);
+  const rows = current => ["A", "B", "C"].map(accountKey => ({ accountKey, isOnline: accountKey === current }));
+  f.store.freeze(true);
+  order.update(rows("C"), { previous: "B", current: "C", id: "test:2" });
+  order.update(rows("A"), { previous: "C", current: "A", id: "test:3" });
+  await f.store.flush();
+  assert.deepEqual(copy(f.store.snapshot()), values);
+  assert.equal(f.names().includes("storage_preferences"), false);
+  f.store.freeze(false);
+  await f.store.flush();
+  assert.equal(f.names().filter(n => n === "storage_preferences").length, 1);
+  const saved = () => JSON.parse(f.store.getItem("cg_accounts_order_v1"));
+  assert.deepEqual(saved(), { ids: ["A", "C", "B"], transition: "test:3" });
+  assert.ok(order.move(order.ids, "C", "B"));
+  await f.store.flush();
+  assert.deepEqual(saved(), { ids: ["A", "B", "C"], transition: "test:3" });
+});
+
+test("排序提交失败或只读只影响持久化，后续拖动可重试且不覆盖其他两个页面", async () => {
+  for (const readonly of [true, false]) {
+    const f = fixture({ boot: { unified: true, readonly, preferences: values }, scripts: ["preferences", "app"],
+      commands: { storage_preferences() { throw "无法写入"; } } });
+    const warnings = [];
+    f.ctx.showToast = msg => warnings.push(msg);
+    await f.document.DOMContentLoaded();
+    const order = f.ctx.mailContext().masterOrder;
+    order.update(["m1", "m2", "m3"].map(id => ({ id })));
+    assert.ok(order.move(order.ids, "m1", "m2"));
+    await tick();
+    assert.deepEqual([...order.ids], ["m1", "m2", "m3"]);
+    assert.match(warnings.at(-1), readonly ? /只读/ : /未保存/);
+    assert.deepEqual(copy(f.store.snapshot()), values);
+    f.handlers.storage_preferences = () => {};
+    assert.ok(order.move(order.ids, "m3", "m1"));
+    await f.store.flush();
+    assert.equal(f.names().filter(n => n === "storage_preferences").length, readonly ? 0 : 2);
+    const latest = JSON.stringify({ ids: ["m3", "m1", "m2"] });
+    assert.deepEqual(copy(f.store.snapshot()), readonly ? values : { ...values, cg_mail_master_order_v1: latest });
+  }
 });
 
 test("统一位置读入多图后只改元数据，退出请求等待当前保存完成", async () => {

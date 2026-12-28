@@ -272,7 +272,7 @@ fn import_limits() {
     assert!(import::prepare(&vec![b' '; MAX_PACKAGE as usize + 1]).is_err());
 }
 
-fn seed(db: &Connection) {
+pub(super) fn seed(db: &Connection) {
     db.execute_batch(
         "BEGIN;
         CREATE TEMP TABLE numbers AS
@@ -308,7 +308,7 @@ fn seed(db: &Connection) {
     ).unwrap();
 }
 
-fn messages(db: &Connection, concentrated: bool) {
+pub(super) fn messages(db: &Connection, concentrated: bool) {
     db.execute_batch("DELETE FROM mail_message;").unwrap();
     db.execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,
         sender,subject,received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at)

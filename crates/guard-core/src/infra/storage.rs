@@ -149,6 +149,14 @@ pub struct EnvCheckItem {
     pub fixable: bool,
 }
 
+/// 最近一次确认的账号切换，只用于房卡柜排序。重复快照携带同一个标识。
+#[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AccountTransition {
+    pub id: String,
+    pub previous: String,
+    pub current: String,
+}
+
 /// 仪表盘全量实时快照 DTO
 #[derive(Debug, Clone, Hash, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -165,6 +173,8 @@ pub struct DashboardSnapshot {
     pub current_installation_id: String,
     pub current_statsig_id: String,
     pub accounts: Vec<AccountCardDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_transition: Option<AccountTransition>,
     pub retired: Vec<RetiredCardDto>,
     pub env_checks: Vec<EnvCheckItem>,
     pub recent_logs: Vec<String>,

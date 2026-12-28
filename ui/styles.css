@@ -679,47 +679,6 @@ code, .mono {
   to { opacity: 1; transform: translateY(0); }
 }
 
-/* 4 联指标卡 */
-.metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 14px;
-  margin-bottom: 16px;
-}
-
-.metric-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  padding: 15px 16px;
-  box-shadow: var(--shadow-card);
-}
-
-.metric-label {
-  font-size: 12px;
-  color: var(--text-muted);
-  margin-bottom: 8px;
-}
-
-.metric-value-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.metric-value {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: -0.4px;
-}
-
-.metric-foot {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  margin-top: 8px;
-}
-
 /* 徽章标签 */
 .status-chip {
   display: inline-flex;
@@ -758,23 +717,12 @@ code, .mono {
   color: var(--text-secondary);
 }
 
-/* 双列主卡 */
-.overview-two-col {
-  display: grid;
-  grid-template-columns: 1.25fr 1fr;
-  gap: 14px;
-}
-
 .surface-card {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   padding: 18px;
   box-shadow: var(--shadow-card);
-}
-
-.active-session-card {
-  border-color: var(--ct-primary);
 }
 
 .card-header {
@@ -799,43 +747,6 @@ code, .mono {
   font-size: 12px;
   color: var(--text-muted);
   margin-top: 3px;
-}
-
-.kv-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.kv-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-}
-
-.kv-key {
-  font-size: 12px;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.kv-val {
-  font-size: 12.5px;
-  color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  user-select: text;
-}
-
-.kv-val.strong {
-  font-weight: 700;
-  color: var(--text-info);
 }
 
 .kv-copy-wrap {
@@ -883,43 +794,6 @@ code, .mono {
   width: 16px;
   height: 16px;
   mask-image: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'><path d='m4 12 5 5L20 6'/></svg>");
-}
-
-.card-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 14px;
-}
-
-/* 环境自检列表 */
-.check-list {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.check-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 11px 12px;
-  border-radius: 10px;
-  background: var(--bg-input);
-  border: 1px solid var(--border-subtle);
-}
-
-.check-title {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.check-detail {
-  font-size: 11.5px;
-  color: var(--text-muted);
-  margin-top: 3px;
 }
 
 /* 提示条 */
@@ -1467,8 +1341,3 @@ code, .mono {
 
 .toast.ok { border-color: var(--success-border); color: var(--success-text); }
 .toast.err { border-color: var(--danger-border); color: var(--danger); }
-
-@media (max-width: 1020px) {
-  .metrics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .overview-two-col { grid-template-columns: 1fr; }
-}

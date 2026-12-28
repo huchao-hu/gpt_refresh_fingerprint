@@ -232,6 +232,29 @@ impl ImapLogins {
             .map(|owner| owner.email.as_str())
     }
 
+    /// iCloud 直收只认有效的 IMAP 登录地址，不能退回到注册 Apple 账户的邮箱。
+    pub(crate) fn direct_email<'a>(
+        &'a self,
+        db: &Connection,
+        id: &str,
+    ) -> rusqlite::Result<std::result::Result<&'a str, &'static str>> {
+        Ok(match self.direct.get(id) {
+            None => Err(INCOMPLETE_LOGIN),
+            Some(key) if self.conflict(db, "ICLOUD", id, key)?.is_some() => Err(CONFLICTING_LOGIN),
+            Some(key) => Ok(key.as_str()),
+        })
+    }
+
+    pub(crate) fn direct_candidates<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> impl Iterator<Item = &'a String> {
+        self.direct
+            .iter()
+            .filter(move |(_, email)| email.contains(key))
+            .map(|(id, _)| id)
+    }
+
     /// 直收登录不能占用其他 IMAP 登录、主卡或任何历史子地址。只有本人的主卡可同名。
     pub(crate) fn conflict(
         &self,
@@ -301,6 +324,7 @@ fn address(r: &Row<'_>) -> rusqlite::Result<Value> {
 
 fn account_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     let mut v = address(r)?;
+    v["createdAt"] = Value::from(r.get::<_, i64>(28)?);
     v["folder"] = Value::String(r.get(7)?);
     v["imapLogin"] = Value::String(r.get(8)?);
     v["imapStatus"] = Value::String(r.get(9)?);
@@ -370,7 +394,7 @@ fn read_snapshot(
         s.next_due_at,s.last_due_at,s.last_result,s.revision,ifnull(c.state,''),(a.tls_enabled=1 AND a.imap_port=993),
         coalesce(nullif(sv.login_region,''),a.region),
         coalesce(nullif(a.service_login,''),d.email),coalesce(sv.last_pull_at,0),coalesce(sv.error_code,''),
-        a.imap_login_state
+        a.imap_login_state,d.created_at
         FROM mail_address d JOIN mail_account a ON d.id=a.id
         LEFT JOIN mail_auth im ON im.account_id=a.id AND im.channel='IMAP'
         LEFT JOIN mail_auth sv ON sv.account_id=a.id AND sv.channel='SERVICE'
@@ -431,13 +455,7 @@ fn address_index(db: &Connection, limit: Option<i64>) -> Result<Vec<Value>> {
             v["direct"] = direct.into();
             if direct && v["service"] == "ICLOUD" {
                 let id = r.get_ref(0)?.as_str()?;
-                let email = match logins.direct.get(id) {
-                    None => Err(INCOMPLETE_LOGIN),
-                    Some(key) if logins.conflict(db, "ICLOUD", id, key)?.is_some() => {
-                        Err(CONFLICTING_LOGIN)
-                    }
-                    Some(key) => Ok(key.as_str()),
-                };
+                let email = logins.direct_email(db, id)?;
                 v["email"] = email.unwrap_or_default().into();
                 if let Err(reason) = email {
                     v["directIssue"] = reason.into();

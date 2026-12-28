@@ -1,7 +1,7 @@
 use super::*;
 use tauri::ipc::{InvokeBody, Request, Response};
 
-const KEYS: [&str; 11] = [
+const KEYS: [&str; 14] = [
     "cg_privacy",
     "cg_view_mode",
     "cg_retired_view_mode",
@@ -9,6 +9,9 @@ const KEYS: [&str; 11] = [
     "cg_accounts_page_size",
     "cg_retired_page_size",
     "cg_mail_master_page_size",
+    "cg_accounts_order_v1",
+    "cg_retired_order_v1",
+    "cg_mail_master_order_v1",
     "cg_plan_interval_minutes",
     "cg_plan_badges_v1",
     "aegis.update",
@@ -23,6 +26,35 @@ pub(super) fn check_values(v: &Value) -> R<()> {
     }
     Ok(())
 }
+
+// 迁移前界面先冻结偏好，守护随后才暂停。仅交接这个时间差内仍未保存的切号，
+// 保持偏好原件、迁移校验及旧目录清理使用的快照一致。
+pub(super) fn pending_transition(values: &Value, event: &AccountTransition) -> Option<Value> {
+    #[derive(Deserialize)]
+    struct Order<'a> {
+        transition: &'a str,
+    }
+    let saved = values["cg_accounts_order_v1"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Order<'_>>(s).ok());
+    if saved.is_some_and(|order| order.transition == event.id) {
+        return None;
+    }
+    serde_json::to_value(event).ok()
+}
+
+pub(super) fn decode_transition(value: Value) -> Option<AccountTransition> {
+    let event: AccountTransition = serde_json::from_value(value).ok()?;
+    let (session, number) = event.id.split_once(':')?;
+    (session.len() == 32
+        && session.bytes().all(|b| b.is_ascii_hexdigit())
+        && number.parse::<u64>().is_ok_and(|n| n > 0)
+        && safe_id(&event.previous)
+        && safe_id(&event.current)
+        && event.previous != event.current)
+        .then_some(event)
+}
+
 pub(super) fn get(dir: &Path, name: &str, default: Value) -> R<Value> {
     let path = dir.join(name);
     if exists(&path)? {

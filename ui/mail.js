@@ -1,6 +1,7 @@
 (() => {
   "use strict";
 
+  const receiptTasks = window.MailReceive;
   const iconPaths = {
     lock: '<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 1 1 10 0v3m-5 5v3"/>',
     trash: '<path d="M3 6h18M9 6V4c0-1 .5-1.5 1.5-1.5h3C14.5 2.5 15 3 15 4v2m-9.5 0 1.1 13a2 2 0 0 0 2 2h6.8a2 2 0 0 0 2-2l1.1-13M10 10v7m4-7v7"/>',
@@ -288,7 +289,7 @@
     }
     let reply;
     try {
-      reply = await window.__TAURI__.core.invoke("mail_command", { request: { action, ...args } });
+      reply = await receiptTasks.invoke(action, args);
       return reply;
     } finally {
       if (
@@ -351,6 +352,7 @@
       }
       const routesChanged = !!ui.data && ui.data.routeVersion !== data.routeVersion;
       ui.data = data;
+      ui.masterOrder?.update(data.accounts);
       ui.busyAccounts = new Set(data.jobs.filter(j => j.state === "RUNNING" || j.state === "QUEUED").map(j => j.accountId));
       ui.accounts = new Map(data.accounts.map(a => [a.id, a]));
       ui.groups = receiveGroups(data.accounts, ui.aliases, ui.aliasCounts);
@@ -370,6 +372,16 @@
         ui.receipt = null;
         ui.aliasPicked.clear();
       }
+      // 总览定位只消费一次。在默认选中首项前校验，失效目标不得打开其他邮箱。
+      const target = ui.target;
+      ui.target = null;
+      const address = target?.aliasId && ui.aliases.get(target.aliasId);
+      const master = target?.accountId && owner(target.accountId);
+      if (address && !address.deletedAt && owner(address.accountId) && !owner(address.accountId).deletedAt) {
+        ui.tab = "inbox";
+        choose(address.id);
+        ui.detail = true;
+      }
       if (hasAddresses || routesChanged) reconcile();
       // 原邮箱补收和现收件邮箱都可能更新同一隐私地址的本地归档。
       const affected = a => !accounts || accounts.has(a?.accountId) || accounts.has(receivingId(a)) ||
@@ -379,6 +391,10 @@
       if (affectsPage || hasAddresses) ui.pages.reset();
       if (affectsPage || hasAddresses) ui.countKey = "";
       render();
+      if (target && ui.tab === "masters") {
+        if (master && !master.deletedAt && writable()) manageDialog(master);
+        else tip(master && !writable() ? "当前窗口只读，请在主窗口管理邮箱。" : "目标邮箱已不可用，请重新选择。", true);
+      }
       if (ui.modal?.kind === "newAlias") updateAliasForm();
       if (ui.modal?.kind === "route" && !ui.modal.busy) checkRoutePreview(ui.modal);
       if (ui.modal?.kind === "jobs") jobsDialog(ui.modal.filter);
@@ -403,6 +419,7 @@
     }
   }
   function showMailboxLoadError(error) {
+    releaseMasterList();
     ui.onMasterVisible?.(false);
     work().innerHTML = blank("warn", "无法读取本机邮箱", errorText(error), btn("重新加载", "reload", "sync"));
   }
@@ -465,6 +482,8 @@
       return;
     }
     ui.mask = !!privacy;
+    ui.target = null;
+    releaseMasterList();
     clearRouteNotices();
     if (ui.masterQuery) resetMasterSearch();
     ui.aliasPicked.clear();
@@ -491,13 +510,14 @@
       refresh();
     }
   }
-  async function open({ privacy = false, accounts = [], masterView = "grid", onMasterVisible, onMasterPage } = {}) {
+  async function open({ privacy = false, accounts = [], masterView = "grid", masterOrder, onMasterVisible, onMasterPage, target } = {}) {
     if (ui) {
       context({ privacy, accounts });
       return refresh();
     }
     const current = (ui = {
       tab: "masters",
+      target: privacy ? null : target,
       snapshotVersion: 0,
       cloudVersion: 0,
       single: panel().clientWidth < 800,
@@ -507,6 +527,7 @@
       resetMasterPage: true,
       masterQuery: "",
       masterView: masterView === "list" ? "list" : "grid",
+      masterOrder,
       onMasterVisible,
       onMasterPage,
       routeNotices: new Map(),
@@ -521,7 +542,6 @@
       pending: new Set(),
       picked: new Set(),
       aliasPicked: new Set(),
-      waitStarts: new Map(),
       stopping: new Set(),
       dismissed: new Set(),
       aliases: new Map(),
@@ -560,6 +580,9 @@
       }
     });
     ui.resize.observe(panel());
+    current.stopSubmissions = receiptTasks.subscribe(id => {
+      if (ui === current) refresh(true, true, new Set([id]));
+    });
     const events = window.__TAURI__?.event;
     if (events?.listen) {
       events
@@ -601,7 +624,7 @@
             return;
           }
           const running = payload?.state === "RUNNING";
-          if (running && payload.kind === "RECEIVE" && !payload.waiting && ui.pending.has("receive:" + payload.accountId)) return;
+          if (running && payload.kind === "RECEIVE" && !payload.waiting && receiptTasks.pending.has(payload.accountId)) return;
           const summaryOnly = payload?.kind === "RECEIVE" || payload?.state === "SKIPPED" ||
             (running && payload.kind === "CREATE_ALIAS");
           const affected = payload?.kind === "RECEIVE" && payload.accountId ? new Set([payload.accountId]) : null;
@@ -619,6 +642,8 @@
   }
   function close() {
     if (!ui) return;
+    releaseMasterList();
+    if (ui.masterOrder) ui.masterOrder.items = null;
     clearRouteNotices();
     ui.onMasterVisible?.(false);
     ui.pages.reset();
@@ -630,6 +655,7 @@
     clearTimeout(ui.tipTimer);
     clearTimeout(ui.receiveTimer);
     ui.resize.disconnect();
+    ui.stopSubmissions();
     ui.stop?.();
     panel().removeEventListener("click", clicked);
     panel().removeEventListener("input", input);
@@ -776,6 +802,7 @@
   // 两种视图共用当前页的节点。只在已滚动时测量首张可见卡片，避免切换后跳到别的邮箱。
   function setMasterView(view) {
     if (!ui || ui.masterView === view || !["grid", "list"].includes(view)) return;
+    ui.masterDrag?.cancel();
     ui.masterView = view;
     const list = ui.tab === "masters" && $("mailMasterList");
     if (!list) return;
@@ -797,11 +824,11 @@
     if (ui.freshInbox) return;
     clearTimeout(ui.waitTimer);
     const { accounts, aliases, readOnly } = ui.data;
-    const active = accounts.filter(m => !m.deletedAt),
-      masters = ui.tab === "masters";
+    const masters = ui.tab === "masters";
+    const active = (masters && ui.masterOrder?.items || accounts).filter(m => !m.deletedAt);
     ui.onMasterVisible?.(masters && active.length > 0);
     if (!masters) clearRouteNotices();
-    if (!masters || !active.length) ui.masterRender = null;
+    if (!masters || !active.length) releaseMasterList();
     const focus = work().contains(document.activeElement) ? document.activeElement : null;
     const positions = Array.from(work().querySelectorAll(".list-scroll[id]:not(#aliasList)"), el => [el, el.scrollTop]);
     if ($("pageSubtitle"))
@@ -974,9 +1001,9 @@
   }
   function activeReceive(m) {
     if (!m) return;
-    const active = ui.data.jobs.find(j => j.accountId === m.id && j.kind === "RECEIVE" && j.state === "RUNNING");
-    const submitting = ui.waitStarts.get(m.id);
-    if (active || !submitting || ui.data.jobs.some(j => j.id === submitting.id)) return active;
+    const active = ui.data.jobs.find(j => j.accountId === m.id && j.kind === "RECEIVE" && receiptTasks.running(j));
+    const submitting = receiptTasks.pending.get(m.id);
+    if (active || !submitting?.wait || ui.data.jobs.some(j => j.id === submitting.id)) return active;
     return submitting;
   }
   function countDown(job) {
@@ -984,7 +1011,7 @@
     if (!clock || !bar) return;
     function update() {
       if (ui !== current || $("mailCountdown") !== clock) return;
-      const ms = Math.min(60000, Math.max(0, job.wait.deadline - Date.now()));
+      const ms = receiptTasks.remainingMs(job);
       const seconds = Math.ceil(ms / 1000);
       clock.textContent = seconds === 60 ? "01:00" : "00:" + String(seconds).padStart(2, "0");
       bar.setAttribute("style", `width: ${ms / 600}%`);
@@ -1120,7 +1147,7 @@
     const m = receiver(a),
       active = m && activeReceive(m),
       waiting = active?.wait,
-      busy = active || ui.pending.has("receive:" + m?.id);
+      busy = active || receiptTasks.pending.has(m?.id);
     const blocked = !!receiveBlock(m, a);
     const edit = a.deletedAt ? "" : isDirect(a)
       ? mini("edit", "manage:" + a.accountId, "管理" + service(a) + " 邮箱", !writable() || !!a.deletedAt)
@@ -1496,7 +1523,13 @@
     job.progress = progress;
     job.lastNotice = Date.now();
     const text = $("mailProgress-" + accountId);
-    if (text && !job.wait) text.textContent = progressText(progress);
+    if (text && !job.wait) {
+      // 只在拖动期间检查收件进度换行，防止仍按旧位置落到相邻邮箱。
+      const card = ui.masterDrag?.active && text.closest(".master");
+      const height = card && card.offsetHeight;
+      text.textContent = progressText(progress);
+      if (card && card.offsetHeight !== height) ui.masterDrag.cancel();
+    }
   }
   function reconcileRunning(current, jobs) {
     clearTimeout(current.receiveTimer);
@@ -1545,7 +1578,7 @@
           <span class="grow" id="mailProgress-${esc(id)}">${esc(status)}</span></div>`,
       };
     }
-    const submitting = ui.pending.has("receive:" + id);
+    const submitting = receiptTasks.pending.has(id);
     const blocked = receiveBlock(m, ui.aliases.get(id));
     const last = ui.data.jobs.find(j => j.kind === "RECEIVE" && j.accountId === id);
     const job = last && !last.wait && !ui.dismissed.has(last.id) ? last : null;
@@ -1574,7 +1607,7 @@
     }
     return { button, result };
   }
-  const routeBusy = m => !!m && (ui.pending.has("receive:" + m.id) || ui.waitStarts.has(m.id) || ui.busyAccounts.has(m.id));
+  const routeBusy = m => !!m && (receiptTasks.pending.has(m.id) || ui.busyAccounts.has(m.id));
   function routeStrip(source, card, count) {
     const target = groupTarget(source);
     const incoming = source !== card, self = target === source;
@@ -1648,6 +1681,7 @@
   function dismissRoute(id) {
     const entry = ui.routeNotices.get(id);
     if (!entry) return;
+    ui.masterDrag?.cancel();
     clearTimeout(entry.timer);
     ui.routeNotices.delete(id);
     $("mailRouteNotice-" + id)?.remove();
@@ -1684,9 +1718,34 @@
   }
   function renderMasterPage() {
     if (!ui?.data || ui.tab !== "masters" || ui.freshInbox) return;
+    ui.masterDrag?.cancel();
     clearRouteNotices();
     render();
     $("mailMasterList").scrollTop = 0;
+  }
+  function releaseMasterList() {
+    ui.masterDrag?.destroy();
+    ui.masterDrag = ui.masterRender = null;
+  }
+  function attachMasterDrag(list) {
+    const current = ui, order = ui.masterOrder;
+    if (!order || !window.CardDrag || !list) return;
+    ui.masterDrag = window.CardDrag.attach(list, {
+      scroller: list, virtual: false,
+      getIds: () => order.valid ? current.masterRender?.ids ?? [] : [],
+      commit(from, to) {
+        if (ui !== current || ui.modal || ui.tab !== "masters" || !ui.masterRender) return;
+        // 只移动一个节点，并同步局部渲染缓存。保留收件进度、提示和滚动位置。
+        const { ids, rows } = ui.masterRender;
+        const a = ids.indexOf(from), b = ids.indexOf(to);
+        const source = list.children[a], target = list.children[b];
+        if (source?.dataset.sortId !== from || target?.dataset.sortId !== to || !order.move(ids, from, to)) return;
+        const next = a < b ? target.nextSibling : target;
+        if (list.moveBefore) list.moveBefore(source, next);
+        else list.insertBefore(source, next);
+        for (const cache of [ids, rows]) cache.splice(b, 0, cache.splice(a, 1)[0]);
+      },
+    });
   }
   function renderMasters(toolbar, active) {
     if (!active.length) resetMasterSearch();
@@ -1700,20 +1759,27 @@
     const meta = term
       ? `<span role="status">找到 ${filtered.length} 个主邮箱</span>${link("清除搜索", "clearMasterQuery")}`
       : `<span class="line master-tip">${ico("shield", 15)}从上次收件位置继续，转发邮件自动归入对应地址</span>`;
-    const rows = filtered.slice(start, end).map(masterCard);
+    const page = filtered.slice(start, end);
+    const rows = page.map(masterCard), ids = page.map(m => m.id);
     const content = () => rows.length ? rows.join("") : term
       ? blank("search", "没有匹配的主邮箱", "请尝试其他邮箱地址、名称或类型。")
       : blank("layers", "主邮箱均已移除", "可在批量管理中恢复已移除的邮箱。", link("批量管理", "bulk", "layers"));
     const list = $("mailMasterList"), old = ui.masterRender;
     // 搜索时保留输入节点和光标，后台进度更新时只替换有变化的卡片。
     if (old?.toolbar === toolbar && old.mask === ui.mask && list?.children) {
+      // 整页切换一次更新，避免逐条替换几十张卡片。局部刷新仍复用未变化的节点。
+      const replaceAll = rows.length !== old.rows.length || (rows.length > 0 &&
+        (rows.length !== list.children.length || ids.every((id, i) => id !== old.ids[i])));
+      if (replaceAll || old.query !== ui.masterQuery || rows.some((row, i) => row !== old.rows[i])) {
+        ui.masterDrag?.cancel();
+      }
       if (old.meta !== meta) $("mailMasterMeta").innerHTML = meta;
       // 后台刷新不能用上次已提交的查询覆盖输入法还在组词的内容。
       if (old.query !== ui.masterQuery) {
         const input = $("masterQuery");
         if (input.value !== ui.masterQuery) input.value = ui.masterQuery;
       }
-      if (rows.length !== old.rows.length || (rows.length && rows.length !== list.children.length)) {
+      if (replaceAll) {
         list.innerHTML = content();
       } else {
         for (let i = 0; i < rows.length; i++) {
@@ -1721,13 +1787,15 @@
         }
       }
     } else {
+      releaseMasterList();
       work().innerHTML = toolbar + `<div class="line master-hint">
         ${active.length ? search("masterQuery", "搜索主邮箱地址、名称或类型", ui.masterQuery) : ""}
         <div class="line muted-t" id="mailMasterMeta">${meta}</div>
         <div class="line main-ops">${link("任务记录", "jobs", "history")}${link("批量管理", "bulk", "layers")}</div></div>
         <div class="list-scroll stack" id="mailMasterList" data-layout="${ui.masterView}" tabindex="0">${content()}</div>`;
+      if (active.length) attachMasterDrag($("mailMasterList"));
     }
-    ui.masterRender = { toolbar, mask: ui.mask, query: ui.masterQuery, meta, rows };
+    ui.masterRender = { toolbar, mask: ui.mask, query: ui.masterQuery, meta, rows, ids };
   }
   function masterCard(m) {
     const group = ui.groups.get(m.id);
@@ -1743,7 +1811,7 @@
       : supports(m) ? link(serviceReady(m) ? "更新授权" : "去授权", "service:" + m.id, "", blocked) : "";
     const hasDirect = isDirect(ui.aliases.get(m.id));
     const receipt = masterReceive(m);
-    return `<article class="paper master">
+    return `<article class="paper master" data-sort-id="${esc(m.id)}">
           <div class="line master-line">${badge(providerIcon, true)}
             <div class="grow"><div class="line master-title">
               <span class="name clip">${redact(m.label || "未命名主邮箱")}</span>${enabled(m) ? "" : pill("已停用")}
@@ -1968,6 +2036,7 @@
     dialog().replaceChildren();
   }
   function present(modal, title, icon, content, buttons, size = "medium", leading = "") {
+    ui.masterDrag?.cancel();
     if (ui.mask && modal.kind !== "mask") return maskDialog();
     const host = dialog();
     const sameTaskView = ui.modal === modal && (modal.kind === "job" || modal.kind === "jobs");
@@ -3330,29 +3399,21 @@
   async function receive(wait = false, a = selected()) {
     if (!a) return;
     const accountId = receivingId(a), m = owner(accountId);
-    const key = "receive:" + accountId;
-    if (ui.pending.has(key) || receiveBlock(m, a) || activeReceive(m)) return;
-    const current = ui, requestId = crypto.randomUUID(), startedAt = Date.now();
-    const start = wait && {
-      id: "wait-" + requestId, aliasId: a.id, accountId,
-      wait: { mode: "CONNECTING", deadline: startedAt + 60000 },
-    };
-    if (start) ui.waitStarts.set(accountId, start);
-    ui.pending.add(key);
+    if (receiveBlock(m, a) || activeReceive(m)) return;
+    const current = ui, epoch = ui.epoch, start = receiptTasks.submit(accountId, a.id, wait);
+    if (!start) return;
     render();
     let reservation;
     try {
-      if (wait) {
-        start.submitted = call("waitForMail", { aliasId: a.id, requestId, startedAt });
-        reservation = await start.submitted;
-      } else reservation = await call("receive", { aliasId: a.id, requestId });
+      reservation = await start.submitted;
+    } catch (e) {
+      if (current === ui && epoch === current.epoch) throw e;
     } finally {
       // 提交返回和读到任务状态之间也要防重，避免按钮暂时恢复可点击。
       try {
         if (current === ui) await refresh(true, true, new Set([accountId]));
       } finally {
-        current.pending.delete(key);
-        current.waitStarts.delete(accountId);
+        receiptTasks.release(start, current !== ui);
         if (current === ui) {
           render();
           const job = reservation?.joined && ui.data.jobs.find(j =>
@@ -3693,21 +3754,15 @@
         const accountId = action === "stopJob" ? modal.job?.accountId : param || receivingId(a);
         const jobId = action === "stopJob" ? modal.id : activeReceive(owner(accountId))?.id;
         if (!jobId || !writable() || ui.stopping.has(jobId)) return;
-        const current = ui, start = ui.waitStarts.get(accountId);
+        const current = ui;
         current.stopping.add(jobId);
         render();
         try {
-          try {
-            await call("cancel", { jobId });
-          } catch (e) {
-            if (e === stale || start?.id !== jobId) throw e;
-            // The native command can still be queued before registration.
-            const job = await start.submitted;
-            if (job.jobId === jobId && !job.joined) await call("cancel", { jobId });
-          }
+          await receiptTasks.cancel(jobId, accountId);
         } catch (e) {
           current.stopping.delete(jobId);
-          if (current === ui) render();
+          if (current !== ui) return;
+          render();
           throw e;
         }
         if (current === ui) return refresh(true, action === "stopReceive", accountId ? new Set([accountId]) : null);
@@ -3950,5 +4005,5 @@
     if (!args.length && ui) clearRouteNotices();
     return refresh(...args);
   }
-  window.MailUI = Object.freeze({ open, close, refresh: manualRefresh, context, setMasterView, renderMasterPage });
+  window.MailUI = Object.freeze({ open, close, refresh: manualRefresh, context, setMasterView, renderMasterPage, ico, esc });
 })();
