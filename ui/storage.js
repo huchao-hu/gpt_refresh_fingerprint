@@ -11,7 +11,7 @@
   const pickButton = el("storagePick"), measureButton = el("storageMeasure"), detailsButton = el("storageDetails");
   const labels = {
     mail: ["邮箱数据", "#589aff"], profiles: ["账号档案", "#40d1bd"],
-    settings: ["设置与背景", "#b097f7"], logs: ["审计日志", "#efb16c"],
+    settings: ["设置、背景与 GPT 账号", "#b097f7"], logs: ["审计日志", "#efb16c"],
   };
   const phases = [
     ["waiting", "暂停后台任务"], ["copying", "复制应用数据"], ["verifying", "校验数据库与文件"],

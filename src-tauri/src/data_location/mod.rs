@@ -18,6 +18,7 @@ use gpt_refresh_core::infra::storage::AccountTransition;
 pub(crate) use handoff::{handoff_active, run_progress_window};
 use handoff::{Cleanup, Link, Phase};
 use paths::*;
+pub(crate) use paths::{clean_path, GPT_MARKER};
 pub(crate) use prefs::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -138,7 +139,7 @@ impl Record {
         }
     }
 }
-fn load<T: DeserializeOwned>(path: &Path) -> R<T> {
+pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> R<T> {
     clean_path(path)?;
     let reader = std::io::BufReader::new(File::open(path).map_err(io)?);
     serde_json::from_reader(reader).map_err(|_| "应用数据记录损坏，请检查存储目录".into())
@@ -156,7 +157,7 @@ fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> R<()>) -> R<()> {
     tmp.persist(path).map_err(|e| io(e.error))?;
     Ok(())
 }
-fn store(path: &Path, value: &impl Serialize) -> R<()> {
+pub(crate) fn store(path: &Path, value: &impl Serialize) -> R<()> {
     atomic(
         path,
         &serde_json::to_vec(value).map_err(|_| "无法保存数据记录")?,
@@ -379,6 +380,16 @@ pub(crate) struct Storage {
     pub flush: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
 }
 impl Storage {
+    /// 与迁移、清理共用写入边界。网络请求期间不占有存储锁。
+    pub(crate) fn with_gpt<T>(&self, f: impl FnOnce(&Path) -> R<T>) -> R<T> {
+        let _gate = self.enter()?;
+        let _lock = self.settings_lock.lock().map_err(|_| BUSY)?;
+        self.check_location()?;
+        let path = self.paths.settings.join(GPT_ACCOUNTS);
+        clean_path(&path)?;
+        f(&path)
+    }
+
     pub(crate) fn take_account_transition(&self) -> Option<AccountTransition> {
         if self.recovery {
             return None;

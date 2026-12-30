@@ -1,0 +1,155 @@
+//! 仅在启动时显式启用。固定阶段名和数值写入标准错误，不记录账号、路径或消息内容。
+use std::{cell::Cell, io::Write, sync::OnceLock, time::Instant};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Stage {
+    OpenStore,
+    InitializeStore,
+    LocalCommit,
+    Search,
+    BuildList,
+    Selection,
+    TaskRead,
+    SessionDecrypt,
+    SessionEncrypt,
+    TaskCommit,
+    ReadForEdit,
+    Edit,
+    Write,
+    ClientPrepare,
+    Request,
+    ResponseRead,
+    Progress,
+    Report,
+}
+
+// 一条命令从头到尾在同一阻塞线程执行。任务退出时恢复线程原有计数，避免串入别的命令。
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct Totals {
+    pub preflight: usize,
+    pub reads: usize,
+    pub decrypts: usize,
+    pub encrypts: usize,
+    pub commits: usize,
+}
+
+thread_local! {
+    static ACTIVE: Cell<Option<Totals>> = const { Cell::new(None) };
+}
+
+pub(super) struct TaskMeter(Option<Totals>);
+
+impl TaskMeter {
+    pub fn begin() -> Option<Self> {
+        (enabled() || cfg!(test)).then(|| Self(ACTIVE.replace(Some(Totals::default()))))
+    }
+
+    #[cfg(test)]
+    pub fn totals(&self) -> Totals {
+        ACTIVE.get().unwrap()
+    }
+}
+
+impl Drop for TaskMeter {
+    fn drop(&mut self) {
+        if let Some(n) = ACTIVE.replace(self.0) {
+            if enabled() {
+                let _ = writeln!(std::io::stderr().lock(),
+                    "gpt_local stage=TaskTotals preflight={} reads={} decrypts={} encrypts={} commits={}",
+                    n.preflight,n.reads,n.decrypts,n.encrypts,n.commits);
+            }
+        }
+    }
+}
+
+fn count(update: impl FnOnce(&mut Totals)) {
+    if enabled() || cfg!(test) {
+        if let Some(mut totals) = ACTIVE.get() {
+            update(&mut totals);
+            ACTIVE.set(Some(totals));
+        }
+    }
+}
+
+pub(super) fn preflight() {
+    count(|n| n.preflight += 1);
+}
+
+pub(super) fn committed() {
+    count(|n| n.commits += 1);
+}
+
+pub(super) struct Span {
+    stage: Stage,
+    started: Instant,
+    before: Option<usize>,
+}
+
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("AEGIS_GPT_METRICS").as_deref() == Ok("1"))
+}
+
+pub(super) fn start(stage: Stage) -> Option<Span> {
+    match stage {
+        Stage::TaskRead => count(|n| n.reads += 1),
+        Stage::SessionDecrypt => count(|n| n.decrypts += 1),
+        Stage::SessionEncrypt => count(|n| n.encrypts += 1),
+        _ => {}
+    }
+    enabled().then(|| Span {
+        stage,
+        before: working_set(),
+        started: Instant::now(),
+    })
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        let elapsed = self.started.elapsed().as_micros();
+        let line = sample(self.stage, elapsed, self.before, working_set());
+        let _ = writeln!(std::io::stderr().lock(), "{line}");
+    }
+}
+
+pub(super) fn sample(
+    stage: Stage,
+    us: u128,
+    before: Option<usize>,
+    after: Option<usize>,
+) -> String {
+    let memory = match (before, after) {
+        (Some(a), Some(b)) => format!(
+            "rss_before={a} rss_after={b} rss_delta={}",
+            b as i128 - a as i128
+        ),
+        _ => "rss=unavailable".into(),
+    };
+    format!("gpt_local stage={stage:?} elapsed_us={us} {memory}")
+}
+
+#[cfg(windows)]
+fn memory(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    // 只借用当前进程句柄，调用期间句柄有效。
+    unsafe {
+        let mut counters: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        let size = std::mem::size_of_val(&counters) as u32;
+        counters.cb = size;
+        (K32GetProcessMemoryInfo(handle, &mut counters, size) != 0)
+            .then_some((counters.WorkingSetSize, counters.PeakWorkingSetSize))
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn working_set() -> Option<usize> {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    memory(unsafe { GetCurrentProcess() }).map(|(current, _)| current)
+}
+
+#[cfg(not(windows))]
+pub(super) fn working_set() -> Option<usize> {
+    None
+}

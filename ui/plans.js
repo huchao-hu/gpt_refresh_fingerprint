@@ -82,7 +82,8 @@
     } catch {
       status.textContent += " · 无法保存到本机";
     }
-    document.querySelectorAll(".plan-badge").forEach(paint);
+    // GPT 账号只复用胶囊样式，房卡刷新不能覆盖它的套餐。
+    document.querySelectorAll(".plan-badge[data-plan-key]").forEach(paint);
   }
 
   const listening = tauri?.event?.listen("plan-badges-updated", onReport)

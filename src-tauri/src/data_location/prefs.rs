@@ -1,11 +1,12 @@
 use super::*;
 use tauri::ipc::{InvokeBody, Request, Response};
 
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "cg_privacy",
     "cg_view_mode",
     "cg_retired_view_mode",
     "cg_mail_master_view_mode",
+    "cg_gpt_view_mode",
     "cg_accounts_page_size",
     "cg_retired_page_size",
     "cg_mail_master_page_size",
@@ -115,6 +116,7 @@ pub(super) fn background_bytes(meta: &Value, uploads: Option<&tempfile::TempDir>
     Ok(bytes.saturating_add(metadata.len() as u64 * 2))
 }
 pub(super) fn verify(paths: &Paths) -> R<()> {
+    crate::gpt::verify_store(&paths.settings.join(GPT_ACCOUNTS))?;
     check_values(&get(&paths.settings, PREFS, json!({}))?)?;
     validate_images(
         &paths.settings,

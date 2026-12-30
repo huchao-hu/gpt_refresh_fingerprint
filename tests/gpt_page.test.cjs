@@ -1,0 +1,1447 @@
+// 只给页面提供合成记录和事件，桌面端调用必须逐条声明。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { getEventListeners } = require("node:events");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const vm = require("node:vm");
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const scripts = Array.from(readFileSync(join(__dirname,"..","ui","index.html"),"utf8")
+  .matchAll(/<script src="(gpt(?:-[\w-]+)?\.js)"/g), match => match[1]);
+
+test("桌面页面先装载 GPT 依赖，再启动入口，各模块只装载一次", () => {
+  assert.equal(scripts.at(-1),"gpt.js");
+  assert.equal(new Set(scripts).size,scripts.length);
+  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-dialogs"]) {
+    assert.ok(scripts.includes(dep+".js"),dep);
+  }
+});
+
+test("仅浏览账号不会注册任务监听，切换视图和取消勾选复用现有卡片", async () => {
+  const p = await page();
+  assert.equal(p.events.progress,undefined);
+  const records = p.node("#gp-records");
+  let writes = 0, html = records.innerHTML;
+  Object.defineProperty(records,"innerHTML",{
+    get() { return html; },
+    set(text) { writes++; html = text; }
+  });
+  p.select("a40");
+  p.click("list");
+  assert.equal(records.className,"gp-list");
+  assert.match(p.count,/已选 1/);
+  p.click("clear");
+  assert.doesNotMatch(p.count,/已选/);
+  p.click("grid");
+  assert.equal(records.className,"gp-grid");
+  assert.equal(writes,0);
+  assert.equal(p.queries.length,1);
+  p.gp.close();
+  await p.open();
+  assert.equal(p.events.progress,undefined);
+});
+
+async function page(size = 41, { listen } = {}) {
+  const nodes = new Map(), events = {}, calls = [], toasts = [];
+  function node(key) {
+    if (!nodes.has(key)) nodes.set(key, {
+      dataset: {}, value: "", open: false, innerHTML: "", textContent: "",
+      addEventListener(type, fn) { if (key === "root") events[type] = fn; },
+      querySelector: node, querySelectorAll: () => [], closest: () => ({}),
+      showModal() { this.open = true; }, close() { this.open = false; },
+      replaceChildren() { this.innerHTML = ""; }, focus() {}, removeAttribute() {}, setAttribute() {},
+      classList: { toggle() {} },
+    });
+    return nodes.get(key);
+  }
+  const rows = Array.from({ length: size }, (_,i) => ({
+    id: "a" + i, email: "u" + i + "@example.test", note: i ? "work" : "unique",
+    status: "pending", trial: {}, token: {}
+  }));
+  const queries = [];
+  const api = {
+    list({query="",filter=null,page=1,locate}={}) {
+      const term = query.trim().toLowerCase();
+      const all = rows.filter(a => (!filter || a.status === filter) &&
+        (!term || [a.email,a.note].some(value => value?.toLowerCase().includes(term)))).reverse();
+      const pages = Math.max(1, Math.ceil(all.length / 20));
+      if (locate) page = Math.floor(all.findIndex(a => a.id === locate)/20)+1;
+      page = Math.min(pages,Math.max(1,page));
+      return { accounts:structuredClone(all.slice((page-1)*20,page*20)), total:rows.length,
+        matched:all.length, damaged:rows.filter(a=>a.damaged).length, page, pages, readOnly:false };
+    },
+    contains: ({email}) => rows.some(a => a.email === email.toLowerCase()),
+  };
+  const window = { addEventListener() {}, __TAURI__: {
+    event: { async listen(_, fn) { events.progress = fn; await listen; } },
+    core: { async invoke(command, {request}) {
+      assert.equal(command,"gpt_command");
+      calls.push(request.action);
+      if (request.action === "list") queries.push({...request});
+      return api[request.action](request);
+    }}
+  }};
+  const document = { getElementById: () => node("root"), addEventListener() {} };
+  const sandbox = vm.createContext({ window,document,URL,clearTimeout,setTimeout,
+    displayStore: { getItem: () => null }, saveDisplayPref() {}, showToast(text) { toasts.push(text); },
+    FormData: class { constructor(form) { return Object.entries(form.fields); } }
+  });
+  for (const file of ["mail-model.js",...scripts]) {
+    vm.runInContext(readFileSync(join(__dirname,"..","ui",file),"utf8"),sandbox,{filename:file});
+  }
+  const gp = window.GptUI;
+  const ctx = { privacy:false, readOnly:false, cards:[{email:rows[0]?.email || "new@example.test",accountKey:"LINK01"}] };
+  const open = async () => { gp.open(ctx); await tick(); };
+  await open();
+  return {gp,open,ctx,events,rows,calls,api,node,toasts,queries,sandbox,
+    get count() {return node("#gp-count").textContent;},
+    get pager() {return node("#gp-pager").innerHTML;},
+    get report() {return node("#gp-report").innerHTML;},
+    get notice() {return node("#gp-task-notice").innerHTML;},
+    get records() {return node("#gp-records").innerHTML;},
+    card(id) { return this.records.split(`data-id="${id}"`)[1]?.split("</article>")[0] || ""; },
+    click(act,id) {
+      const button = {dataset:{act},closest:()=>id ? {dataset:{id}} : null};
+      events.click({target:{closest:()=>button}});
+    },
+    select(id) {
+      events.change({target:{dataset:{pick:id},checked:true,matches:()=>false}});
+    },
+    search(value, isComposing = false) {
+      events.input({isComposing,target:{type:"search",value}});
+      return new Promise(resolve => setTimeout(resolve,180));
+    },
+    submit(fields = {}) {
+      events.submit({preventDefault(){},target:{fields,querySelectorAll:()=>[]}});
+    }
+  };
+}
+
+test("GPT 重进先按最新隐私设置请求一页，读取期间准备房卡和加载提示", async () => {
+  const p = await page();
+  await p.search("unique");
+  p.gp.close();
+  const order = [];
+  const list = p.api.list;
+  let finish;
+  p.api.list = req => {
+    order.push(["list",req.query,req.page]);
+    return new Promise(resolve => { finish = () => resolve(list(req)); });
+  };
+  p.gp.open({...p.ctx,privacy:true,get cards() { order.push(["cards"]); return []; }});
+  assert.deepEqual(order,[["list","",1],["cards"]]);
+  assert.match(p.records,/正在读取账号/);
+  finish();
+  await tick();
+  assert.equal(p.queries.length,3);
+  assert.doesNotMatch(p.records,/u40@example\.test/);
+});
+
+async function idlePage() {
+  const p = await page();
+  const timers = new Map(), calls = [], inputs = new EventTarget();
+  let now = 0;
+  const {sandbox} = p, core = sandbox.window.__TAURI__.core;
+  const invoke = core.invoke;
+  core.invoke = async (name,args) => {
+    if (name === "gpt_command") return invoke(name,args);
+    calls.push(name);
+  };
+  Object.assign(sandbox.document, {
+    visibilityState:"visible", querySelector:() => null,
+    addEventListener:inputs.addEventListener.bind(inputs)
+  });
+  Object.assign(sandbox, {
+    AbortController, performance:{ now:() => now },
+    setTimeout(fn,ms) { timers.set(fn,now + ms); return fn; },
+    clearTimeout(fn) { timers.delete(fn); }
+  });
+  function advance(ms) {
+    now += ms;
+    for (const [fn,at] of [...timers]) if (at <= now) { timers.delete(fn); fn(); }
+  }
+  return {p,calls,inputs,timers,advance};
+}
+
+test("GPT 离页后连续空闲一分钟只提示一次，操作期间顺延，重进撤销", async () => {
+  const {p,calls,inputs,timers,advance} = await idlePage();
+  advance(90000);
+  assert.deepEqual(calls,[]);
+  p.gp.close();
+  advance(40000);
+  inputs.dispatchEvent(new Event("keydown"));
+  advance(59999);
+  assert.deepEqual(calls,[]);
+  advance(1);
+  assert.deepEqual(calls,["release_idle_gpt_view"]);
+  advance(90000);
+  assert.equal(calls.length,1);
+  assert.equal(timers.size,0);
+  assert.equal(getEventListeners(inputs,"pointermove").length,0);
+  await p.open();
+  p.gp.close();
+  advance(59000);
+  await p.open();
+  assert.equal(timers.size,0);
+  assert.equal(getEventListeners(inputs,"keydown").length,0);
+  advance(61000);
+  assert.equal(calls.length,1);
+  assert.deepEqual(p.calls,["list","list","list"]);
+});
+
+test("GPT 后台任务、隐藏窗口或打开对话框时跳过空闲回收", async () => {
+  const {p,calls,inputs,advance} = await idlePage();
+  p.gp.close();
+  p.sandbox.document.visibilityState = "hidden";
+  inputs.dispatchEvent(new Event("visibilitychange"));
+  p.sandbox.document.visibilityState = "visible";
+  advance(60001);
+  await p.open();
+  p.gp.close();
+  p.sandbox.document.querySelector = () => ({open:true});
+  advance(60001);
+  await p.open();
+  p.gp.close();
+  p.sandbox.document.querySelector = selector => selector.includes("aria-busy") ? {} : null;
+  advance(60001);
+  await p.open();
+  p.gp.close();
+  p.sandbox.document.querySelector = () => null;
+  p.sandbox.document.getElementById = id => id === "confirmModal" ? {offsetHeight:180} : null;
+  advance(60001);
+  p.sandbox.document.getElementById = () => null;
+  p.rows[40].hasSession = true;
+  await p.open();
+  let finish;
+  p.api.run = () => new Promise(resolve => { finish = resolve; });
+  p.click("token","a40"); p.submit(); await tick();
+  p.gp.close();
+  advance(60001);
+  finish({rows:[{id:"a40",outcome:"failed",text:"模拟结果"}]});
+  await tick();
+  assert.deepEqual(calls,[]);
+  await p.open();
+  assert.match(p.card("a40"),/模拟结果/);
+});
+
+test("筛选计数、末页和勾选跟随当前匹配范围", async () => {
+  const p = await page();
+  await p.search("unique");
+  assert.match(p.count,/匹配 1 .*共 41/);
+  p.select("a0");
+  p.rows[0].note = "other";
+  await p.gp.refresh();
+  assert.match(p.count,/匹配 0 .*共 41/);
+  assert.doesNotMatch(p.count,/已选/);
+});
+
+test("全选跳过异常记录并单独显示数量", async () => {
+  const p = await page(3);
+  p.rows[0] = { damaged:true, email:"", note:"", issue:"资料异常" };
+  await p.gp.refresh();
+  p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  assert.match(p.count,/已选 2/);
+  assert.match(p.count,/已隔离 1/);
+});
+
+test("翻页保留勾选，离页保留筛选和页码，清空所有勾选", async () => {
+  const p = await page();
+  await p.search("example");
+  p.select("a40");
+  p.click("next"); await tick(); p.click("next"); await tick(); p.select("a0");
+  assert.match(p.count,/已选 2/);
+  p.gp.close();
+  await p.open();
+  assert.match(p.pager,/3 \/ 3/);
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node(".gp-search input").value,"example");
+  p.gp.close();
+  p.rows.pop();
+  await p.open();
+  assert.match(p.pager,/2 \/ 2/);
+});
+
+test("房卡不可用时同步更新已打开的详情", async () => {
+  const p = await page(2);
+  p.click("details","a0");
+  p.gp.context({...p.ctx,cards:null});
+  assert.match(p.node(".gp-body").innerHTML,/暂时无法确认/);
+});
+
+test("旧详情里的停用操作完成时不能关掉另一个账号的编辑框", async () => {
+  const p = await page(2);
+  let finish;
+  p.api.retire = () => new Promise(resolve => { finish = resolve; });
+  p.click("details","a0"); p.click("retire"); p.click("close");
+  p.click("details","a1"); p.click("edit");
+  const editor = p.node(".gp-dialog");
+  assert.equal(editor.open,true);
+  finish();
+  await tick();
+  assert.equal(editor.open,true);
+  assert.equal(editor.dataset.type,"edit");
+});
+
+test("同一轮的刷新合并为一次读取和一次最终核对", async () => {
+  const p = await page();
+  const before = p.calls.length;
+  await Promise.all(Array.from({length:8},()=>p.gp.refresh()));
+  assert.ok(p.calls.length-before <= 2);
+});
+
+test("在途筛选、手动复核和新搜索合并时保留复核意图，只发最后一个搜索词", async () => {
+  const p = await page(3);
+  const list = p.api.list;
+  let release;
+  p.api.list = req => new Promise(resolve => { release = () => resolve(list(req)); });
+  p.events.change({target:{value:"pending",matches:()=>true}});
+  await tick();
+  const manual = p.gp.refresh();
+  await p.search("unique");
+  assert.equal(p.queries.length,2);
+  p.api.list = list;
+  release();
+  await manual;
+  assert.equal(p.queries.length,3);
+  assert.equal(p.queries.at(-1).query,"unique");
+  assert.equal(p.queries.at(-1).recheck,true);
+  assert.match(p.count,/匹配 1/);
+  await p.search("work");
+  assert.equal(p.queries.at(-1).recheck,undefined);
+});
+
+test("旧读取晚到时不会覆盖重进后显示的列表", async () => {
+  const p = await page(2);
+  const list = p.api.list;
+  let resolve;
+  p.api.list = () => new Promise(r => { resolve = r; });
+  const old = p.gp.refresh();
+  p.gp.close();
+  p.api.list = list;
+  await p.open();
+  resolve({accounts:[],readOnly:false});
+  await old;
+  assert.match(p.count,/共 2 个账号/);
+});
+
+test("同一轮刷新必须展示最后一次变化", async () => {
+  const p = await page(3);
+  const first = p.gp.refresh();
+  p.rows.pop();
+  const last = p.gp.refresh();
+  await Promise.all([first,last]);
+  assert.match(p.count,/共 2 个账号/);
+});
+
+test("修改备注导致筛选条件不再命中时移除对应勾选", async () => {
+  const p = await page();
+  p.api.save = ({form}) => Object.assign(p.rows[0],{note:form.note});
+  await p.search("unique");
+  p.select("a0");
+  p.click("details","a0"); p.click("edit");
+  p.node("#gp-email").value = p.rows[0].email;
+  p.submit({email:p.rows[0].email,note:"different"});
+  await tick();
+  assert.match(p.count,/匹配 0 .*共 41/);
+  assert.doesNotMatch(p.count,/已选/);
+});
+
+test("输入法确认后才更新搜索结果", async () => {
+  const p = await page();
+  const original = p.count;
+  await p.search("unique", true);
+  assert.equal(p.count,original);
+  await p.search("unique");
+  assert.match(p.count,/匹配 1 /);
+});
+
+test("离页期间的完成报告可查看，关闭后不恢复旧勾选和明细", async () => {
+  const p = await page();
+  p.rows[40].hasSession=true;
+  await p.gp.refresh();
+  let finish;
+  p.api.run = () => new Promise(resolve => { finish = resolve; });
+  p.select("a40");
+  p.click("token","a40");
+  p.submit();
+  await tick();
+  p.gp.close();
+  finish({ rows:[{id:"a40",outcome:"failed",text:"模拟结果"}] });
+  await tick();
+  await p.open();
+  assert.equal(p.report,"");
+  assert.match(p.card("a40"),/模拟结果/);
+  assert.doesNotMatch(p.count,/已选/);
+  p.click("dismiss-report");
+  p.gp.close();
+  await p.open();
+  assert.equal(p.report,"");
+  assert.doesNotMatch(p.records,/模拟结果/);
+});
+
+test("本地备注保存返回摘要后无需第二次读库", async () => {
+  const p = await page(2);
+  p.api.save = ({form}) => Object.assign(p.rows[0],{note:form.note});
+  p.click("details","a0"); p.click("edit");
+  p.node("#gp-email").value = p.rows[0].email;
+  p.submit({email:p.rows[0].email,note:"new"});
+  await tick();
+  assert.deepEqual(p.calls,["list","save"]);
+  await p.search("new");
+  assert.match(p.count,/匹配 1 /);
+});
+
+test("编辑未改变字段时无需发送保存或重读，资料确实改变时仍走保存", async () => {
+  const p = await page(2);
+  const email = p.rows[0].email;
+  p.api.save = ({form}) => Object.assign(p.rows[0],form);
+  function edit(fields) {
+    p.click("details","a0"); p.click("edit");
+    p.node("#gp-email").value = email;
+    p.submit({email,note:" unique ",...fields});
+  }
+  edit({}); await tick();
+  assert.deepEqual(p.calls,["list"]);
+  assert.equal(p.node(".gp-dialog").open,false);
+  edit({method:"邮箱注册"}); await tick();
+  assert.deepEqual(p.calls,["list","save","list"]);
+});
+
+test("单条已送达的结果优先于稍后的通信中断，列表取回失败也能关闭结果", async () => {
+  const p = await page(1);
+  p.api.run = ({taskId}) => {
+    const result = {id:"a0",outcome:"yes",text:"已收到的结果"};
+    p.events.progress({payload:{taskId,stage:"done",id:"a0",result}});
+    throw "传输被中断";
+  };
+  p.api.list = () => Promise.reject("读取被中断");
+  p.click("login","a0"); p.submit(); await tick();
+  assert.match(p.notice,/已收到的结果/);
+  assert.doesNotMatch(p.notice,/传输被中断/);
+  p.click("dismiss-report");
+  assert.equal(p.notice,"");
+  assert.match(p.records,/读取被中断/);
+});
+
+test("登录已确认时报告、卡片和详情一致，只刷新列表一次", async () => {
+  const p = await page(1);
+  const a = p.rows[0];
+  a.token = {checkedAt:100,value:false,error:"上一次失败"};
+  await p.gp.refresh();
+  const tasks = [];
+  p.api.run = ({kind}) => {
+    tasks.push(kind);
+    Object.assign(a,{status:"available",hasSession:true,
+      token:{value:true,checkedAt:200,attemptedAt:200},plan:"PLUS",planAt:200,planSource:"token"});
+    return {rows:[{id:a.id,outcome:"yes",planSource:"token",text:"登录成功，Token 有效 · PLUS"}]};
+  };
+  const before = p.calls.length;
+  p.click("login",a.id);
+  const copy = p.node(".gp-dialog").innerHTML;
+  p.submit();
+  await tick();
+  assert.deepEqual(tasks,["login"]);
+  assert.deepEqual(p.calls.slice(before),["run","list"]);
+  assert.equal(p.report,"");
+  assert.match(p.card(a.id),/登录成功.*Token 有效.*PLUS/);
+  assert.match(copy,/自动校验 Token.*套餐/);
+  p.click("details",a.id);
+  for (const html of [p.node("#gp-records").innerHTML,p.node(".gp-dialog").innerHTML]) {
+    assert.match(html,/>可用</);
+    assert.match(html,/Token 有效/);
+    assert.match(html,/PLUS/);
+    assert.doesNotMatch(html,/待确认|上一次失败/);
+  }
+});
+
+test("试用查询失败后，卡片和详情仍显示前置校验确认的 Token、套餐和续期时间", async () => {
+  const p = await page(1);
+  const a = p.rows[0];
+  const stamp = 1_700_000_000;
+  const time = new Intl.DateTimeFormat("zh-CN", {
+    month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false
+  }).format(stamp * 1000);
+  Object.assign(a,{hasSession:true,renewable:true,
+    token:{error:"旧的 Token 错误"},plan:"FREE",planError:"旧套餐错误",
+    trial:{value:false,checkedAt:stamp - 3600}});
+  await p.gp.refresh();
+  p.api.run = ({kind}) => {
+    assert.equal(kind,"trial");
+    Object.assign(a,{status:"available",
+      token:{value:true,checkedAt:stamp,attemptedAt:stamp},
+      plan:"PLUS",planSource:"token",planError:"",planAt:stamp,refreshedAt:stamp});
+    Object.assign(a.trial,{attemptedAt:stamp + 90,error:"试用结果暂不可用"});
+    return {rows:[{id:a.id,outcome:"failed",text:a.trial.error}]};
+  };
+  const before = p.calls.length;
+  p.click("trial",a.id); p.submit(); await tick();
+  assert.deepEqual(p.calls.slice(before),["run","list"]);
+  p.click("details",a.id);
+  const details = p.node(".gp-dialog").innerHTML;
+  for (const html of [p.card(a.id),details]) {
+    assert.match(html,/>可用</);
+    assert.match(html,/Token 有效/);
+    assert.match(html,/PLUS/);
+    assert.match(html,/试用查询失败/);
+    assert.match(html,/上次 无试用资格/);
+    assert.doesNotMatch(html,/旧的 Token 错误|待确认|旧套餐错误|FREE/);
+  }
+  assert.ok(details.includes("最近续期</span><strong>" + time + "</strong>"));
+  assert.ok(details.includes("PLUS · " + time));
+});
+
+test("已停用账号只有重新登录通过后才恢复，套餐缺失仍保留确认记录", async () => {
+  const p = await page(1);
+  const a = p.rows[0];
+  Object.assign(a,{status:"retired",hasSession:true,hasPassword:true,hasMfa:true,renewable:true,token:{value:true,checkedAt:200},
+    plan:"PRO",planAt:100,planSource:"token",planError:"登录会话未返回套餐"});
+  await p.gp.refresh();
+  assert.match(p.card(a.id),/>已停用</);
+  for (const kind of ["token","trial"]) {
+    assert.match(p.card(a.id),new RegExp('data-act="'+kind+'"[^>]*disabled'));
+    p.click(kind,a.id);
+    assert.ok(!p.node(".gp-dialog").open);
+  }
+  p.api.run = () => {
+    a.status="available";
+    return {rows:[{id:a.id,outcome:"yes",planSource:"missing",text:"登录成功，Token 有效 · 登录会话未返回套餐"}]};
+  };
+  p.click("login",a.id);
+  assert.doesNotMatch(p.node(".gp-dialog").innerHTML,/已停用账号保持停用/);
+  p.submit();
+  await tick();
+  assert.equal(p.report,"");
+  assert.match(p.card(a.id),/登录成功，Token 有效 · 登录会话未返回套餐/);
+  assert.doesNotMatch(p.card(a.id),/登录会话返回套餐/);
+  const html = p.node("#gp-records").innerHTML;
+  assert.match(html,/>可用</);
+  assert.doesNotMatch(html,/data-act="(?:token|trial)"[^>]*disabled/);
+  assert.match(html,/class="plan-badge" data-plan="PRO">PRO<\/span>/);
+  assert.doesNotMatch(html,/上次 PRO/);
+});
+
+test("手动停用和授权失效都不允许旧操作、跨页全选和失败重选绕过", async () => {
+  const p = await page(22);
+  p.select("a21");
+  p.click("details","a21");
+  p.rows[21].status="retired";
+  p.rows[20].status="retired";
+  await p.gp.refresh();
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.doesNotMatch(p.count,/已选/);
+  for (const cmd of ["details","edit","copy","reveal","email","retire"]) p.click(cmd,"a21");
+  p.select("a21");
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node(".gp-dialog").open,false);
+  p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  assert.match(p.count,/已选 18/);
+  p.click("next"); await tick();
+  p.select("a1");
+  let sent;
+  p.api.run=({ids})=>{
+    sent=[...ids];
+    return {rows:sent.map(id=>({id,outcome:id==="a1"?"failed":"skip",
+      reason:id==="a1"?"invalidSession":id==="a19"?"retired":"isolated"}))};
+  };
+  p.click("batch-token");await tick();
+  assert.equal(sent.length,19);
+  assert.ok(!sent.includes("a21")&&!sent.includes("a20"));
+  assert.match(p.report,/已停用 1/);
+  assert.match(p.report,/已隔离 17/);
+  assert.match(p.report,/已执行 1\s+跳过 18/);
+  assert.doesNotMatch(p.report,/选中失败项/);
+  p.click("retry");await tick();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.ok(!p.calls.includes("retire")&&!p.calls.includes("reveal"));
+});
+
+test("停用账号只从重登入口补填缺失的登录资料，取消和保存本身不恢复", async () => {
+  const p=await page(1), a=p.rows[0];
+  Object.assign(a,{status:"retired",hasPassword:true,hasMfa:false,token:{value:false}});
+  await p.gp.refresh();
+  const before=p.calls.length;
+  p.click("login",a.id);
+  const panel=p.node(".gp-dialog");
+  assert.match(panel.innerHTML,/补填或更正/);
+  assert.match(panel.innerHTML,/留空保留原值/);
+  p.click("close");
+  assert.deepEqual(p.calls.slice(before),[]);
+  p.click("login",a.id);
+  p.submit();
+  await tick();
+  assert.equal(panel.open,true);
+  assert.match(p.node("#gp-error").textContent,/2FA/);
+  let fields;
+  p.api.repairLogin=req=>{fields={...req};a.hasMfa=true;};
+  p.api.run=()=>({rows:[{id:a.id,outcome:"cancelled"}],cancelled:true});
+  p.submit({mfa:"demo-key"});
+  await tick();
+  assert.deepEqual(p.calls.slice(before),["repairLogin","run","list"]);
+  assert.equal(fields.mfa,"demo-key");
+  assert.ok(!fields.password&&!fields.note);
+  assert.match(p.card(a.id),/>已停用</);
+  assert.doesNotMatch(p.card(a.id),/demo-key/);
+  p.gp.context({...p.ctx,privacy:true});
+  p.click("login",a.id);
+  assert.doesNotMatch(panel.innerHTML,/name="(?:mfa|password)"|demo-key|u0@example/);
+});
+
+test("检查时才能识别的损坏会话也转换成只读摘要，列表与卡片均不可再操作", async () => {
+  const p=await page(2);
+  Object.assign(p.rows[0],{hasSession:true,hasPassword:true,hasMfa:true,plan:"FREE"});
+  await p.gp.refresh();
+  p.api.run=()=>({rows:[{id:"a0",outcome:"skip",reason:"isolated"}]});
+  p.select("a0");
+  p.click("token","a0");p.submit();await tick();
+  for (const view of ["grid","list"]) {
+    p.click(view);
+    assert.match(p.count,/已隔离 1/);
+    assert.doesNotMatch(p.count,/已选/);
+    assert.equal(p.card("a0"),"");
+    const isolated=p.records.split("gp-isolated")[1].split("</article>")[0];
+    assert.match(isolated,/u0@example.test/);
+    assert.match(isolated,/data-plan="FREE">FREE/);
+    assert.doesNotMatch(isolated,/data-pick|data-act|密码|2FA|LINK01/);
+    assert.match(p.card("a1"),/data-act="login"/);
+  }
+});
+
+test("会话损坏的隔离不依赖最近的报告，后续操作和离页均不能恢复按钮", async () => {
+  const p = await page(2);
+  for (const row of p.rows) Object.assign(row,{status:"available",hasSession:true,renewable:true});
+  await p.gp.refresh();
+  p.api.run = () => ({rows:[{id:"a0",outcome:"skip",reason:"isolated"}]});
+  p.click("token","a0"); p.submit(); await tick();
+  p.api.run = () => ({rows:[{id:"a1",outcome:"yes"}]});
+  p.click("token","a1"); p.submit(); await tick();
+  for (const render of [() => p.gp.refresh(), async () => { p.gp.close(); await p.open(); }]) {
+    await render();
+    assert.match(p.count,/已隔离 1/);
+    assert.equal(p.card("a0"),"");
+    assert.match(p.card("a1"),/data-act="token"/);
+  }
+  // 后端已接管隔离。资料重新核实后，旧报告不能继续遮挡新状态。
+  const good = p.rows[0];
+  p.rows[0] = {damaged:true,email:good.email};
+  await p.gp.refresh();
+  p.rows[0] = good;
+  await p.gp.refresh();
+  assert.equal(p.queries.at(-1).recheck,true);
+  assert.match(p.card("a0"),/data-act="token"/);
+});
+
+test("状态筛选使隔离项移出本页时，复核后出现的正常账号不会被临时标记遮住", async () => {
+  const p = await page(2);
+  for (const row of p.rows) Object.assign(row,{status:"available",hasSession:true,renewable:true});
+  p.events.change({target:{value:"available",matches:()=>true}});
+  await tick();
+  const original = p.rows[0];
+  p.api.run = () => {
+    p.rows[0] = {damaged:true,email:original.email};
+    return {rows:[{id:"a0",outcome:"skip",reason:"isolated"}]};
+  };
+  p.click("token","a0"); p.submit(); await tick();
+  assert.match(p.count,/已隔离 1/);
+  assert.equal(p.card("a0"),"");
+  assert.match(p.card("a1"),/data-act="token"/);
+  p.rows[0] = original;
+  await p.gp.refresh();
+  assert.equal(p.queries.at(-1).recheck,true);
+  assert.doesNotMatch(p.count,/已隔离/);
+  assert.match(p.card("a0"),/data-act="token"/);
+});
+
+test("明确失效但停用未保存，保护勾选、按钮、历史和重登提示", async () => {
+  const p = await page(1);
+  const a = p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,hasPassword:true,hasMfa:true,
+    token:{value:true,checkedAt:90},trial:{value:false,checkedAt:80}});
+  await p.gp.refresh();
+  p.select(a.id);
+  p.api.run = () => ({rows:[{id:a.id,reason:"invalidSessionUnsaved",outcome:"failed"}]});
+  p.click("trial",a.id); p.submit(); await tick();
+  p.click("dismiss-report"); await p.gp.refresh();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.match(p.card(a.id),/已停用/);
+  assert.match(p.card(a.id),/停用状态未保存/);
+  assert.match(p.card(a.id),/上次 Token 有效/);
+  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="details"/);
+  p.click("token",a.id);
+  assert.equal(p.node(".gp-dialog").open,false);
+  p.click("login",a.id);
+  assert.match(p.node(".gp-dialog").innerHTML,/先保存停用状态/);
+  p.api.run = () => ({rows:[{id:a.id,outcome:"yes"}]});
+  p.submit(); await tick();
+  assert.match(p.card(a.id),/>可用</);
+  assert.doesNotMatch(p.card(a.id),/未保存/);
+});
+
+test("活动任务刷新时不在批量卡片或详情展示预写的中断提示", async () => {
+  for (const kind of ["token","trial"]) {
+    const p = await page(2);
+    for (const row of p.rows) Object.assign(row,{status:"available",hasSession:true,renewable:true,
+      token:{value:true,checkedAt:50},trial:{value:false,checkedAt:60}});
+    await p.gp.refresh();
+    let finish,taskId;
+    p.api.run = req => new Promise(resolve => { finish=resolve;taskId=req.taskId; });
+    p.select("a0"); p.select("a1"); p.click("batch-"+kind); p.submit(); await tick();
+    const stage = kind === "trial" ? "trialAuth" : kind;
+    p.events.progress({payload:{taskId,id:"a0",stage}});
+    Object.assign(p.rows[0][kind],{attemptedAt:200,error:"上次检查中断，请重新检查"});
+    await p.gp.refresh();
+    assert.doesNotMatch(p.card("a0"),/上次检查中断|检查失败|查询失败/);
+    p.click("details","a0");
+    assert.doesNotMatch(p.node(".gp-dialog").innerHTML,/上次检查中断/);
+    p.click("close");
+    finish({rows:[],cancelled:true}); await tick();
+    assert.match(p.card("a0"),/上次检查中断/);
+  }
+});
+
+test("监听尚未就绪时取消不再发起任务，运行时取消只发送当前任务编号", async () => {
+  let release;
+  const p = await page(1,{listen:new Promise(resolve => {release=resolve;})});
+  let stopped,started,finish;
+  p.api.run = req => new Promise(resolve => {started=req.taskId;finish=resolve;});
+  p.api.cancel = req => {stopped=req.taskId;};
+  p.click("login","a0"); p.submit(); p.click("cancel","a0"); await tick();
+  release(); await tick();
+  assert.equal(p.calls.includes("run"),false);
+  assert.equal(p.calls.includes("cancel"),false);
+  assert.match(p.card("a0"),/已取消/);
+  p.click("login","a0"); p.submit(); await tick();
+  p.click("cancel","a0"); await tick();
+  assert.ok(started);
+  assert.equal(stopped,started);
+  finish({rows:[],cancelled:true}); await tick();
+});
+
+test("停用后旧编辑与确认窗口不能提交，重登成功离开筛选后保留回执", async () => {
+  const p=await page(2);
+  const a=p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,hasMfa:true,hasPassword:true});
+  for (const action of ["edit","token","trial"]) {
+    a.status="available"; await p.gp.refresh();
+    p.click(action,a.id);
+    assert.equal(p.node(".gp-dialog").open,true);
+    a.status="retired"; await p.gp.refresh();
+    assert.equal(p.node(".gp-dialog").open,false);
+    p.submit({note:"stale"});
+  }
+  assert.ok(!p.calls.includes("save") && !p.calls.includes("run"));
+  p.events.change({target:{value:"retired",matches:()=>true}}); await tick();
+  p.api.run=()=>{
+    a.status="available";
+    return {rows:[{id:a.id,outcome:"yes",text:"登录成功，Token 有效 · PLUS"}]};
+  };
+  p.click("login",a.id);p.submit();await tick();
+  assert.match(p.records,/gp-receipt[\s\S]*登录成功，Token 有效/);
+  assert.doesNotMatch(p.records,/data-id="a0"|data-pick="a0"/);
+  assert.match(p.count,/匹配 0/);
+});
+
+test("更正登录资料失败或保存时切入隐私模式，不能继续提交登录", async ()=>{
+  const p=await page(1);
+  Object.assign(p.rows[0],{status:"retired",hasPassword:true,hasMfa:true});
+  await p.gp.refresh();
+  p.click("login","a0");
+  p.api.repairLogin=()=>{throw "保存未完成";};
+  p.submit({password:"fake-value"});await tick();
+  assert.equal(p.node(".gp-dialog").open,true);
+  assert.match(p.node("#gp-error").textContent,/保存未完成/);
+  let resolve;
+  p.api.repairLogin=()=>new Promise(done=>{resolve=done;});
+  p.submit({password:"fake-value"});await tick();
+  p.gp.context({...p.ctx,privacy:true});
+  resolve();await tick();
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.ok(!p.calls.includes("run"));
+  assert.doesNotMatch(p.records,/fake-value|example\.test|unique/);
+  assert.match(p.records,/已停用/);
+});
+
+test("单账号操作的进度和结果只出现在对应卡片或列表行", async () => {
+  const p = await page(2);
+  Object.assign(p.rows[0],{hasSession:true,renewable:true});
+  await p.gp.refresh();
+  for (const kind of ["login","token","trial"]) {
+    let finish;
+    p.api.run = () => new Promise(resolve => { finish = resolve; });
+    p.click(kind,"a0"); p.submit();
+    await tick();
+    assert.equal(p.report,"");
+    assert.match(p.card("a0"),/data-act="cancel"/);
+    assert.doesNotMatch(p.card("a1"),/gp-feedback|data-act="cancel"/);
+    finish({rows:[{id:"a0",outcome:"yes",text:"本次结果 "+kind}]});
+    await tick();
+    p.click("list");
+    assert.equal(p.report,"");
+    assert.ok(p.card("a0").includes("本次结果 "+kind));
+    assert.doesNotMatch(p.card("a1"),/本次结果|gp-feedback/);
+    await p.search("u1@");
+    assert.doesNotMatch(p.records,/本次结果/);
+    await p.search(""); p.click("grid");
+    assert.match(p.card("a0"),/本次结果/);
+    p.click("dismiss-report","a0");
+    assert.doesNotMatch(p.records,/本次结果/);
+  }
+  assert.deepEqual(p.toasts,[]);
+});
+
+test("单账号任务启动失败、取消和停止失败都在该账号提示", async () => {
+  const p = await page(2);
+  p.api.run = () => Promise.reject("本次失败 <test>");
+  p.click("login","a0"); p.submit();
+  await tick();
+  assert.match(p.card("a0"),/本次失败 &lt;test&gt;/);
+  let finish;
+  p.api.run = () => new Promise(resolve => { finish = resolve; });
+  p.api.cancel = () => Promise.reject("停止失败");
+  p.click("login","a1"); p.submit();
+  await tick();
+  p.click("cancel","a1"); await tick();
+  assert.match(p.card("a1"),/停止失败/);
+  p.api.cancel = () => {};
+  p.click("cancel","a1"); await tick();
+  assert.match(p.card("a1"),/正在停止/);
+  finish({cancelled:true,rows:[]});
+  await tick();
+  assert.match(p.card("a1"),/已取消/);
+  assert.doesNotMatch(p.card("a0"),/已取消|正在停止/);
+  assert.equal(p.report,"");
+  assert.deepEqual(p.toasts,[]);
+});
+
+test("从批量入口只选一个账号仍显示顶部报告，包含跳过和正常检查", async () => {
+  const p = await page(1);
+  p.select("a0");
+  p.api.run = () => ({rows:[{id:"a0",outcome:"skip",text:"需登录"}]});
+  p.click("batch-token"); await tick();
+  assert.match(p.report,/需登录 1/);
+  assert.doesNotMatch(p.records,/gp-feedback/);
+  Object.assign(p.rows[0],{hasSession:true,renewable:true});
+  await p.gp.refresh();
+  p.api.run = () => ({rows:[{id:"a0",outcome:"no",text:"无资格"}]});
+  p.click("batch-trial"); p.submit(); await tick();
+  assert.match(p.report,/无资格 1/);
+  assert.doesNotMatch(p.records,/gp-feedback/);
+});
+
+test("登录后自动移出待检查筛选时，原位保留带账号的结果，不占用勾选名额", async () => {
+  const p = await page(2);
+  const filter = value => p.events.change({target:{value,matches:()=>true}});
+  filter("pending"); await tick();
+  p.select("a0");
+  p.api.run = () => {
+    p.rows[0].status = "available";
+    return {rows:[{id:"a0",outcome:"yes",text:"登录成功，Token 有效 · FREE"}]};
+  };
+  p.click("login","a0"); p.submit();
+  await tick();
+  assert.equal(p.report,"");
+  assert.match(p.count,/匹配 1 .*共 2/);
+  assert.doesNotMatch(p.records,/data-pick="a0"/);
+  assert.match(p.records,/gp-receipt[\s\S]*u0@example.test[\s\S]*登录成功/);
+  assert.doesNotMatch(p.card("a1"),/登录成功/);
+  filter("available"); await tick();
+  assert.doesNotMatch(p.records,/gp-receipt/);
+  assert.match(p.card("a0"),/登录成功/);
+});
+
+test("重复与旧任务通知不会推高计数，取消后单列未开始项", async () => {
+  const p = await page(5);
+  let finish, taskId;
+  p.api.run = request => new Promise(resolve => { taskId=request.taskId; finish=resolve; });
+  p.api.cancel = () => {};
+  for (const a of p.rows) p.select(a.id);
+  p.click("batch-token");
+  await tick();
+  const result = {id:"a0",outcome:"skip",text:"已跳过"};
+  const done = id => p.events.progress({payload:{taskId:id,stage:"done",id:"a0",result}});
+  done(taskId-1); done(taskId); done(taskId);
+  await tick();
+  assert.match(p.report,/1\/5/);
+  p.click("cancel");
+  await tick();
+  assert.match(p.report,/正在停止/);
+  finish({cancelled:true,rows:[result,{id:"a1",outcome:"no",text:"已完成"},
+    {id:"a2",outcome:"cancelled",text:"已取消"}]});
+  await tick();
+  assert.match(p.report,/已取消 1/);
+  assert.match(p.report,/未开始 2/);
+  assert.doesNotMatch(p.report,/选中失败项/);
+});
+
+test("离页后返回的旧保存结果不能重新打开弹窗", async () => {
+  const p = await page();
+  let finish;
+  p.api.save = () => new Promise(resolve => { finish = resolve; });
+  p.click("add");
+  p.node("#gp-email").value = "new@example.test";
+  p.node("#gp-after").checked = true;
+  p.submit({email:"new@example.test"});
+  p.gp.close();
+  await p.open();
+  finish({...p.rows[1],hasPassword:true});
+  await tick();
+  assert.equal(p.node(".gp-dialog").open,false);
+});
+
+test("列表刷新失败时仍保留单条结果，重试列表成功后结果回到原卡片", async () => {
+  const p = await page(2), list = p.api.list;
+  p.api.run = () => ({rows:[{id:"a0",outcome:"yes",text:"本次已完成"}]});
+  p.api.list = () => Promise.reject("模拟读取错误");
+  p.click("login","a0"); p.submit(); await tick();
+  assert.match(p.notice,/本次已完成/);
+  assert.match(p.notice,/u0@example\.test/);
+  assert.match(p.records,/模拟读取错误/);
+  assert.doesNotMatch(p.count,/共 0 个账号/);
+  assert.match(p.records,/data-act="refresh"/);
+  assert.doesNotMatch(p.notice,/登录失败/);
+  p.gp.context({...p.ctx,privacy:true});
+  assert.doesNotMatch(p.notice+p.records,/模拟读取错误|example.test/);
+  p.gp.context(p.ctx);
+  p.api.list = list;
+  p.click("refresh"); await tick();
+  assert.equal(p.notice,"");
+  assert.match(p.card("a0"),/本次已完成/);
+  assert.deepEqual(p.calls,["list","run","list","list"]);
+});
+
+test("官方限制先于列表到达时撤销旧勾选和窗口，过期列表和重选不能解除限制",async()=>{
+  const p=await page(2),a=p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,hasPassword:true,hasMfa:true});
+  await p.gp.refresh();
+  p.select("a0");p.select("a1");
+  const list=p.api.list;
+  let finish,release;
+  p.api.list=()=>new Promise(resolve=>{release=()=>resolve(list());});
+  p.api.run=()=>new Promise(resolve=>{finish=resolve;});
+  p.click("trial",a.id);p.submit();await tick();
+  p.click("details",a.id);
+  assert.equal(p.node(".gp-dialog").open,true);
+  finish({rows:[{id:a.id,reason:"officialDisabled",officialReason:"account_deleted",officialAt:360,outcome:"failed"}]});
+  await tick();
+  for(const stage of ["收到结果","旧页返回"]){
+    assert.equal(p.node(".gp-dialog").open,false);
+    assert.match(p.count,/已选 1/);
+    assert.match(p.card(a.id),/官方禁用/);
+    assert.equal(p.card(a.id).split("官方已删除账号").length,2,stage);
+    assert.doesNotMatch(p.card(a.id),/data-pick|已手动停用/);
+    for(const act of ["details","edit","token","trial","reveal","copy"])p.click(act,a.id);
+    assert.equal(p.node(".gp-dialog").open,false);
+    if(stage==="收到结果"){release();await tick();}
+  }
+  p.api.list=list;
+  p.click("login",a.id);
+  assert.match(p.node(".gp-dialog").innerHTML,/补填或更正登录资料/);
+  assert.doesNotMatch(p.node(".gp-dialog").innerHTML,/仍为已停用/);
+  Object.assign(a,{status:"officialDisabled",officialReason:"account_deleted",officialAt:360});
+  p.api.run=()=>{a.status="available";delete a.officialReason;return {rows:[{id:a.id,outcome:"yes"}]};};
+  p.submit();await tick();
+  assert.match(p.card(a.id),/>可用</);
+  assert.doesNotMatch(p.card(a.id),/官方禁用|data-act="(?:token|trial)" disabled/);
+});
+
+test("官方结果未保存时本页保持保护，关闭报告、切换视图和刷新均不能恢复操作",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,hasPassword:true,hasMfa:true});
+  await p.gp.refresh();
+  p.api.run=()=>({rows:[{id:a.id,reason:"officialUnsaved",officialReason:"account_deactivated",officialAt:300,outcome:"failed"}]});
+  p.click("token",a.id);p.submit();await tick();
+  p.click("dismiss-report");p.click("list");await p.gp.refresh();
+  assert.match(p.card(a.id),/官方已禁用账号/);
+  assert.match(p.card(a.id),/未保存/);
+  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:copy|reveal|details)"/);
+  p.click("token",a.id);assert.equal(p.node(".gp-dialog").open,false);
+  p.api.run=()=>({rows:[{id:a.id,outcome:"yes"}]});
+  p.click("login",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/>可用</);
+  assert.doesNotMatch(p.card(a.id),/官方禁用|未保存/);
+});
+
+test("同秒内新的未保存原因优先于上次保存的不同原因",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{status:"officialDisabled",officialReason:"account_deleted",officialAt:300,hasPassword:true,hasMfa:true});
+  await p.gp.refresh();
+  p.api.run=()=>({rows:[{id:a.id,reason:"officialUnsaved",officialReason:"account_deactivated",officialAt:300,outcome:"failed"}]});
+  p.click("login",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/官方已禁用账号/);
+  assert.match(p.card(a.id),/未保存/);
+  assert.doesNotMatch(p.card(a.id),/官方已删除账号/);
+});
+
+test("禁用状态补存后不再显示未保存，旧报告不能覆盖已保存的禁用原因",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,hasPassword:true,hasMfa:true});
+  await p.gp.refresh();
+  p.api.run=()=>({rows:[{id:a.id,reason:"officialUnsaved",officialReason:"account_deleted",officialAt:300,outcome:"failed"}]});
+  p.click("trial",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/未保存/);
+  p.click("login",a.id);
+  assert.match(p.node(".gp-dialog").innerHTML,/先保存官方禁用状态/);
+  p.click("close");
+  Object.assign(a,{status:"officialDisabled",officialReason:"account_deleted",officialAt:300});
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card(a.id),/未保存/);
+  assert.match(p.card(a.id),/官方已删除账号/);
+  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:copy|reveal|details)"/);
+});
+
+test("关闭本次错误只收起提示，保留上次结果和官方原因，后续新错误仍可见",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{status:"officialDisabled",officialReason:"account_deleted",officialAt:300,
+    hasPassword:true,hasMfa:true,token:{value:true,checkedAt:60},trial:{value:false,checkedAt:120}});
+  await p.gp.refresh();
+  for(const attempted of [600,900]){
+    p.api.run=()=>{
+      Object.assign(a,{loginError:"本次超时",loginAttemptedAt:attempted});
+      return {rows:[{id:a.id,outcome:"failed",text:"本次超时"}]};
+    };
+    p.click("login",a.id);p.submit();await tick();
+    assert.equal(p.card(a.id).split("本次超时").length,2);
+    p.click("dismiss-report",a.id);p.click("list");
+    assert.doesNotMatch(p.card(a.id),/本次超时/);
+    assert.match(p.card(a.id),/官方已删除账号/);
+    assert.equal(p.card(a.id).split(">上次<").length,3);
+    assert.match(p.card(a.id),/Token 有效/);
+    assert.match(p.card(a.id),/无试用资格/);
+  }
+});
+
+test("列表返回前关闭本次失败，刷新和切换视图不重弹，后续失败仍提示",async()=>{
+  const p=await page(1),a=p.rows[0],list=p.api.list;
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,token:{value:true,checkedAt:60}});
+  await p.gp.refresh();
+  let release;
+  p.api.list=()=>new Promise(resolve=>{release=()=>resolve(list());});
+  p.api.run=()=>{
+    Object.assign(a.token,{attemptedAt:120,error:"单次超时"});
+    return {rows:[{id:a.id,outcome:"failed",text:a.token.error}]};
+  };
+  p.click("token",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/单次超时/);
+  p.click("dismiss-report",a.id);
+  assert.match(p.card(a.id),/>上次</);
+  release();await tick();
+  p.api.list=list;
+  await p.gp.refresh();p.click("list");
+  assert.match(p.card(a.id),/>上次</);
+  assert.doesNotMatch(p.card(a.id),/单次超时/);
+  Object.assign(a.token,{attemptedAt:180,error:"再次超时"});
+  await p.gp.refresh();
+  assert.match(p.card(a.id),/再次超时/);
+  p.click("dismiss-issue",a.id);
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card(a.id),/再次超时/);
+  p.click("token",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/单次超时/);
+});
+
+test("批量报告分开统计官方跳过和本次官方拒绝，失败重选排除两种受限结果",async()=>{
+  const p=await page(4);
+  p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  p.api.run=()=>({rows:[
+    {id:"a0",outcome:"skip",reason:"officialDisabled"},
+    {id:"a1",outcome:"failed",reason:"officialDisabled",officialReason:"account_deleted",officialAt:420},
+    {id:"a2",outcome:"failed",reason:"officialUnsaved",officialReason:"account_deactivated",officialAt:430},
+    {id:"a3",outcome:"failed",text:"本次超时"}
+  ]});
+  p.click("batch-token");await tick();
+  assert.match(p.report,/官方禁用 1/);
+  assert.match(p.report,/需登录 0/);
+  assert.match(p.report,/跳过 1/);
+  assert.match(p.report,/失败 3/);
+  p.click("expand");
+  assert.match(p.report,/官方已删除账号/);
+  assert.match(p.report,/官方已禁用账号.*未保存/);
+  p.click("retry");await tick();
+  assert.match(p.count,/已选 1/);
+  assert.match(p.card("a3"),/data-pick="a3".*checked/);
+  for(const id of ["a0","a1","a2"])assert.doesNotMatch(p.card(id),/data-pick/);
+});
+
+test("已确认授权失效的结果先于列表到达时，立即关闭旧窗口并停用检查", async () => {
+  const p=await page(2);
+  const a=p.rows[0], list=p.api.list;
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,token:{value:true,checkedAt:100}});
+  await p.gp.refresh();
+  let finish,release;
+  p.api.list=()=>new Promise(resolve=>{release=()=>resolve(list());});
+  p.api.run=()=>new Promise(resolve=>{finish=resolve;});
+  p.click("token",a.id);p.submit();await tick();
+  p.click("details",a.id);
+  assert.equal(p.node(".gp-dialog").open,true);
+  finish({rows:[{id:a.id,reason:"invalidSession",outcome:"no"}]});
+  await tick();
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.match(p.card(a.id),/>已停用</);
+  assert.doesNotMatch(p.card(a.id),/data-act="(?:details|copy|reveal|edit)"/);
+  for (const kind of ["token","trial"]) {
+    assert.ok(p.card(a.id).includes(`data-act="${kind}" disabled`));
+    p.click(kind,a.id);
+    assert.equal(p.node(".gp-dialog").open,false);
+  }
+  Object.assign(a,{status:"retired",hasSession:false,token:{value:false,checkedAt:300}});
+  release();await tick();
+  assert.match(p.card(a.id),/授权异常/);
+  assert.doesNotMatch(p.card(a.id),/已手动停用/);
+});
+
+test("任务先结束、列表迟迟未返回时，单条和批量结果都已可见", async () => {
+  for (const batch of [false,true]) {
+    const p = await page(2), list = p.api.list;
+    let release;
+    p.api.list = () => new Promise(resolve => {release = () => resolve(list());});
+    p.api.run = () => ({rows:[{id:"a0",outcome:"skip",text:"本次核对已结束"}]});
+    if (batch) { p.select("a0"); p.click("batch-token"); }
+    else { p.click("login","a0"); p.submit(); }
+    await tick();
+    const html = batch ? p.report : p.card("a0");
+    assert.match(html,batch ? /已完成/ : /本次核对已结束/);
+    assert.doesNotMatch(html,/data-act="cancel"/);
+    release(); await tick();
+    assert.deepEqual(p.calls,["list","run","list"]);
+  }
+});
+
+test("隐藏执行中的账号时临时提示可以定位或取消，恢复可见后只在卡片显示", async () => {
+  const p = await page(41);
+  let finish, taskId;
+  p.api.run = request => new Promise(resolve => { finish=resolve; taskId=request.taskId; });
+  p.api.cancel = () => {};
+  p.click("login","a40"); p.submit(); await tick();
+  assert.equal(p.notice,"");
+  await p.search("unique");
+  p.events.progress({payload:{id:"a40",stage:"token",taskId}});
+  assert.match(p.notice,/u40@example\.test/);
+  assert.match(p.notice,/正在校验 Token/);
+  assert.match(p.notice,/data-act="cancel"/);
+  assert.match(p.notice,/data-act="locate"/);
+  p.click("locate"); await tick();
+  assert.equal(p.notice,"");
+  assert.match(p.card("a40"),/data-act="cancel"/);
+  p.click("next"); await tick();
+  assert.match(p.notice,/data-act="cancel"/);
+  p.click("cancel"); await tick();
+  assert.match(p.notice,/正在停止/);
+  finish({cancelled:true,rows:[]}); await tick();
+  assert.equal(p.notice,"");
+  p.click("prev"); await tick();
+  assert.match(p.card("a40"),/登录已取消/);
+  assert.equal(p.calls.filter(x => x === "cancel").length,1);
+});
+
+test("整批均已完成后才返回的取消标记不能把报告改成已取消", async () => {
+  const p = await page(2);
+  p.select("a0"); p.select("a1");
+  p.api.run = () => ({cancelled:true,rows:[
+    {id:"a0",outcome:"skip",text:"跳过"}, {id:"a1",outcome:"failed",text:"未完成检查"}
+  ]});
+  p.click("batch-token"); await tick();
+  assert.match(p.report,/已完成\s*2\/2/);
+  assert.doesNotMatch(p.report,/已取消|未开始/);
+  p.api.run = () => ({cancelled:false,rows:[
+    {id:"a0",outcome:"skip"},{id:"a1",outcome:"cancelled"}
+  ]});
+  p.click("batch-token"); await tick();
+  assert.match(p.report,/已取消 1/);
+});
+
+test("批量中断保留已送达结果，其余标为待确认，跳过事件不反复读取列表", async () => {
+  const p = await page(6);
+  p.rows.forEach(a => p.select(a.id));
+  p.api.run = async ({taskId}) => {
+    for (const {id} of p.rows.slice(0,5)) {
+      p.events.progress({payload:{id,taskId,stage:"done",result:{id,outcome:"skip",text:"跳过此项"}}});
+      await tick();
+    }
+    throw "模拟中断";
+  };
+  p.click("batch-token");
+  for (let i=0;i<8;i++) await tick();
+  assert.deepEqual(p.calls,["list","run","list"]);
+  assert.match(p.report,/5\/6/);
+  assert.match(p.report,/需登录 5/);
+  assert.match(p.report,/待确认 1/);
+  assert.doesNotMatch(p.report,/未开始|已取消/);
+  p.click("expand");
+  assert.match(p.report,/跳过此项/);
+});
+
+test("无状态筛选时跨页进度不触发多余读取，本页仍刷新，结束统一核对", async () => {
+  const p=await page(24);
+  let finish,taskId;
+  p.select("a23"); p.click("next"); await tick();
+  p.select("a3"); p.select("a2");
+  p.api.run = request => new Promise(resolve => {finish=resolve;taskId=request.taskId;});
+  p.click("batch-token"); await tick();
+  const rows=[];
+  const done=id=>{
+    const result={id,outcome:"no",text:"结果"};
+    rows.push(result);
+    p.events.progress({payload:{id,taskId,stage:"done",result}});
+  };
+  const before=p.queries.length;
+  done("a23");
+  await new Promise(resolve=>setTimeout(resolve,320));
+  assert.equal(p.queries.length,before);
+  done("a3");
+  await new Promise(resolve=>setTimeout(resolve,320));
+  assert.equal(p.queries.length,before+1);
+  finish({rows:rows.concat({id:"a2",outcome:"skip"})}); await tick();
+  assert.equal(p.queries.length,before+2);
+  assert.match(p.report,/已完成\s*3\/3/);
+});
+
+test("收到个别取消结果后通信中断，无法确认剩余项是否开始", async () => {
+  const p = await page(2);
+  p.select("a0"); p.select("a1");
+  p.api.run = ({taskId}) => {
+    const result = {id:"a0",outcome:"cancelled",text:"终止"};
+    p.events.progress({payload:{taskId,stage:"done",id:"a0",result}});
+    throw "模拟通信中断";
+  };
+  p.click("batch-token"); await tick();
+  assert.match(p.report,/已取消 1/);
+  assert.match(p.report,/待确认 1/);
+  assert.doesNotMatch(p.report,/未开始/);
+  assert.deepEqual(p.calls,["list","run","list"]);
+});
+
+test("明细每页 20 条，跨页统计和选中失败项与账号分页相互独立", async () => {
+  const p = await page(80);
+  for (let i=0;i<4;i++) {
+    p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+    if (i<3) { p.click("next"); await tick(); }
+  }
+  p.api.run = ({ids}) => ({rows:ids.map((id,i) => ({
+    id,outcome:i%20 ? "skip":"failed",text:"明细编号-"+i+"-结束"
+  }))});
+  p.click("batch-token"); await tick();
+  assert.doesNotMatch(p.report,/明细编号/);
+  p.click("expand");
+  assert.equal((p.report.match(/明细编号/g)||[]).length,20);
+  assert.match(p.report,/明细编号-0-结束/);
+  assert.match(p.report,/1 \/ 4/);
+  assert.match(p.report,/失败 4/);
+  p.click("report-next");
+  assert.doesNotMatch(p.report,/明细编号-0-结束/);
+  assert.match(p.report,/明细编号-20-结束/);
+  assert.match(p.pager,/4 \/ 4/);
+  p.click("report-next"); p.click("report-next");
+  assert.match(p.report,/明细编号-79-结束/);
+  p.click("report-prev");
+  assert.match(p.report,/3 \/ 4/);
+  assert.deepEqual(p.calls,["list","list","list","list","run","list"]);
+  p.click("retry"); await tick();
+  assert.match(p.count,/已选 4/);
+});
+
+test("隐私切换后批量明细、失败提示和刷新错误不外泄原文", async () => {
+  const p = await page(2);
+  const raw = "PRIVATE-DETAIL <detail>";
+  p.select("a0"); p.select("a1");
+  p.api.run = () => ({rows:[{id:"a0",outcome:"failed",text:raw},{id:"a1",outcome:"skip",text:raw}]});
+  p.click("batch-token"); await tick(); p.click("expand");
+  assert.match(p.report,/PRIVATE-DETAIL &lt;detail&gt;/);
+  p.gp.context({...p.ctx,privacy:true});
+  assert.doesNotMatch(p.report,/PRIVATE-DETAIL|example.test/);
+  assert.match(p.report,/失败 1/);
+  p.api.list = () => Promise.reject(raw);
+  await p.gp.refresh();
+  assert.doesNotMatch(p.records+p.report,/PRIVATE-DETAIL/);
+  assert.match(p.records,/读取失败|刷新失败/);
+});
+
+test("连续打字只绘制一次加载提示，按回车立即提交，输入法选字时不抢先搜索", async () => {
+  const p = await page();
+  const target = p.node(".gp-search input");
+  target.type = "search";
+  const type = value => {
+    target.value = value;
+    p.events.input({target,inputType:"insertText"});
+  };
+  const enter = (isComposing = false) => p.events.keydown({target,key:"Enter",isComposing});
+  type("w");
+  p.node("#gp-records").innerHTML = "loading";
+  type("wo"); type("work");
+  assert.equal(p.records,"loading");
+  enter(true);
+  assert.equal(p.queries.length,1);
+  enter(); enter();
+  assert.equal(p.queries.at(-1).query,"work");
+  await new Promise(resolve => setTimeout(resolve,140));
+  assert.equal(p.queries.length,2);
+  assert.match(p.count,/匹配 40 /);
+});
+
+test("粘贴完整搜索词立即查询，取消先前的输入计时，连续粘贴只接续最新条件", async () => {
+  const p = await page();
+  const list = p.api.list;
+  let finish;
+  p.api.list = req => req.query === "work" ? new Promise(resolve => {
+    finish = () => resolve(list(req));
+  }) : list(req);
+  const input = (value,inputType) => p.events.input({inputType,target:{type:"search",value}});
+  input("w","insertText");
+  input("work","insertFromPaste");
+  assert.deepEqual(p.queries.map(q => q.query),["","work"]);
+  input("u40","insertFromPaste");
+  input("unique","insertFromPaste");
+  assert.equal(p.queries.length,2);
+  finish();
+  await tick();
+  assert.deepEqual(p.queries.map(q => q.query),["","work","unique"]);
+  assert.match(p.count,/匹配 1 /);
+  await new Promise(resolve => setTimeout(resolve,140));
+  assert.equal(p.queries.length,3);
+});
+
+test("关闭页面或开启隐私模式时，迟到的粘贴搜索不能重建卡片或暴露邮箱", async () => {
+  for (const action of ["close","privacy"]) {
+    const p = await page();
+    const list = p.api.list;
+    let finish;
+    p.api.list = req => !req.query ? list(req) : new Promise(resolve => {
+      finish = () => resolve(list(req));
+    });
+    p.events.input({inputType:"insertFromPaste",target:{type:"search",value:"unique"}});
+    assert.equal(typeof finish,"function");
+    if (action === "close") p.gp.close();
+    else p.gp.context({...p.ctx,privacy:true});
+    await tick();
+    const html = p.records;
+    finish();
+    await tick();
+    assert.equal(p.records,html);
+    assert.doesNotMatch(p.records,/example\.test|unique/);
+  }
+});
+
+test("搜索只保留一个在途读取和最后一项，旧查询结束后不能覆盖新条件", async () => {
+  const p = await page(41);
+  assert.deepEqual(p.queries,[{action:"list",page:1,query:"",filter:null}]);
+  assert.equal((p.records.match(/data-pick=/g)||[]).length,20);
+  assert.match(p.records,/u40@example/);
+  assert.doesNotMatch(p.records,/u0@example/);
+  const list = p.api.list;
+  let late;
+  p.api.list = req => req.query==="work" ? new Promise(resolve=>{late=()=>resolve(list(req));}) : list(req);
+  await p.search("work");
+  await p.search("u40");
+  await p.search("uni");
+  await p.search("unique");
+  assert.deepEqual(p.queries.map(q=>q.query),["","work"]);
+  late(); await tick();
+  assert.deepEqual(p.queries.map(q=>q.query),["","work","unique"]);
+  assert.equal(p.queries.at(-1).query,"unique");
+  assert.match(p.count,/匹配 1 .*共 41/);
+  assert.match(p.records,/u0@example/);
+  assert.doesNotMatch(p.records,/u40@example/);
+  assert.match(p.count,/匹配 1 .*共 41/);
+});
+
+test("旧搜索在新防抖期间返回不会重放旧条件，过期失败也不会清空新结果",async()=>{
+  const p=await page(21);
+  const list = p.api.list;
+  let reject;
+  p.api.list = req => req.query==="work" ? new Promise((_,fail)=>{reject=fail;}) : list(req);
+  await p.search("work");
+  const last=p.search("unique");
+  reject("旧搜索失败");
+  await last;
+  assert.deepEqual(p.queries.map(q=>q.query),["","work","unique"]);
+  assert.match(p.count,/匹配 1 /);
+  assert.doesNotMatch(p.records,/旧搜索失败/);
+});
+
+test("隐私打开时撤销待返回的搜索，清空输入并拒绝迟到的详情", async () => {
+  const p=await page();
+  const list=p.api.list;
+  let late;
+  p.api.list=req=>req.query ? new Promise(resolve=>{late=()=>resolve(list(req));}) : list(req);
+  await p.search("u40@");
+  p.gp.context({...p.ctx,privacy:true});
+  await tick();
+  assert.equal(p.node(".gp-search input").value,"");
+  assert.equal(p.queries.at(-1).query,"");
+  late(); await tick();
+  assert.doesNotMatch(p.records,/example\.test|unique|work|LINK01/);
+  assert.match(p.count,/共 41/);
+  assert.doesNotMatch(p.count,/匹配/);
+});
+
+test("重复房卡快照不重绘，选字与快速输入只读最后一次", async () => {
+  const p=await page();
+  const grid=p.node("#gp-records");
+  const previous=grid.innerHTML;
+  grid.innerHTML="unchanged";
+  p.gp.context({...p.ctx,cards:p.ctx.cards.map(a=>({...a}))});
+  assert.equal(grid.innerHTML,"unchanged");
+  grid.innerHTML=previous;
+  const target={type:"search",value:"w"};
+  p.events.compositionstart({target});
+  p.events.input({target});
+  assert.equal(p.queries.length,1);
+  p.events.compositionend({target});
+  await Promise.all([p.search("wo"),p.search("work")]);
+  assert.equal(p.queries.length,2);
+  assert.equal(p.queries.at(-1).query,"work");
+  p.search("unique");
+  p.gp.close();
+  await new Promise(resolve=>setTimeout(resolve,180));
+  assert.equal(p.queries.length,2);
+  await p.open();
+  assert.equal(p.queries.at(-1).query,"unique");
+  assert.match(p.count,/匹配 1 /);
+});
+
+test("末页唯一命中项编辑后回到上一页，并立即清除已移出的勾选", async () => {
+  const p=await page(41);
+  p.rows[0].note="work";
+  await p.search("work");
+  p.click("next"); await tick(); p.click("next"); await tick();
+  p.select("a0");
+  p.api.save=({form})=>Object.assign(p.rows[0],{note:form.note});
+  p.click("details","a0"); p.click("edit");
+  p.node("#gp-email").value=p.rows[0].email;
+  p.submit({email:p.rows[0].email,note:"other"});
+  await tick();
+  assert.match(p.pager,/2 \/ 2/);
+  assert.equal((p.records.match(/data-pick=/g)||[]).length,20);
+  assert.match(p.count,/匹配 40 .*共 41/);
+  assert.doesNotMatch(p.count,/已选/);
+});
+
+test("跨页已有的邮箱不能预览为可关联，迟到的查重结果不污染新表单",async () => {
+  const p=await page(41);
+  p.click("add");
+  const input=p.node("#gp-email");
+  input.id="gp-email";
+  input.value="u0@example.test";
+  p.events.input({target:input});
+  const wait=()=>new Promise(resolve=>setTimeout(resolve,200));
+  await wait();
+  assert.match(p.node("#gp-link").textContent,/已有同邮箱账号/);
+  let finish;
+  p.api.contains=()=>new Promise(resolve=>{finish=resolve;});
+  input.value="new@example.test";
+  p.events.input({target:input}); await wait();
+  p.click("close"); p.click("add");
+  input.value="other@example.test";
+  finish(true); await tick();
+  assert.doesNotMatch(p.node("#gp-link").textContent,/已有同邮箱/);
+});
+
+test("无账号、无匹配和读取失败分别显示，拒绝全量或页码异常的响应",async () => {
+  const p=await page(0);
+  assert.match(p.records,/还没有 GPT 账号/);
+  const full=await page(41);
+  await full.search("absent");
+  assert.match(full.records,/没有匹配的账号/);
+  full.api.list=()=>({accounts:full.rows,readOnly:false,page:1,pages:3,total:41,matched:41,damaged:0});
+  await full.gp.refresh();
+  assert.match(full.records,/分页数据异常/);
+  assert.doesNotMatch(full.records,/example\.test/);
+});

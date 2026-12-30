@@ -1,0 +1,591 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { runInNewContext } = require("node:vm");
+
+const source = name => readFileSync(join(__dirname, "..", "ui", name), "utf8");
+const controller = () => Array.from(source("index.html").matchAll(/<script src="(gpt(?:-[\w-]+)?\.js)"/g),
+  match => source(match[1])).join("\n");
+const window = {};
+for (const name of ["mail-model.js", "gpt-model.js", "gpt-view.js"]) {
+  runInNewContext(source(name), { window, URL });
+}
+const { GptModel: model, GptView: view } = window;
+function account(changes = {}) {
+  return {
+    id: "a", email: "A@example.test", note: "工作账号", status: "pending",
+    token: { value: null }, trial: { value: null }, hasMfa: true, hasPassword: true,
+    ...changes,
+  };
+}
+function state(changes = {}) {
+  return { privacy: false, selected: new Set(), links: new Map(), ...changes };
+}
+function assertBadge(html, tier, name = tier) {
+  const meta = html.match(/<div class="gp-meta">([\s\S]*?)<\/div>/)?.[1].trim();
+  assert.ok(meta?.startsWith(`<span class="plan-badge" data-plan="${tier}">${name}</span>`),meta);
+  assert.doesNotMatch(meta,/上次|data-plan-key|gp-state/);
+}
+
+test("官方禁用保留具体原因和发生时间，凭据锁定且只允许重新登录", () => {
+  assert.equal(model.labels.officialDisabled,"官方禁用");
+  assert.equal(model.labels.retired,"已停用");
+  for (const [officialReason,reason] of [["account_deleted","官方已删除账号"],["account_deactivated","官方已禁用账号"]]) {
+    const a = account({status:"officialDisabled",officialReason,officialAt:600,hasSession:true,renewable:true,plan:"PLUS",
+      token:{value:true,checkedAt:60},trial:{value:false,checkedAt:120},loginError:"PRIVATE",loginAttemptedAt:900});
+    assert.equal(model.selectable(a),false);
+    for (const privacy of [false,true]) {
+      const html = view.card(a,state({privacy}));
+      assert.match(html,/class="gp-state officialDisabled"/);
+      assert.equal(html.split(reason).length,2);
+      assert.ok(html.indexOf(reason) > html.indexOf("无试用资格"));
+      assert.ok(html.indexOf("登录失败") > html.indexOf(reason));
+      for (const stamp of [60,120,600,900]) assert.ok(html.includes(view.time(stamp)));
+      assertBadge(html,"PLUS");
+      assert.doesNotMatch(html,/undefined|已手动停用|data-pick|data-act="(?:details|edit|reveal|copy|email|retire)"/);
+      if (privacy) assert.doesNotMatch(html,/PRIVATE|工作账号|A@example/);
+      assert.match(html,/data-act="login"[^>]*>.*重新登录/);
+      for (const kind of ["token","trial"]) {
+        assert.equal(model.canCheck(a,kind),false);
+        assert.ok(html.includes(`data-act="${kind}" disabled`));
+      }
+    }
+  }
+  const unknown=view.card(account({status:"officialDisabled",loginAt:720}),state());
+  assert.match(unknown,/官方禁用/);
+  assert.doesNotMatch(unknown,/官方已删除账号|已手动停用/);
+  assert.ok(!unknown.includes(view.time(720)));
+});
+
+function resultCells(html) {
+  const cells = [...html.matchAll(/<div class="gp-result[ "][^>]*>([\s\S]*?)<\/div>/g)].map(m=>m[1]);
+  assert.equal(cells.length,2);
+  return cells;
+}
+
+test("两栏在提示上方，只有未获新结论的一栏标上次，确认时间和失败时间不混用",()=>{
+  const a=account({status:"available",hasSession:true,renewable:true,plan:"PLUS",
+    token:{value:true,checkedAt:120},trial:{value:false,checkedAt:300}});
+  for (const kind of ["token","trial"]) {
+    const entry={...a[kind],error:"请求超时",attemptedAt:540};
+    const html=view.card({...a,[kind]:entry},state());
+    const [left,right]=resultCells(html);
+    assert.match(left,/Token 有效/);
+    assert.match(right,/无试用资格/);
+    assert.equal(left.includes(">上次<"),kind==="token");
+    assert.equal(right.includes(">上次<"),kind==="trial");
+    assert.ok(left.includes(view.time(120)) && right.includes(view.time(300)));
+    assert.ok(!(left+right).includes(view.time(540)));
+    assert.ok(html.indexOf("请求超时")>html.indexOf("无试用资格"));
+    assert.ok(html.indexOf(view.time(540))>html.indexOf("无试用资格"));
+    assert.ok(html.indexOf("<footer>")>html.indexOf("请求超时"));
+  }
+  const empty=view.card(account({token:{value:null,attemptedAt:540,error:"请求超时"}}),state());
+  const [token]=resultCells(empty);
+  assert.match(token,/暂无记录/);
+  assert.doesNotMatch(token,/上次|Token 失效/);
+  assert.ok(!token.includes(view.time(540)));
+});
+
+test("试用受限与明确无资格分开，登录失败后确认过的栏独立恢复",()=>{
+  const a=account({hasSession:true,status:"available",loginError:"登录超时",loginAttemptedAt:400,
+    token:{value:true,checkedAt:300},trial:{value:false,checkedAt:100}});
+  assert.ok(resultCells(view.card(a,state())).every(s=>s.includes(">上次<")));
+  a.token.checkedAt=500;
+  for (const value of [false,true]) {
+    a.trial={value,checkedAt:100,error:"原文",attemptedAt:520,restricted:true};
+    const html=view.card(a,state());
+    const [token,trial]=resultCells(html);
+    assert.doesNotMatch(token,/上次/);
+    assert.match(trial,/>上次</);
+    assert.ok(trial.includes(value?"有试用资格":"无试用资格"));
+    assert.equal(html.split("试用查询受限").length,2);
+    assert.doesNotMatch(html,/原文|已手动停用/);
+  }
+  a.trial={value:false,checkedAt:640};
+  assert.ok(resultCells(view.card(a,state())).every(s=>!s.includes(">上次<")));
+  a.status="retired";
+  a.token={value:false,checkedAt:720};
+  const [token,trial]=resultCells(view.card(a,state()));
+  assert.match(token,/Token 失效/);
+  assert.doesNotMatch(token,/上次/);
+  assert.match(trial,/>上次</);
+});
+
+test("没有可信时间的登录错误不能把已确认的 Token 和试用标为上次",()=>{
+  for (const loginAttemptedAt of [undefined,0,-1,Number.MAX_SAFE_INTEGER]) {
+    const a=account({status:"available",hasSession:true,loginError:"无法确认",loginAttemptedAt,
+      token:{value:true,checkedAt:240,attemptedAt:240},trial:{value:false,checkedAt:300,attemptedAt:300}});
+    const html=view.card(a,state());
+    assert.ok(resultCells(html).every(cell=>!cell.includes(">上次<")));
+    assert.doesNotMatch(html,/无法确认/);
+    a.status="officialDisabled";
+    assert.ok(resultCells(view.card(a,state())).every(cell=>cell.includes(">上次<")));
+  }
+});
+
+test("前置校验未完成时两栏回看，独立校验成功只恢复 Token 栏",()=>{
+  const a=account({status:"available",hasSession:true,
+    token:{value:true,checkedAt:180},trial:{value:false,checkedAt:120,attemptedAt:360,error:"超时",precheckFailed:true}});
+  const html=view.card(a,state());
+  assert.ok(resultCells(html).every(cell=>cell.includes(">上次<")));
+  assert.equal(html.split("超时").length,2);
+  assert.match(html,/试用前 Token 校验失败/);
+  a.token.checkedAt=480;
+  const [left,right]=resultCells(view.card(a,state()));
+  assert.doesNotMatch(left,/上次/);
+  assert.match(right,/>上次</);
+  const retry=account({status:"officialDisabled",officialAt:360,officialReason:"account_deleted",
+    loginAttemptedAt:360,loginError:"登录中断"});
+  assert.match(view.card(retry,state()),/登录中断/);
+});
+
+test("重新登录只确认了 Token，试用保留上次，无法核实时间时不伪造历史",()=>{
+  const a=account({status:"available",hasSession:true,loginAt:500,token:{value:true,checkedAt:500},
+    trial:{value:false,checkedAt:100}});
+  const [left,right]=resultCells(view.card(a,state()));
+  assert.doesNotMatch(left,/上次/);
+  assert.match(right,/>上次<.*无试用资格/);
+  a.trial.checkedAt=600;
+  assert.doesNotMatch(resultCells(view.card(a,state()))[1],/上次/);
+  a.token={value:true,checkedAt:Number.MAX_SAFE_INTEGER,error:"超时"};
+  const absent=resultCells(view.card(a,state()))[0];
+  assert.match(absent,/暂无记录/);
+  assert.doesNotMatch(absent,/上次|Token 有效/);
+});
+
+test("官方跳过单列统计，结果更正时同步原因和时间，禁止选中失败项",()=>{
+  const rows=[
+    {id:"a",outcome:"skip",reason:"officialDisabled"},
+    {id:"b",outcome:"failed",reason:"officialDisabled",officialAt:100,officialReason:"account_deleted"},
+    {id:"c",outcome:"failed",reason:"officialUnsaved",officialAt:200,officialReason:"account_deactivated"},
+  ];
+  const report=model.reportData(rows);
+  assert.equal(report.skipped.officialDisabled,1);
+  assert.equal(report.retryable,0);
+  assert.match(view.rowText("token",rows[0],true),/官方禁用.*跳过/);
+  assert.match(view.rowText("trial",rows[1],true),/官方已删除账号/);
+  assert.match(view.rowText("login",rows[2],true),/官方已禁用账号.*未保存/);
+  const next={...rows[1],officialAt:500,officialReason:"account_deactivated"};
+  model.finishReport(report,[rows[0],next,rows[2]]);
+  assert.equal(report.byId.get("b"),next);
+});
+
+test("关联只接受双方唯一的完整邮箱，不依赖当前分页", () => {
+  const user = account();
+  const cards = [{ email:" a@EXAMPLE.test ", accountKey: "A" }];
+  assert.equal(model.associations(cards,[user]).get("a@example.test"), "A");
+  assert.equal(model.associations(cards,[user,user]).get("a@example.test"), null);
+  assert.equal(model.associations(cards.concat(cards),[user]).get("a@example.test"), null);
+  assert.equal(model.associations([{email:"a***@example.test",accountKey:"a"}],[user]).size, 0);
+  assert.equal(view.linked(state({links:null}),user.email),"暂时无法确认");
+  assert.equal(view.linked(state({links:model.associations(cards,[user]),privacy:true}),user.email),"已隐藏");
+});
+
+test("本地报告分页和去重计数相互独立", () => {
+  const report=model.reportData();
+  for(let i=0;i<41;i++){
+    const row={id:String(i),outcome:i%2?"no":"yes",planSource:"token"};
+    model.addResult(report,row);
+    model.addResult(report,row);
+  }
+  assert.equal(report.rows.length,41);
+  assert.equal(report.counts.yes,21);
+  assert.equal(report.counts.no,20);
+  assert.equal(model.reportPage(report.rows,3,20).rows[0].id,"40");
+  assert.equal(model.reportPage(report.rows,4,20).current,3);
+  assert.equal(model.reportPage([],4,20).current,1);
+});
+
+test("最终报告复用一致的进度，补齐漏报，并以最终的顺序、文案和统计为准", () => {
+  const first = {id:"a",outcome:"yes",text:"确认",planSource:"token",renewed:true};
+  const second = {id:"b",outcome:"cancelled",text:"已停止"};
+  const data = model.reportData([first]);
+  const {rows,byId} = data;
+  model.finishReport(data,[{...first},second]);
+  assert.equal(data.rows,rows);
+  assert.equal(data.byId,byId);
+  assert.equal(data.rows[0],first);
+  assert.equal(data.counts.yes,1);
+  assert.equal(data.counts.cancelled,1);
+  assert.equal(data.plans.renewed,1);
+  model.finishReport(data,[{...first,text:"最终确认"},second]);
+  assert.equal(data.byId.get("a").text,"最终确认");
+  model.finishReport(data,[{id:"b",outcome:"no"},{id:"b",outcome:"yes"}]);
+  assert.equal(data.rows.length,1);
+  assert.equal(data.byId.has("a"),false);
+  assert.equal(data.counts.no,1);
+  assert.equal(data.counts.yes,0);
+  assert.equal(data.counts.cancelled,undefined);
+  assert.equal(data.plans.renewed,0);
+});
+
+test("隐私模式不展示邮箱备注、房卡键和敏感操作，普通视图转义用户内容", () => {
+  const a = account({note:"<img src=bad>"});
+  const links = new Map([["a@example.test","card-private"]]);
+  const visible = view.card(a,state({links}));
+  assert.match(visible,/&lt;img src=bad&gt;/);
+  assert.doesNotMatch(visible,/<img/);
+  assert.match(visible,/data-act="reveal"/);
+  assert.match(visible,/card-private/);
+  for (const render of [view.card,view.details]) {
+    assert.doesNotMatch(render(a,state({privacy:true,links})),/example\.test|src=bad|card-private|data-act="(?:reveal|copy|edit|email)"/);
+  }
+  assert.doesNotMatch(view.card(a,state({readOnly:true})),/data-act="(?:reveal|copy|edit)"/);
+});
+
+test("接口失败时保留上次成功记录", () => {
+  const a = account({ hasSession:true, token:{checkedAt:100,value:true,error:"超时"},trial:{checkedAt:101,value:false,error:"失败"},
+    plan:"PLUS",planAt:99,planError:"本次未获取套餐" });
+  const html = view.card(a,state());
+  assert.match(html,/Token 检查失败/);
+  assert.match(html,/上次 Token 有效/);
+  assert.match(html,/上次 无试用资格/);
+  assertBadge(html,"PLUS");
+  assert.match(html,/本次未获取套餐/);
+  assert.match(html,/待检查/);
+  assert.doesNotMatch(html,/FREE/);
+});
+
+test("卡片只提示最新取消，详情分项保留取消和上次确认结果", () => {
+  const error = "操作已取消";
+  const a = account({loginError:error,loginCancelled:true,loginAttemptedAt:600,
+    token:{checkedAt:100,attemptedAt:240,value:true,error,cancelled:true},
+    trial:{checkedAt:101,attemptedAt:360,value:false,error,cancelled:true}});
+  for (const render of [view.card,view.details]) {
+    const html = render(a,state());
+    assert.match(html,/登录已取消/);
+    assert.match(html,/上次 Token 有效/);
+    assert.match(html,/上次 无试用资格/);
+    assert.doesNotMatch(html,/失败/);
+  }
+  assert.match(view.details(a,state()),/Token 检查已取消/);
+  assert.match(view.details(a,state()),/试用查询已取消/);
+  assert.doesNotMatch(view.card(a,state()),/Token 检查已取消|试用查询已取消/);
+  assert.match(view.card(a,state()),/data-tone="info"/);
+  assert.ok(view.card(a,state()).includes(view.time(600)));
+});
+
+test("不得从登录、套餐、成功历史或前端任务进度推算可用", () => {
+  const a=account({hasSession:true,plan:"PLUS",token:{checkedAt:1,value:true}});
+  for (const stage of ["login","token","trial","done"]) {
+    const html = view.card(a,state({stage,stageId:a.id}));
+    assert.match(html,/待检查/);
+    assert.doesNotMatch(html,/>可用</);
+  }
+  assert.equal(model.canCheck(account(),"token"),false);
+  assert.equal(model.canCheck(a,"token"),true);
+  assert.equal(model.canCheck(a,"trial"),false);
+  assert.equal(model.latest({...a,expiresAt:1},"token","").text,"Token 已到期");
+  assert.equal(model.canCheck({...a,expiresAt:Date.now()/1000+3600},"trial"),true);
+  assert.equal(model.canCheck({...a,token:{value:false},expiresAt:Date.now()/1000+3600},"trial"),false);
+});
+
+test("代理格式和批量结果独立分类", () => {
+  for (const valid of ["","http://localhost:7890","https://name:pw@127.0.0.1:8443"]) assert.ok(model.validProxy(valid));
+  for (const bad of ["file:///tmp/a","http://host/path","http://host:0","http://hi?test=1","invalid"]) assert.equal(model.validProxy(bad),false);
+  const totals = model.reportData(["yes","no","skip","failed","yes"].map((outcome,id)=>({id,outcome}))).counts;
+  assert.deepEqual({...totals},{yes:2,no:1,skip:1,failed:1});
+});
+
+test("登录和试用仅展示后台接口入口", () => {
+  const app=controller();
+  assert.doesNotMatch(app,/请在浏览器中完成授权|核对窗口|gp-usage/);
+  assert.doesNotMatch(view.details(account(),state()),/用系统浏览器打开 ChatGPT/);
+  assert.equal(model.validProxy("https://user:pw@proxy.example.org"),true);
+});
+
+test("后台接口失败时保留确认过的套餐与日期", () => {
+  const a=account({ plan:"PLUS",planSource:"token",planAt:100,planError:"未收到套餐" });
+  const html=view.card(a,state());
+  assertBadge(html,"PLUS");
+  assert.doesNotMatch(html,/Cockpit|在线用量/);
+  const detail=view.details(a,state());
+  assert.match(detail,/后台登录会话/);
+  assert.match(detail,/Plus 一个月试用/);
+  assert.ok(detail.includes(view.time(100)));
+  assert.match(view.card(account({plan:"",planError:"未收到套餐",planHint:"PRO"}),state()),/未获取/);
+  assert.doesNotMatch(view.card(account({plan:"",planError:"未收到套餐",planHint:"<script>"}),state()),/<script>/);
+});
+
+test("Token 检查只使用后台会话，不调用在线用量组件", () => {
+  const app=controller();
+  assert.doesNotMatch(app,/gp-web-plan|webPlan|在线用量|下载用量组件/);
+  const a=account({hasSession:true, expiresAt:1, renewable:true, token:{value:true,checkedAt:100},
+    planSource:"token",plan:"PLUS",planAt:100,refreshedAt:80});
+  assert.doesNotMatch(view.card(a,state()),/本机|Cockpit/);
+  assert.match(view.details(a,state()),/后台登录会话/);
+  assert.doesNotMatch(app,/Cockpit|planHint/);
+  assert.equal(model.canCheck(a,"trial"),true);
+  assert.equal(model.canCheck({...a,token:{value:false}},"trial"),false);
+  assert.match(view.details(a,state()),/最近续期/);
+  assert.match(model.latest(a,"token","").text,/续期/);
+  assert.equal(model.latest({...a,hasSession:false},"token","").text,"待登录");
+  assert.equal(model.canCheck(a,"token"),true);
+  assert.equal(model.canCheck(a,"trial"),true);
+});
+
+test("勾选和报告复用相同的最小摘要，不能保留备注、密文和错误详情", () => {
+  const original = account({hasSession:true,renewable:false,token:{value:true,error:"详情"},
+    note:"备注",password:"示例",mfa:"示例"});
+  const small = model.picked(original);
+  assert.equal(model.canCheck(small,"token"),true);
+  assert.equal(small.email,original.email);
+  assert.equal(small.token.value,true);
+  assert.equal(small.token.error,undefined);
+  for (const key of ["note","password","mfa","trial"]) assert.equal(key in small,false);
+});
+
+test("报告完成即释放执行标识与非重选快照，保留分页地址和真正可重选的失败项", () => {
+  const ids = ["a","b","c","d"];
+  const people = new Map(ids.map(id=>[id,{id,email:id+"@example.test",status:"available",hasSession:true}]));
+  const report = {ids,people,batch:true,total:4,remaining:new Set(["d"]),...model.reportData([
+    {id:"a",outcome:"yes"}, {id:"b",outcome:"failed"},
+    {id:"c",outcome:"failed",reason:"invalidSessionUnsaved"}
+  ])};
+  model.compactReport(report);
+  assert.equal(report.remaining,null);
+  assert.equal(report.ids.length,0);
+  assert.equal(report.people.size,1);
+  assert.equal(report.people.get("b").email,"b@example.test");
+  assert.equal(report.rows[1].email,undefined);
+  assert.equal(report.rows[0].email,"a@example.test");
+  assert.equal(report.byId.get("c"),report.rows[2]);
+  assert.equal(model.reportState(report).pending,1);
+});
+
+test("全部失败时重选复用原快照，不为每条明细再存邮箱或复制整张映射", () => {
+  const ids = ["a","b"];
+  const people = new Map(ids.map(id=>[id,{id,email:id+"@example.test"}]));
+  const report = {ids,people,batch:true,total:2,remaining:new Set(),
+    ...model.reportData(ids.map(id=>({id,outcome:"failed"})))};
+  model.compactReport(report);
+  assert.equal(report.people,people);
+  assert.equal(report.rows[0].email,undefined);
+  assert.equal(report.ids.length,0);
+  assert.equal(report.retryable,2);
+});
+
+test("批量进度只统计会话套餐与缺失结果", () => {
+  const rows=[{outcome:"yes",planSource:"token",renewed:true},{outcome:"yes",planSource:"token"},
+    {outcome:"yes",planSource:"missing"},{outcome:"failed"},{outcome:"no"},{outcome:"skip"}];
+  assert.equal(model.planSummary(model.reportData(rows.map((row,id)=>({...row,id})))),"已续期 1　登录会话返回套餐 2　套餐未获取 1");
+  assert.equal(model.planSummary(model.reportData([{id:1,outcome:"no"}])),"");
+});
+
+test("卡片套餐始终只显示名称，详情另列确认时间", () => {
+  const row=account({token:{value:false,checkedAt:1,attemptedAt:101},
+    trial:{value:true,checkedAt:4000,attemptedAt:4000},plan:"PLUS",planAt:42});
+  for (const render of [view.card,view.details]) {
+    const html=render(row,state());
+    assert.match(html,/Token 失效/);
+    assert.doesNotMatch(html,/上次 PLUS/);
+    assert.ok(html.includes(view.time(1)) && html.includes(view.time(4000)));
+    assert.ok(!html.includes(view.time(101)));
+  }
+  assertBadge(view.card(row,state()),"PLUS");
+  assert.ok(view.details(row,state()).includes("PLUS · "+view.time(42)));
+  assertBadge(view.card(account(),state()),"","待获取");
+  assertBadge(view.card(account({planError:"未能读取"}),state()),"","未获取");
+});
+
+test("停用时可看账号摘要，操作只有重新登录，授权与手动停用提示分开", () => {
+  const a=account({status:"retired",hasSession:true,renewable:true,
+    token:{value:true,checkedAt:123},trial:{value:false,checkedAt:456}});
+  for (const plan of ["FREE","PLUS","PRO 100","ENTERPRISE"]) {
+    const html=view.card({...a,plan},state());
+    assertBadge(html,plan);
+    assert.match(html,/已手动停用/);
+    assert.match(html,/上次 Token 有效/);
+    assert.match(html,/上次 无试用资格/);
+    assert.match(html,/工作账号/);
+    assert.doesNotMatch(html,/data-pick|data-act="(?:details|edit|reveal|copy|email|retire)"/);
+    assert.deepEqual([...html.matchAll(/<button[^>]*data-act="(\w+)"[^>]*>/g)].filter(([tag])=>!tag.includes("disabled")).map(m=>m[1]),["login"]);
+    for (const kind of ["token","trial"]) {
+      assert.equal(model.canCheck(a,kind),false);
+      assert.ok(html.includes(`data-act="${kind}" disabled`));
+    }
+  }
+  const expired=view.card({...a,token:{value:false,checkedAt:789}},state());
+  assert.match(expired,/授权异常/);
+  assert.match(expired,/Token 已失效，请重新登录/);
+  assert.doesNotMatch(expired,/已手动停用/);
+});
+
+test("仅试用查询受限时两项检查均可用，保留上次结论而不误报无资格", () => {
+  const a=account({status:"available",hasSession:true,renewable:true,plan:"PLUS",
+    token:{value:true,checkedAt:300},trial:{error:"PRIVATE",restricted:true,attemptedAt:301,checkedAt:99,value:true}});
+  const report={kind:"trial",batch:false,ids:[a.id],rows:[{id:a.id,outcome:"failed",reason:"trialRestricted",text:"PRIVATE"}]};
+  for (const current of [report,null]) {
+    const html=view.card(a,state({report:current,privacy:true}));
+    assertBadge(html,"PLUS");
+    assert.match(html,/试用查询受限/);
+    assert.ok(html.includes("上次 有试用资格 · "+view.time(99)));
+    assert.doesNotMatch(html,/无试用资格|PRIVATE|已停用|data-act="(?:token|trial)" disabled/);
+  }
+});
+
+test("隔离行逐项保留可核实资料，损坏与未填写分开，绝不提供操作或房卡关系", () => {
+  const a=account({damaged:true,method:"邮箱注册",sms:"",payment:null,plan:"PRO 100",planAt:17000,
+    note:"私密备注<script>",loginAt:22000,refreshedAt:31000,expiresAt:41000,
+    token:{value:true,checkedAt:46000},trial:{value:false,checkedAt:50000}});
+  const html=view.card(a,state({links:new Map([["a@example.test","my-card"]])}));
+  for (const label of [a.email,"私密备注&lt;script&gt;",a.method,"未设置","无法读取",a.plan,"Token 有效","无试用资格",
+    ...[17000,22000,31000,41000,46000,50000].map(view.time)]) assert.ok(html.includes(label),label);
+  assert.doesNotMatch(html,/data-id|data-pick|data-act|my-card|2FA|密码|<script>/);
+  assert.match(view.card({...a,email:null},state()),/GPT 账号/);
+  assert.doesNotMatch(view.card(a,state({privacy:true})),/私密备注|example\.test|邮箱注册|my-card/);
+});
+
+test("较晚的 Token 超时不能被历史试用受限提示遮住，隐私模式不泄露详情", () => {
+  const a=account({status:"available",hasSession:true,method:"PRIVATE",sms:"PRIVATE",
+    token:{value:true,checkedAt:100,attemptedAt:300,error:"校验超时"},
+    trial:{value:true,checkedAt:80,attemptedAt:200,error:"试用查询受限",restricted:true}});
+  const html=view.card(a,state());
+  assert.match(html,/校验超时/);
+  assert.match(resultCells(html)[1],/>上次<.*有试用资格/);
+  assert.match(view.details(a,state()),/上次 试用查询受限/);
+  assert.doesNotMatch(html,/本次未能确认试用资格|试用查询受限/);
+  assert.doesNotMatch(view.details(a,state({privacy:true})),/PRIVATE|校验超时/);
+});
+
+test("隐私模式下隐藏隔离行账号与常规账号的敏感字段存在性", () => {
+  const broken=account({damaged:true});
+  const html=view.card(broken,state({privacy:true}));
+  assert.match(html,/资料异常/);
+  assert.doesNotMatch(html,/data-pick|data-act|example\.test/);
+  const s=state({privacy:true});
+  assert.equal(view.card(account(),s),view.card(account({hasPassword:false,hasMfa:false}),s));
+});
+
+test("新库只根据结构化标记区分取消与失败", () => {
+  const a = account({ hasSession:true, token:{error:"操作已取消",cancelled:false} });
+  assert.match(model.latest(a,"token","").text,/失败/);
+});
+
+test("单条记录时间超出可显示范围时，其余卡片和详情仍可渲染", () => {
+  const stamp = Number.MAX_SAFE_INTEGER;
+  const row = account({loginAt:stamp,token:{value:true,attemptedAt:stamp,checkedAt:stamp}});
+  assert.equal(view.time(stamp),"—");
+  assert.equal(view.time(-1),"—");
+  const html = [row,account({email:"ok@example.test"})].map(a => view.card(a,state())).join("");
+  assert.match(html,/ok@example\.test/);
+  assert.doesNotMatch(view.details(row,state()),/Invalid Date|NaN/);
+});
+
+test("登录过程中按钮始终指向登录操作，单账号进度显示实际阶段", () => {
+  const a = account({hasSession:true,renewable:true});
+  const report = {kind:"login",batch:false,ids:[a.id],rows:[]};
+  for (const [stage,hint] of [["mfa",/2FA/],["token",/校验 Token/]]) {
+    const html = view.card(a,state({stage,stageId:a.id,busy:true,report}));
+    const feedback = html.split('role="status"')[1];
+    assert.ok(feedback);
+    assert.match(feedback,hint);
+    assert.match(html,/data-act="login"[^>]*aria-busy="true"/);
+    assert.doesNotMatch(html,/data-act="token"[^>]*aria-busy="true"/);
+  }
+});
+
+test("单账号提示不重复持久化的失败原因，仍显示历史结果和时间", () => {
+  const a = account({hasSession:true,token:{value:true,checkedAt:123,error:"检查超时"}});
+  const report = {kind:"token",batch:false,ids:[a.id],rows:[{id:a.id,outcome:"failed",text:"检查超时"}]};
+  const html = view.card(a,state({report}));
+  assert.equal(html.split("检查超时").length,2);
+  assert.equal(html.split("Token 检查失败").length,2);
+  assert.ok(html.includes("上次 Token 有效 · "+view.time(123)));
+  report.rows[0].text = "私人内容 <test>";
+  assert.doesNotMatch(view.card(a,state({report,privacy:true})),/私人内容/);
+});
+
+test("检查时区分新进度与上次记录，结束后套餐缺失的原因只显示一次", () => {
+  const a = account({hasSession:true,plan:"PLUS",planAt:100,token:{value:true,checkedAt:123,attemptedAt:125}});
+  const report = {kind:"token",batch:false,ids:[a.id],rows:[]};
+  const html = view.card(a,state({report,busy:true,stageId:a.id,stage:"token"}));
+  assert.match(html,/上次 Token 有效/);
+  assert.match(html,/正在校验 Token/);
+  a.planError = "本次未获取套餐";
+  report.rows.push({id:a.id,outcome:"yes",planSource:"missing",text:"Token 有效 · 本次未获取套餐"});
+  const done = view.card(a,state({report}));
+  assertBadge(done,"PLUS");
+  assert.equal(done.split(a.planError).length,2);
+  assert.ok(done.includes(view.time(100)));
+});
+
+test("只有时间、没有明确结论的历史记录不能显示为失效或无资格", () => {
+  for (const error of ["", "超时"]) {
+    const record = {value:null,checkedAt:100,attemptedAt:120,error};
+    const row = account({hasSession:true,token:record,trial:record});
+    for (const render of [view.card,view.details]) {
+      const html = render(row,state());
+      assert.doesNotMatch(html,/Token 失效|无试用资格/);
+      assert.match(html,/未确认/);
+      assert.match(html,/暂无记录/);
+      assert.doesNotMatch(html,/>上次</);
+    }
+  }
+});
+
+test("隐私模式按结果代码生成展示内容，不回显任意来源的错误和报告文本", () => {
+  const raw = "PRIVATE-DETAIL <x>";
+  const a = account({hasSession:true,planError:raw,loginError:raw,
+    token:{checkedAt:101,attemptedAt:201,value:true,error:raw},
+    trial:{checkedAt:102,attemptedAt:202,value:false,error:raw}});
+  for (const outcome of ["failed","yes","no","skip","cancelled"]) {
+    const report = {kind:"trial",batch:false,ids:[a.id],rows:[{id:a.id,outcome,text:raw}]};
+    for (const render of [view.card,view.details]) {
+      const html = render(a,state({report,privacy:true}));
+      assert.doesNotMatch(html,/PRIVATE-DETAIL/);
+      assert.match(html,/上次 Token 有效/);
+      assert.match(html,/上次 无试用资格/);
+    }
+  }
+  assert.doesNotMatch(view.card({...a,damaged:true,issue:raw},state({privacy:true})),/PRIVATE-DETAIL/);
+  assert.match(view.card(a,state()),/PRIVATE-DETAIL &lt;x&gt;/);
+});
+
+test("试用成功和较早的 Token 异常分开标明本次和上次，保留两次时间", () => {
+  const a = account({hasSession:true,token:{checkedAt:120,attemptedAt:240,value:true,error:"旧错误"},
+    trial:{checkedAt:4000,attemptedAt:4000,value:true}});
+  const report = {kind:"trial",batch:false,ids:[a.id],rows:[{id:a.id,outcome:"yes",text:"有试用资格"}]};
+  for (const render of [view.card,view.details]) {
+    const html = render(a,state({report}));
+    assert.match(html,/上次 Token 检查失败/);
+    assert.match(html,/本次.*有试用资格/);
+    for (const stamp of [120,240,4000]) assert.ok(html.includes(view.time(stamp)));
+    assert.match(render(a,state()),/上次 Token 检查失败/);
+    const busy = render(a,state({busy:true,stageId:a.id,stage:"trialAuth",report:{...report,rows:[]}}));
+    assert.match(busy,/上次 有试用资格|试用查询中/);
+  }
+});
+
+test("取消以明确的状态为准，不匹配提示文本", () => {
+  const a = account({loginError:"不同的文字",loginCancelled:true,loginAttemptedAt:300,
+    token:{attemptedAt:100,error:"操作已取消",cancelled:false},
+    trial:{attemptedAt:200,error:"不同的文字",cancelled:true}});
+  assert.match(view.card(a,state()),/登录已取消/);
+  a.trial.attemptedAt=400;
+  assert.match(view.card(a,state()),/试用查询已取消/);
+  a.token.attemptedAt=500;
+  assert.match(view.card(a,state()),/Token 检查失败/);
+  assert.match(view.details(a,state()),/试用查询已取消/);
+  assert.match(view.details(a,state()),/Token 检查失败/);
+  assert.doesNotMatch(view.card(a,state())+view.details(a,state()),/Token 检查已取消/);
+});
+
+test("同一秒的批量试用和历史 Token 错误按本次账号判断，其他账号不受影响", () => {
+  const a = account({hasSession:true,token:{attemptedAt:301,error:"历史错误"},
+    trial:{checkedAt:301,attemptedAt:301,value:true}});
+  const report = {kind:"trial",batch:true,ids:["a","c"],rows:[
+    {id:"a",outcome:"yes"},{id:"c",outcome:"skip"}
+  ]};
+  for (const render of [view.card,view.details]) {
+    const html = render(a,state({report}));
+    assert.match(html,/上次 Token 检查失败/);
+    assert.match(html,/本次 有试用资格/);
+    assert.doesNotMatch(html,/gp-feedback/);
+    for (const id of ["b","c"]) {
+      assert.doesNotMatch(render({...a,id},state({report})),/上次 Token 检查失败|本次 有试用资格/);
+    }
+  }
+});

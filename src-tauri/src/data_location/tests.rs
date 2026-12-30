@@ -174,6 +174,463 @@ fn card_order_preferences_survive_migration_and_only_unseen_switches_are_forward
 }
 
 #[test]
+#[cfg(windows)]
+fn gpt_accounts_survive_restart_and_only_the_primary_can_write() {
+    use crate::gpt::test_request as gpt;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let req = json!({"action":"save","form":{"email":"a@example.test","password":"fake-pass","mfa":"fake-secret"}});
+    let first = gpt(&state, req.clone()).unwrap();
+    let id = first["id"].as_str().unwrap();
+    let next = gpt(
+        &state,
+        json!({"action":"save","form":{"email":"B@example.test"}}),
+    )
+    .unwrap();
+    assert_eq!(first["status"], "pending");
+    assert_eq!(first["hasMfa"], true);
+    assert!(gpt(&state, req.clone()).is_err());
+    assert!(gpt(
+        &state,
+        json!({"action":"save","form":{"id":id,"email":"a@example.test","status":"available"}})
+    )
+    .is_err());
+    let batch = json!({"action":"run","taskId":1,"kind":"trial","ids":[id,next["id"]],"proxy":""});
+    let report = gpt(&state, batch).unwrap();
+    assert!(report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["outcome"] == "skip"));
+    assert!(gpt(
+        &state,
+        json!({"action":"run","taskId":1,"kind":"token","ids":[id],"proxy":"invalid"})
+    )
+    .is_err());
+    state.singleton_conflict.store(true, Ordering::SeqCst);
+    let view = gpt(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(view["readOnly"], true);
+    assert!(!view.to_string().contains("fake-"));
+    let reveal = json!({"action":"reveal","id":id,"field":"mfa"});
+    assert!(gpt(&state, reveal.clone()).is_err());
+    assert!(gpt(&state, json!({"action":"retire","id":id,"retired":true})).is_err());
+    drop(state);
+    stage(&f);
+    let state = sandbox_runtime(&f, f.open());
+    assert!(state.storage.root().is_some());
+    assert_eq!(gpt(&state, reveal).unwrap(), "fake-secret");
+    let after = gpt(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(after["accounts"], view["accounts"]);
+    state.storage.moving.store(true, Ordering::SeqCst);
+    assert!(gpt(
+        &state,
+        json!({"action":"save","form":{"email":"more@example.test"}})
+    )
+    .is_err());
+}
+
+#[test]
+fn gpt_manual_retirement_changes_only_status_and_revision() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let saved = request(
+        &state,
+        json!({"action":"save","form":{"email":"narrow@example.test","note":"保留"}}),
+    )
+    .unwrap();
+    let id = &saved["id"];
+    let conn = rusqlite::Connection::open(state.storage.paths.settings.join(GPT_ACCOUNTS)).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER protected_fields BEFORE UPDATE OF password,mfa,session,
+        note,note_key,login_error,plan,token_value,trial_value,official_reason ON accounts
+        BEGIN SELECT RAISE(ABORT,'unrelated column written'); END;",
+    )
+    .unwrap();
+    let retire = json!({"action":"retire","id":id,"retired":true});
+    let result = request(&state, retire.clone()).unwrap();
+    assert_eq!(result["status"], "retired");
+    assert_eq!(result["note"], "保留");
+    assert!(request(&state, retire).is_err());
+    assert!(request(&state, json!({"action":"retire","id":id,"retired":false})).is_err());
+    assert_eq!(
+        conn.query_row("SELECT revision FROM accounts", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let listed = request(&state, json!({"action":"list","filter":"retired"})).unwrap();
+    assert_eq!(listed["accounts"][0], result);
+}
+
+#[test]
+fn gpt_isolation_survives_new_reports_and_clears_only_after_local_verification() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let path = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    let state = sandbox_runtime(&f, f.open());
+    let add = |email: &str| {
+        request(&state, json!({"action":"save","form":{"email":email}})).unwrap()["id"].clone()
+    };
+    let first = add("damaged@example.test");
+    let other = add("healthy@example.test");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "UPDATE accounts SET status='available',session='AAAA',token_value=1 WHERE seq=1",
+    )
+    .unwrap();
+    let run = |id: &Value| {
+        request(
+            &state,
+            json!({"action":"run","taskId":5,"ids":[id],"kind":"token","proxy":""}),
+        )
+        .unwrap()
+    };
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(run(&first)["rows"][0]["reason"], "isolated");
+    assert_eq!(run(&other)["rows"][0]["outcome"], "skip");
+    let list = request(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(list["damaged"], 1);
+    assert!(list["accounts"][1]["id"].is_null());
+    assert_eq!(list["accounts"][1]["email"], "damaged@example.test");
+    for query in ["", "damaged"] {
+        assert_eq!(
+            request(
+                &state,
+                json!({"action":"list","query":query,"filter":"available"})
+            )
+            .unwrap()["matched"],
+            0
+        );
+    }
+    assert!(request(&state,json!({"action":"save","form":{"id":first,"email":"damaged@example.test","note":"unwanted"}})).is_err());
+    assert_eq!(
+        request(&state, json!({"action":"list","recheck":true})).unwrap()["damaged"],
+        1
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    conn.execute_batch(
+        "UPDATE accounts SET status='pending',session='',token_value=NULL WHERE seq=1",
+    )
+    .unwrap();
+    assert_eq!(
+        request(&state, json!({"action":"list"})).unwrap()["damaged"],
+        1
+    );
+    let verified = request(&state, json!({"action":"list","recheck":true})).unwrap();
+    assert_eq!(verified["damaged"], 0);
+    assert_eq!(verified["accounts"][1]["id"], first);
+}
+
+#[test]
+fn gpt_cancellation_is_scoped_to_one_task_even_if_dispatch_is_delayed() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let id = request(
+        &state,
+        json!({"action":"save","form":{"email":"local@example.test"}}),
+    )
+    .unwrap()["id"]
+        .clone();
+    let run = |n: u64| {
+        request(
+            &state,
+            json!({"action":"run","taskId":n,"kind":"token","ids":[id],"proxy":""}),
+        )
+        .unwrap()
+    };
+    request(&state, json!({"action":"cancel","taskId":10})).unwrap();
+    let skipped = run(10);
+    assert_eq!(skipped["cancelled"], true);
+    assert_eq!(skipped["rows"].as_array().unwrap().len(), 0);
+    request(&state, json!({"action":"cancel","taskId":10})).unwrap();
+    assert_eq!(run(11)["cancelled"], false);
+    assert!(request(&state, json!({"action":"cancel"})).is_err());
+}
+
+#[test]
+fn gpt_task_preflight_does_not_load_unselected_records() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let path = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    let state = sandbox_runtime(&f, f.open());
+    let add = |email: &str| {
+        request(&state, json!({"action":"save","form":{"email":email}})).unwrap()["id"].clone()
+    };
+    let first = add("first@example.test");
+    let other = add("other@example.test");
+    let last = add("last@example.test");
+    // 这条备注只能由 SQLite 存储，读取为 Rust 字符串时会报错，可侦测误读。
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE accounts SET note=CAST(x'80' AS TEXT) WHERE id=?1",
+        [other.as_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+
+    // 测试资料没有密码和会话，所有分支都在本地结束。
+    let run = |kind: &str, ids: Value| {
+        request(
+            &state,
+            json!({"action":"run","taskId":1,"kind":kind,"ids":ids,"proxy":""}),
+        )
+    };
+    let single = run("token", json!([first])).unwrap();
+    assert_eq!(single["rows"][0]["outcome"], "skip");
+    let batch = run("trial", json!([last, first])).unwrap();
+    let rows = batch["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], last);
+    assert_eq!(rows[1]["id"], first);
+    assert!(rows.iter().all(|row| row["outcome"] == "skip"));
+    let login = run("login", json!([last])).unwrap();
+    assert_eq!(login["rows"][0]["text"], "请先保存登录密码");
+    let mixed = run("trial", json!([first, other, last])).unwrap();
+    assert_eq!(mixed["rows"][0]["outcome"], "skip");
+    assert_eq!(mixed["rows"][1]["id"], other);
+    assert_eq!(mixed["rows"][1]["outcome"], "skip");
+    assert_eq!(mixed["rows"][1]["reason"], "isolated");
+    assert_eq!(mixed["rows"][1]["text"], "账号资料异常，已隔离");
+    assert_eq!(mixed["rows"][2]["outcome"], "skip");
+    assert!(!mixed.to_string().contains("example.test"));
+    let refreshed = request(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(refreshed["accounts"][0]["id"], last);
+    assert_eq!(refreshed["accounts"][1]["damaged"], true);
+    assert!(refreshed["accounts"][1].get("id").is_none());
+    assert_eq!(refreshed["accounts"][2]["id"], first);
+    assert!(run("token", json!([first, "missing"])).is_err());
+    assert!(run("token", json!([first, first])).is_err());
+    assert!(run("login", json!([first, last])).is_err());
+    assert!(run("trial", json!([])).is_err());
+}
+
+#[test]
+fn gpt_undecodable_session_is_local_and_no_skip_creates_a_write() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let path = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    let state = sandbox_runtime(&f, f.open());
+    let add = |email: &str| {
+        request(&state, json!({"action":"save","form":{"email":email}})).unwrap()["id"].clone()
+    };
+    let first = add("before@example.test");
+    let last = add("after@example.test");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE accounts SET session='AQID' WHERE seq=1", [])
+        .unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER prevent_writes BEFORE UPDATE ON accounts BEGIN SELECT RAISE(ABORT,'unexpected update'); END;",
+    ).unwrap();
+    let prior = fs::read(&path).unwrap();
+    let result = request(
+        &state,
+        json!({"action":"run","taskId":1,"kind":"token","ids":[first,last],"proxy":""}),
+    )
+    .unwrap();
+    assert_eq!(result["rows"][0]["outcome"], "skip");
+    assert_eq!(result["rows"][0]["reason"], "isolated");
+    assert_eq!(result["rows"][0]["text"], "账号资料异常，已隔离");
+    assert_eq!(result["rows"][1]["outcome"], "skip");
+    assert_eq!(fs::read(&path).unwrap(), prior);
+    assert!(crate::gpt::verify_store(&path).is_err());
+}
+
+#[test]
+fn gpt_damage_is_local_and_isolated_emails_remain_reserved() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let path = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    let state = sandbox_runtime(&f, f.open());
+    for n in 0..22 {
+        request(
+            &state,
+            json!({"action":"save","form":{"email":format!("row-{n}@example.test")}}),
+        )
+        .unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE accounts SET status='bad' WHERE seq=1", [])
+        .unwrap();
+    conn.execute("UPDATE accounts SET mfa='!' WHERE seq=2", [])
+        .unwrap();
+    let first = request(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(first["total"], 22);
+    assert_eq!(first["damaged"], 2);
+    assert_eq!(first["accounts"].as_array().unwrap().len(), 20);
+    let last = request(&state, json!({"action":"list","page":2})).unwrap();
+    assert!(last["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|a| a["damaged"] == true && a.get("id").is_none()));
+    assert!(
+        request(
+            &state,
+            json!({"action":"contains","email":"Row-0@example.test"})
+        )
+        .unwrap()
+            == true
+    );
+    assert!(request(
+        &state,
+        json!({"action":"save","form":{"email":"ROW-0@example.test"}})
+    )
+    .is_err());
+    let normal = &first["accounts"][0];
+    request(&state,json!({"action":"save","form":{"id":normal["id"],"email":normal["email"],"note":"仍能编辑"}})).unwrap();
+    let result = request(
+        &state,
+        json!({"action":"list","query":"仍能","filter":"pending"}),
+    )
+    .unwrap();
+    assert_eq!(result["matched"], 1);
+    assert_eq!(result["accounts"][0]["note"], "仍能编辑");
+    assert_eq!(
+        conn.query_row("SELECT status FROM accounts WHERE seq=1", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "bad"
+    );
+    assert!(crate::gpt::verify_store(&path).is_err());
+}
+
+#[test]
+fn gpt_unknown_format_is_never_overwritten() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let file = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    for source in ["", "{", "unrelated", "SQLite format 3\0"] {
+        write(&file, source);
+        assert!(request(&state, json!({"action":"list"})).is_err());
+        assert!(request(
+            &state,
+            json!({"action":"save","form":{"email":"safe@example.test"}})
+        )
+        .is_err());
+        assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+    }
+    assert!(!file.with_file_name(GPT_MARKER).exists());
+}
+
+#[test]
+fn gpt_journal_prevents_incomplete_transfer_and_lost_file_is_not_recreated() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let path = f.home.legacy.settings.join(GPT_ACCOUNTS);
+    request(
+        &state,
+        json!({"action":"save","form":{"email":"demo@example.test"}}),
+    )
+    .unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let pending = path.with_file_name(format!("{GPT_ACCOUNTS}{suffix}"));
+        write(&pending, "pending");
+        assert!(visit_files(&f.home.legacy, &AtomicBool::new(false), |_| {}).is_err());
+        fs::remove_file(pending).unwrap();
+    }
+    fs::remove_file(&path).unwrap();
+    assert!(request(&state, json!({"action":"list"})).is_err());
+    assert!(request(
+        &state,
+        json!({"action":"save","form":{"email":"second@example.test"}})
+    )
+    .is_err());
+    assert!(!path.exists());
+    assert!(crate::gpt::verify_store(&path).is_err());
+}
+
+#[test]
+fn gpt_store_is_part_of_migration_and_recovery() {
+    use crate::gpt::test_request as request;
+    for damaged in ["", "corrupt", "missing", "marker"] {
+        let f = fixture();
+        let origin = f.home.legacy.settings.join(GPT_ACCOUNTS);
+        let old = origin.with_file_name("gpt-accounts.v1.json");
+        write(&old, "{broken");
+        let state = sandbox_runtime(&f, f.open());
+        assert_eq!(
+            request(&state, json!({"action":"list"})).unwrap()["total"],
+            0
+        );
+        let first = request(
+            &state,
+            json!({"action":"save","form":{"email":"test@example.test"}}),
+        )
+        .unwrap();
+        request(&state,json!({"action":"save","form":{"email":first["email"],"id":first["id"],"note":"迁移前最后一次提交"}})).unwrap();
+        drop(state);
+        let bytes = fs::read(&origin).unwrap();
+        let target = stage(&f).join("settings").join(GPT_ACCOUNTS);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert!(target.with_file_name(GPT_MARKER).is_file());
+        assert!(!target.with_file_name("gpt-accounts.v1.json").exists());
+        match damaged {
+            "corrupt" => write(&target, "{}"),
+            "missing" => fs::remove_file(&target).unwrap(),
+            "marker" => fs::remove_file(target.with_file_name(GPT_MARKER)).unwrap(),
+            _ => {}
+        }
+        let active = f.open();
+        assert_eq!(active.root().is_none(), !damaged.is_empty(), "{damaged}");
+        assert_eq!(
+            fs::read(active.paths.settings.join(GPT_ACCOUNTS)).unwrap(),
+            bytes
+        );
+        let state = sandbox_runtime(&f, active);
+        let list = request(&state, json!({"action":"list","page":1})).unwrap();
+        assert_eq!(list["accounts"][0]["note"], "迁移前最后一次提交");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "{broken");
+    }
+}
+
+#[test]
+fn gpt_second_move_preserves_current_data_and_ignores_development_files() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let saved = request(
+        &state,
+        json!({"action":"save","form":{"email":"moved@example.test","note":"第一次"}}),
+    )
+    .unwrap();
+    drop(state);
+    let first = stage(&f);
+    let storage = f.open();
+    finish_web(&storage);
+    assert!(!f.home.legacy.settings.join(GPT_ACCOUNTS).exists());
+    assert!(!f.home.legacy.settings.join(GPT_MARKER).exists());
+    let state = sandbox_runtime(&f, storage);
+    let old = first.join("settings").join("gpt-accounts.v1.json");
+    write(&old, "sample");
+    request(
+        &state,
+        json!({"action":"save","form":{"email":saved["email"],"id":saved["id"],"note":"第二次"}}),
+    )
+    .unwrap();
+    let next = f.tmp.path().join("二次迁移");
+    fs::create_dir(&next).unwrap();
+    run(
+        &state.storage,
+        preview(&state.storage, next.clone(), false),
+        |_, _, _| {},
+    )
+    .unwrap();
+    drop(state);
+    let active = sandbox_runtime(&f, f.open());
+    assert_eq!(active.storage.root(), Some(next.clone()));
+    assert_eq!(
+        request(&active, json!({"action":"list"})).unwrap()["accounts"][0]["note"],
+        "第二次"
+    );
+    assert!(next.join("settings").join(GPT_MARKER).is_file());
+    assert!(!next.join("settings").join("gpt-accounts.v1.json").exists());
+    assert_eq!(fs::read_to_string(old).unwrap(), "sample");
+}
+
+#[test]
 fn full_roundtrip_keeps_external_files_and_only_cleans_after_restart() {
     let f = fixture();
     let s = f.open();
@@ -266,6 +723,7 @@ fn sandbox_runtime(f: &Fixture, storage: Storage) -> AppRuntimeState {
     .with_data_root(storage.root());
     AppRuntimeState {
         storage,
+        gpt: crate::gpt::Runtime::default(),
         mail: crate::mail::Runtime::default(),
         engine: Arc::new(crate::FingerprintGuardEngine::new(
             paths,

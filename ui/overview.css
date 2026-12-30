@@ -25,6 +25,10 @@
   box-shadow: 0 0 0 3px var(--success-soft);
 }
 .ov-runtime .warn::before { background: var(--amber); }
+/* 切换概览时按钮会增减文字。字号和内边距直接就位，避免动画逐帧重排顶栏。 */
+#btnLaunchCodex {
+  transition-property: color, background-color, border-color, box-shadow, opacity, transform;
+}
 #btnLaunchCodex span { display: none; }
 @media (min-width: 1020px) {
   #btnLaunchCodex.on-overview {

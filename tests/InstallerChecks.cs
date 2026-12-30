@@ -170,7 +170,8 @@ public static class InstallerChecks
             @"mail\mail.before-v11-" + new string('b',64) + ".sqlite3" };
         string[] other = { "notes.txt", @"profiles\account_profiles\a\unknown", @"mail\mail.before-v10-user.sqlite3",
             @"mail\mail.before-v11-user.sqlite3", @"mail\mail.before-v12-" + new string('a',64) + ".sqlite3",
-            @"settings\images\holiday.png", @"settings\images\a.b.webp" };
+            @"settings\images\holiday.png", @"settings\images\a.b.webp", @"settings\gpt-accounts.v1.json",
+            @"settings\gpt-accounts.sqlite3", @"settings\gpt-accounts.sqlite3.initialized" };
         foreach (int mode in new[] { 0, 1, 2, 3 })
         {
             bool clear = (mode & 1) != 0, clearMail = (mode & 2) != 0;
@@ -237,7 +238,9 @@ public static class InstallerChecks
         }
         string[] keep = { @".codex\auth.json", @".codex\installation_id", @".codex\sessions\test",
             @".codex\account_profiles\a\unknown", @"outside\installation_id", @"outside\profile_meta.json",
-            @".antigravity_cockpit\config.json", @"com.goelia.gpt-refresh-fingerprint\unknown" };
+            @".antigravity_cockpit\config.json", @"com.goelia.gpt-refresh-fingerprint\unknown",
+            @"com.goelia.gpt-refresh-fingerprint\gpt-accounts.sqlite3",
+            @"com.goelia.gpt-refresh-fingerprint\gpt-accounts.sqlite3.initialized" };
         string[] remove = { @".codex\account_profiles\a\profile_meta.json", @".codex\account_profiles\a\web_Codex\data",
             @".codex\account_profiles\_retired\old\installation_id", @".codex\fingerprint_guard.log",
             @"com.goelia.gpt-refresh-fingerprint\close-behavior.json", @"com.goelia.gpt-refresh-fingerprint\EBWebView\prefs" };

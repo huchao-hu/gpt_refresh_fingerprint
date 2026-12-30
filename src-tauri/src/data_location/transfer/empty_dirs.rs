@@ -9,10 +9,7 @@ fn managed_dir(kind: usize, rel: &Path) -> bool {
         return false;
     };
     let profile = rest.strip_prefix("_retired").unwrap_or(rest);
-    profile
-        .iter()
-        .nth(1)
-        .map_or(true, |name| name == "web_Codex")
+    profile.iter().nth(1).is_none_or(|name| name == "web_Codex")
 }
 
 // 返回此目录是否已经消失。用户文件及其父目录原样保留，不影响其他分支的检查。

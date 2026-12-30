@@ -1,10 +1,13 @@
 mod close_window;
 mod data_location;
+mod gpt;
 mod mail;
 mod manual_launch;
 mod plan_sync;
 #[cfg(feature = "installed")]
 mod updater;
+#[cfg(windows)]
+mod webview_idle;
 
 #[tauri::command]
 fn installed_version() -> Option<&'static str> {
@@ -32,6 +35,7 @@ use gpt_refresh_core::service::watcher::spawn_auth_watcher;
 /// 全局 Tauri 托管应用状态
 struct AppRuntimeState {
     storage: data_location::Storage,
+    gpt: gpt::Runtime,
     mail: mail::Runtime,
     engine: Arc<FingerprintGuardEngine<WindowsProcessController>>,
     watcher_enabled: Arc<AtomicBool>,
@@ -306,6 +310,7 @@ fn run_checked() -> Result<(), String> {
 
     let runtime = Arc::new(AppRuntimeState {
         storage,
+        gpt: gpt::Runtime::default(),
         mail: mail::Runtime::default(),
         engine: Arc::clone(&engine),
         watcher_enabled: Arc::new(AtomicBool::new(initial_enabled)),
@@ -347,6 +352,7 @@ fn run_checked() -> Result<(), String> {
             data_location::storage_background_save,
             data_location::storage_legacy_done,
             mail::mail_command,
+            gpt::gpt_command,
             #[cfg(feature = "installed")]
             updater::take_updated_from,
             #[cfg(feature = "installed")]
@@ -374,6 +380,8 @@ fn run_checked() -> Result<(), String> {
             retire_account_fingerprint,
             delete_retired_entry,
             launch_codex_app_cmd,
+            #[cfg(windows)]
+            webview_idle::release_idle_gpt_view,
             fix_cockpit_switch_cmd,
             open_codex_folder_cmd,
         ])

@@ -18,6 +18,11 @@ const TAB_META = {
     subtitle: "每号 1:1 专属持久化指纹，正常号永不过期；确认降智时一键定点作废，零误伤其他账号",
     showSearch: true,
   },
+  gpt: {
+    title: "GPT 账号管理",
+    subtitle: "管理账号资料、登录授权和试用资格",
+    showSearch: false,
+  },
   mail: {
     title: "邮箱管理",
     subtitle: "按隐私地址查看本地邮件，手动收取新邮件",
@@ -117,6 +122,9 @@ function applyDisplayPrefs() {
 function switchTab(tabName, mailTarget) {
   if (!TAB_META[tabName]) return;
   const enteringMail = tabName === "mail" && uiState.tab !== "mail";
+  const enteringGpt = tabName === "gpt" && uiState.tab !== "gpt";
+  const leavingGpt = uiState.tab === "gpt" && tabName !== "gpt";
+  if (leavingGpt) window.GptUI?.close();
   if (uiState.tab === "mail" && tabName !== "mail") {
     window.MailUI?.close();
     masterCards.visible = false;
@@ -129,7 +137,8 @@ function switchTab(tabName, mailTarget) {
     scroller.scrollTop = 0;
     // 只对可见滚动区做进场动画，避免把整张长列表提升为合成层。
     scroller.getAnimations().forEach((animation) => animation.cancel());
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    // GPT 页切换时同时挂载或释放整页控件，跳过滚动区淡入，查询完成即可直接阅读。
+    if (!enteringGpt && !leavingGpt && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
       scroller.animate(
         [{ opacity: 0, transform: "translateY(4px)" }, { opacity: 1, transform: "translateY(0)" }],
         { duration: 180, easing: "ease-out" }
@@ -158,8 +167,10 @@ function switchTab(tabName, mailTarget) {
   applyCardView();
 
   if (enteringMail) window.MailUI?.open({ ...mailContext(), target: mailTarget });
+  if (enteringGpt) window.GptUI?.open(gptContext());
   window.StoragePanel?.visible(tabName === "settings" && !$("generalSettings").hidden);
-  renderSnapshot();
+  // open 已消费当前快照。以它为比较基准，避免立即再构建一次房卡摘要和邮箱索引。
+  renderSnapshot(enteringGpt ? uiState.snapshot : undefined);
 }
 
 // 登录态写入和守护更新档案可能相差一帧。两者明确一致前不显示旧账号，不触发新账号操作。
@@ -180,6 +191,14 @@ function syncOverviewMail() {
     visible: uiState.tab === "overview" && !document.hidden,
     openMail: target => switchTab("mail", target),
   });
+}
+
+let gptCardsUnavailable = false;
+function gptContext() {
+  return {
+    privacy: uiState.privacyMode, readOnly: !!uiState.snapshot?.singletonConflict,
+    cards: gptCardsUnavailable ? null : uiState.snapshot?.accounts?.map(({ accountKey, email }) => ({ accountKey, email })) ?? null,
+  };
 }
 
 function mailContext() {
@@ -232,6 +251,11 @@ function renderSnapshot(previous) {
 
 function renderTab(previous) {
   const snap = uiState.snapshot;
+  if (uiState.tab === "gpt") {
+    if (!previous || snap?.accounts !== previous.accounts || snap?.singletonConflict !== previous.singletonConflict)
+      window.GptUI?.context(gptContext());
+    return;
+  }
   if (uiState.tab === "mail") {
     if (!previous || snap?.accounts !== previous.accounts) window.MailUI?.context(mailContext());
     return;
@@ -808,6 +832,8 @@ function applySnapshot(snapshot, version = null) {
   // 操作结果和主动推送不带版本，下一次轮询必须重新校准。
   snapshotVersion = version;
   const previous = uiState.snapshot;
+  const restoredCards = gptCardsUnavailable;
+  gptCardsUnavailable = false;
   if (previous) {
     // 一次比较同时复用未变化的数组，避免为不同页面重复扫描整份快照。
     const keys = Object.keys(snapshot);
@@ -816,6 +842,10 @@ function applySnapshot(snapshot, version = null) {
       if (!sameSnapshot(previous[key], snapshot[key])) changed = true;
       else if (Array.isArray(snapshot[key])) snapshot[key] = previous[key];
     }
+    // 房卡或只读状态发生变化时，交给下方 renderTab 用新快照通知，避免先发旧权限。
+    if (restoredCards && uiState.tab === "gpt" && snapshot.accounts === previous.accounts &&
+        snapshot.singletonConflict === previous.singletonConflict)
+      window.GptUI?.context(gptContext());
     if (!changed) return;
   }
   // 切号可能发生在后台或其他页。即使账号列表看起来没变，也要处理新的切换序号。
@@ -846,6 +876,8 @@ async function fetchSnapshot(silent = true) {
         // 失败后不能沿用旧窗口的数字。清掉版本，恢复时即使内容没变也重新取数。
         if (uiState.snapshot) {
           applySnapshot({ ...uiState.snapshot, switchSummary: { status: "unavailable" } });
+          gptCardsUnavailable = true;
+          if (uiState.tab === "gpt") window.GptUI?.context(gptContext());
         } else {
           renderSwitchSummary(null);
           renderSwitchSummary(null, "ovSwitch");
@@ -967,6 +999,7 @@ function bindEvents() {
   // 刷新 / 启动 Codex / 强制全新指纹
   $("btnRefresh").addEventListener("click", () => {
     if (uiState.tab === "mail") window.MailUI?.refresh();
+    if (uiState.tab === "gpt") window.GptUI?.refresh();
     if (uiState.tab === "overview") window.OverviewMail?.refresh();
     fetchSnapshot(false);
   });

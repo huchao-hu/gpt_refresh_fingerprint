@@ -1,0 +1,304 @@
+// 账号表单、详情和确认窗口。异步回调只允许更新发起操作的那次弹窗。
+window.createGptDialogs = function (core, page, run) {
+  "use strict";
+  const {state, $, api, find, draw, conceal, toast, message} = core;
+  const M = window.GptModel;
+  const {esc, icon, tool, btn, status, plan, time, fields, actions, address, safeText, details} = window.GptView;
+  const {changePage, refresh, resetSelection} = page;
+  let dialog, draft, editorTimer, emailTimer, saving = false;
+  function mount() {
+    dialog = $(".gp-dialog");
+    dialog.addEventListener("cancel", e => { e.preventDefault(); dismiss(); });
+  }
+  function unmount() {
+    dismiss(true);
+    dialog = null;
+  }
+  function hideEditorSecrets() {
+    dialog?.querySelectorAll("[data-secret]").forEach(input => {
+      input.type = "password";
+      const button = input.parentElement.querySelector("button");
+      button.innerHTML = icon("eye");
+      button.setAttribute("aria-label", button.title = "查看" + fields[input.name]);
+    });
+  }
+  function peek(b) {
+    const input = b.parentElement.querySelector("input"), show = input.type === "password";
+    hideEditorSecrets();
+    if (show) {
+      input.type = "text"; b.innerHTML = icon("hide"); b.setAttribute("aria-label",b.title = "隐藏"+fields[input.name]);
+      clearTimeout(editorTimer); editorTimer = setTimeout(hideEditorSecrets,8000);
+    }
+  }
+  // 检查可在资料窗口打开期间结束。只刷新派生字段，保留正在输入的值和焦点。
+  function syncDialog() {
+    const a = draft?.id && find(draft.id);
+    if (!dialog?.open) return;
+    if (draft?.type === "connect" && draft.batch) {
+      if (draft.ids.some(id => !state.selected.has(id))) dismiss(true);
+      return;
+    }
+    if (!a) {
+      if (draft?.id && !state.error) dismiss(true);
+      return;
+    }
+    // 状态改变时撤销旧弹窗的全部操作，包括已打开的编辑表单和确认按钮。
+    if (draft.type === "connect" ? draft.status !== a.status : !M.selectable(a)) {
+      dismiss(true);
+      return;
+    }
+    if (draft.type === "edit") {
+      $("#gp-state").innerHTML = status(a.status);
+      $(".gp-state-line small").textContent = statusTip(a.status);
+      $("#gp-plan").innerHTML = planText(a);
+    } else if (draft.type === "details") {
+      $(".gp-body").innerHTML = details(a,state) + '<p id="gp-error" role="alert" hidden></p>';
+    }
+  }
+  function dismiss(force = false) {
+    clearTimeout(emailTimer);
+    if (saving && !force) return;
+    draft = null;
+    if (dialog?.open) dialog.close();
+    dialog?.replaceChildren();
+    clearTimeout(editorTimer);
+  }
+  function show(type, title, body, footer, data = {}) {
+    dismiss(); conceal();
+    draft = { type, ...data };
+    dialog.dataset.type = type;
+    dialog.innerHTML = `<form autocomplete="off" novalidate>
+      <header><h2 id="gp-heading">${icon(type === "edit" ? "person" : "user")}${title}</h2>
+      ${tool("close","关闭","close")}</header>
+      <div class="gp-body">${body}<p id="gp-error" role="alert" hidden></p></div>
+      <footer>${footer}</footer></form>`;
+    dialog.showModal();
+  }
+  const submit = title => `<button type="submit" class="gp-primary">${title}</button>`;
+  const cancel = () => btn("close","取消");
+  function error(text, field) {
+    const hint = $("#gp-error");
+    hint.textContent = text; hint.hidden = !text;
+    if (field) { field.setAttribute("aria-invalid","true"); field.focus(); }
+  }
+  function matchEmail(check = false) {
+    const input = $("#gp-email"), key = M.key(input.value);
+    const link = $("#gp-link"), ctx = draft;
+    const known = ctx.lookup?.key === key;
+    const duplicate = !ctx.id && !!key && ((known && ctx.lookup.found) ||
+      state.items.some(a => M.key(a.email) === key));
+    const unverified = !ctx.id && !duplicate && (!known || ctx.lookup.failed);
+    input.removeAttribute("aria-invalid");
+    error("");
+    link.classList.toggle("ok",!state.privacy && !!state.links?.get(key) && !duplicate && !unverified);
+    link.textContent = state.privacy ? "已隐藏" : duplicate ? "已有同邮箱账号" : !key ? "等待填写邮箱" :
+      unverified || !state.links ? "暂时无法确认" : state.links.get(key) ?
+        `房卡 ${state.links.get(key)} · ${ctx.id ? "已关联" : "保存后自动关联"}` : "未匹配，可独立保存";
+    if (duplicate && !state.privacy) error("此邮箱已添加，请查看已有账号。");
+    if (check) {
+      clearTimeout(emailTimer);
+      if (key && unverified && !state.privacy) {
+        emailTimer = setTimeout(async () => {
+          const result = {key};
+          try { result.found = await api("contains",{email:key}); }
+          catch { result.failed = true; }
+          if (draft !== ctx || state.privacy || M.key(input.value) !== key || saving) return;
+          ctx.lookup = result;
+          matchEmail();
+        },160);
+      }
+    }
+    return !!key && (!duplicate || state.privacy);
+  }
+  const statusTip = current => current === "pending" ? "Token 校验通过后自动转为「可用」" :
+    current === "available" ? "此账号已通过 Token 校验" : "仅可重新登录，通过校验并保存后恢复使用";
+  const planText = a => a?.plan ? plan(a) + time(a.planAt) + " 确认" :
+    icon("refresh") + (a?.planError ? "未获取，下次校验时重试" : "检查 Token 时自动获取");
+  function secretField(field,has,login = false) {
+    return `<div class="gp-entry">
+      <label for="gp-${field}">${fields[field]} <small>${has ? "已设置" : login ? "登录前补填" : "可后补"}</small></label>
+      <div class="gp-slot">${icon(field === "mfa" ? "safe" : "key")}
+      <input data-secret id="gp-${field}" name="${field}" type="password" maxlength="${field === "mfa" ? 2048 : 4096}"
+        autocomplete="new-password" spellcheck="false" placeholder="${has ? "留空保留原值" : "未设置"}">
+        ${tool("peek","查看"+fields[field],"eye")}</div></div>`;
+  }
+  function editor(a, focus) {
+    if (state.readOnly || (a && (state.privacy || !M.selectable(a)))) return;
+    const label = a ? "编辑 GPT 账号" : "添加 GPT 账号";
+    const option = (name,label,values) => `<label class="gp-entry gp-${name}">${label}<select name="${name}">
+      <option value="">未记录</option>${values.map(v => `<option ${a?.[name] === v ? "selected" : ""}>${v}</option>`).join("")}</select></label>`;
+    const current = a?.status || "pending";
+    const tip = statusTip(current);
+    const body = `<h3>${icon("user")}账号资料</h3><div class="gp-form">
+      <div class="gp-entry"><label for="gp-email">账号邮箱 <em>*</em></label>
+        <div class="gp-slot">${icon("mail")}<input id="gp-email" name="email" type="email" autocomplete="off"
+          maxlength="254" required placeholder="请输入账号邮箱" value="${esc(a?.email)}" ${a ? "readonly" : ""}></div></div>
+      <div class="gp-entry"><span>关联房卡 <small>自动匹配</small></span>
+        <div class="gp-slot gp-auto">${icon("link")}<output id="gp-link"></output></div></div>
+      ${secretField("password",a?.hasPassword)}${secretField("mfa",a?.hasMfa)}
+      <div class="gp-state-line"><label for="gp-state">账号状态</label><output id="gp-state">${status(current)}</output><small>${tip}</small></div>
+      ${option("method","注册方式",["邮箱注册","手机注册","第三方登录"])}
+      ${option("sms","是否接码",["是","否"])}
+      ${option("payment","支付方式",["日本 PayPal","巴西 PIX","美区 PayPal","印度 UPI","其他"])}
+      <div class="gp-entry"><label for="gp-plan">账号套餐 <small>只读</small></label>
+      <output class="gp-slot gp-auto" id="gp-plan">${planText(a)}</output></div>
+      <label class="gp-entry">备注<input name="note" maxlength="2000" placeholder="如工作账号、备用账号" value="${esc(a?.note)}"></label></div>
+      <div class="gp-login-hint">${icon("time")}${a ? "仅更新本次填写的资料，保留登录状态和检查记录。" :
+        "登录与检查　<span class='gp-state pending'>待登录</span>　Token 未检查　 试用未查"}</div>`;
+    show("edit",label,body,(a ? "" : `<label class="gp-left"><input type="checkbox" id="gp-after">保存后登录 GPT</label>`) +
+      cancel()+submit(a ? "保存修改" : "保存账号"),{id:a?.id, original:a});
+    matchEmail();
+    (focus ? $("#gp-"+focus) : a ? $("[name=note]") : $("#gp-email")).focus();
+  }
+  function showDetails(a) {
+    if (!M.selectable(a)) return;
+    const canEdit = !state.readOnly && !state.privacy;
+    const footer = canEdit ? btn("retire","停用账号","","gp-left") +
+      btn("close","关闭") + btn("edit","编辑资料","","gp-primary") : btn("close","关闭");
+    show("details","账号详情",details(a,state),footer,{ id:a.id });
+  }
+  function connection(kind,ids,batch = false) {
+    if (state.busy || state.readOnly || !ids.length) return;
+    const lookup = id => find(id) || (batch && state.selected.get(id));
+    if (batch) ids = ids.filter(id => M.selectable(lookup(id)));
+    const a = lookup(ids[0]), trial = kind === "trial", login = kind === "login";
+    if (!a || (!batch && !login && !M.canCheck(a,kind))) return;
+    if (batch && ids.every(id => !M.canCheck(lookup(id),kind))) { run(kind,ids,"",batch); return; }
+    const locked = M.loginOnly(a);
+    const title = (batch ? "批量" : "") + (login && (locked || a.hasSession || a.loginAt) ? "重新登录 GPT" : actions[kind].label);
+    const who = batch ? `已选择 ${ids.length} 个账号` : address(a,state.privacy);
+    const hint = login ? "登录后自动校验 Token 并获取套餐。校验通过且保存成功后可用。" :
+      trial ? "先校验 Token，再从 ChatGPT 本次返回的活动列表核对 Plus 一个月试用。只查询，不领取。未取得明确结果时保留上次记录。" :
+      "在后台校验登录会话并读取套餐。接口失败时保留上次确认的结果。";
+    const missing = !a.hasPassword || !a.hasMfa;
+    const repair = !locked ? "" : state.privacy ? "<p>如需更正登录资料，请先退出隐私模式。</p>" :
+      `<details class="gp-repair" ${missing || a.loginError ? "open" : ""}>
+        <summary>补填或更正登录资料</summary><p>只保存本次填写的字段。登录失败时保留「${M.labels[a.status]}」状态。</p>
+        ${secretField("password",a.hasPassword,true)}${secretField("mfa",a.hasMfa,true)}</details>`;
+    const pending = a.officialUnsaved || a.retirementUnsaved ?
+      `<p>提交时先保存${a.officialUnsaved ? "官方禁用" : "停用"}状态。若保存失败，将停止本次操作。</p>` : "";
+    const body = `<div class="gp-summary"><strong>${esc(who)}</strong><p>${hint}</p>${pending}</div>${repair}
+      <label class="gp-entry" for="gp-proxy"><span>${trial ? "试用资格" : login ? "登录" : "Token 检查"}代理
+        <small>选填</small></span>
+      <input type="password" id="gp-proxy" autocomplete="new-password" maxlength="2048" spellcheck="false"
+        placeholder="http://127.0.0.1:7890"></label>
+      <p>留空使用默认网络。
+        ${batch ? "本批次共用，" : "仅本次使用，"}结束后清除。</p>`;
+    show("connect",title,body,cancel()+submit(login ? "开始后台登录" : trial ? "开始核对试用" : "开始检查"),
+      {ids,kind,batch,status:a.status,id:batch ? null : a.id});
+    if (locked && missing && !state.privacy) $(a.hasPassword ? "#gp-mfa" : "#gp-password").focus();
+    else $("#gp-proxy").focus();
+  }
+  async function saveForm(form) {
+    if (state.readOnly || (draft.id && (state.privacy || !M.selectable(find(draft.id))))) {
+      dismiss(true);
+      return;
+    }
+    const email = $("#gp-email");
+    if (!matchEmail()) {
+      error(M.key(email.value) ? "该邮箱已添加，请查看已有账号。" : "请填写完整有效的账号邮箱。",email);
+      return;
+    }
+    const ctx = draft, login = $("#gp-after")?.checked;
+    const values = Object.fromEntries(new FormData(form));
+    if (ctx.id) values.id = ctx.id;
+    const version = page.version, opened = state.generation;
+    const noteOnly = ctx.id && !state.busy && !page.pending && !values.password && !values.mfa &&
+      ["email","method","sms","payment"].every(k => (values[k] || "") === (ctx.original[k] || ""));
+    if (noteOnly && find(ctx.id) === ctx.original && (values.note || "").trim() === ctx.original.note) {
+      dismiss();
+      toast("账号资料没有变化");
+      return;
+    }
+    saving = true;
+    form.querySelectorAll("button").forEach(b => b.disabled = true);
+    try {
+      const item = await api("save",{form:values});
+      if (draft !== ctx) {
+        if (state.active) await refresh();
+        return;
+      }
+      dismiss(true);
+      if (!ctx.id) { resetSelection(); state.query = state.filter = ""; state.page = 1; }
+      if (noteOnly && !state.query.trim() && !state.busy && !state.readOnly && version === page.version &&
+          item.id === ctx.id && find(ctx.id) === ctx.original) {
+        Object.assign(ctx.original,item);
+        if (state.selected.has(ctx.id)) state.selected.set(ctx.id,M.picked(item));
+        draw(ctx.id);
+      } else if (!ctx.id) {
+        await changePage();
+      } else {
+        await refresh();
+      }
+      if (!state.active || opened !== state.generation || draft) return;
+      if (state.error) toast("资料已保存，列表刷新失败，请重试刷新",true);
+      else if (login && !item.hasPassword) toast("账号已保存，登录前请先补填密码",true);
+      else if (login) connection("login",[item.id]);
+      else toast(ctx.id ? "账号资料已更新" : "已保存为待检查");
+    } catch (e) {
+      if (draft === ctx) {
+        form.querySelectorAll("button").forEach(b => b.disabled = false);
+        error(state.privacy ? "无法保存，请关闭隐私模式后核对资料" : message(e));
+      }
+    } finally { saving = false; }
+  }
+  async function submitConnection(form) {
+    const ctx = draft, {kind,ids,batch,id} = ctx;
+    const input = $("#gp-proxy"), proxy = input.value.trim();
+    const a = find(id);
+    if (state.busy || state.readOnly || state.error ||
+        (batch ? ids.some(key => !M.selectable(state.selected.get(key))) :
+          !a || ctx.status !== a.status || (kind !== "login" && !M.canCheck(a,kind)))) {
+      dismiss(true);
+      return;
+    }
+    if (!M.validProxy(proxy)) { error("请输入有效的 HTTP 或 HTTPS 代理地址",input); return; }
+    if (!batch && M.loginOnly(a)) {
+      if (state.privacy && (!a.hasPassword || !a.hasMfa)) {
+        error("请先退出隐私模式，再补填登录资料。");
+        return;
+      }
+      const values = state.privacy ? {} : Object.fromEntries(new FormData(form));
+      const missing = !values.password && !a.hasPassword ? "password" :
+        !values.mfa?.trim() && !a.hasMfa ? "mfa" : "";
+      if (missing) {
+        $(".gp-repair").open = true;
+        error("请补填"+fields[missing],$("#gp-"+missing));
+        return;
+      }
+      if (values.password || values.mfa?.trim()) {
+        saving = true;
+        form.querySelectorAll("button").forEach(b => b.disabled = true);
+        try {
+          await api("repairLogin",{id,password:values.password || "",mfa:values.mfa || ""});
+        } catch (err) {
+          if (draft === ctx) {
+            form.querySelectorAll("button").forEach(b => b.disabled = false);
+            error(safeText(message(err),state.privacy,"保存登录资料失败"));
+          }
+          return;
+        } finally {
+          saving = false;
+        }
+        if (draft !== ctx || !state.active || state.readOnly || find(id)?.status !== ctx.status) {
+          if (state.active) await refresh();
+          return;
+        }
+      }
+    }
+    input.value = "";
+    dismiss();
+    return run(kind,ids,proxy,batch);
+  }
+  function onSubmit(form) {
+    if (!draft || saving) return;
+    if (draft.type === "edit") return saveForm(form);
+    if (draft.type === "connect") return submitConnection(form);
+  }
+  return {
+    get draft() { return draft; },
+    get open() { return !!dialog?.open; },
+    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit,
+    sync:syncDialog, mask:hideEditorSecrets,
+  };
+};

@@ -6,6 +6,8 @@ pub(super) const BUCKETS: [&str; 4] = ["mail", "profiles", "settings", "logs"];
 pub(super) const MARK: &str = ".aegis-data.json";
 pub(super) const DB: &str = "mail.sqlite3";
 pub(super) const PREFS: &str = "preferences.json";
+pub(crate) const GPT_ACCOUNTS: &str = "gpt-accounts.sqlite3";
+pub(crate) const GPT_MARKER: &str = "gpt-accounts.sqlite3.initialized";
 pub(super) const BACKGROUND: &str = "background.json";
 pub(super) const LEGACY_PREFS: &str = "legacy-preferences.json";
 pub(super) const LEGACY_BG: &str = "legacy-background.json";
@@ -209,7 +211,7 @@ pub(super) fn local(p: &Path) -> R<()> {
     }
     clean_path(p)
 }
-pub(super) fn clean_path(p: &Path) -> R<()> {
+pub(crate) fn clean_path(p: &Path) -> R<()> {
     #[cfg(windows)]
     if let Some(result) = check_disk_attributes(p) {
         return result;
@@ -388,7 +390,13 @@ pub(super) fn allowed(kind: usize, p: &Path) -> bool {
         2 => {
             matches!(
                 s,
-                "close-behavior.json" | PREFS | BACKGROUND | LEGACY_PREFS | LEGACY_BG
+                "close-behavior.json"
+                    | GPT_ACCOUNTS
+                    | GPT_MARKER
+                    | PREFS
+                    | BACKGROUND
+                    | LEGACY_PREFS
+                    | LEGACY_BG
             ) || (first == "images"
                 && parts
                     .next()
@@ -481,18 +489,25 @@ pub(super) fn visit_files(paths: &Paths, stop: &AtomicBool, mut visit: impl FnMu
     for (i, p) in paths.dirs().into_iter().enumerate() {
         check_stop(stop)?;
         clean_path(p)?;
+        if i == 2 {
+            // 迁移按文件复制。日志尚未合并时禁止只复制主库。
+            crate::gpt::check_transfer(&p.join(GPT_ACCOUNTS))?;
+        }
         if i == 2 && legacy {
-            // 旧版界面偏好和图库由 WebView 导出，漫游目录只归属关闭行为这一项。
-            let file = p.join("close-behavior.json");
-            check_link(&file)?;
-            if exists(&file)? {
+            // 旧版界面偏好和图库由 WebView 导出，独立账号库始终由原生端迁移。
+            for name in ["close-behavior.json", GPT_ACCOUNTS, GPT_MARKER] {
+                let file = p.join(name);
+                check_link(&file)?;
+                if !exists(&file)? {
+                    continue;
+                }
                 let m = file.metadata().map_err(io)?;
                 if !m.is_file() {
-                    return Err("关闭行为配置项不是文件".into());
+                    return Err(format!("{name} 不是文件"));
                 }
                 visit(Item {
                     kind: i,
-                    name: Path::new("close-behavior.json").into(),
+                    name: Path::new(name).into(),
                     size: m.len(),
                     modified: stamp(&m),
                 });

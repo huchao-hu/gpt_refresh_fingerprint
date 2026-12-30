@@ -4,7 +4,7 @@ version = "1.0.0"
 description = "Codex 账号指纹隔离守护桌面端（Rust + Tauri v2）"
 authors = ["goelia"]
 edition = "2021"
-rust-version = "1.78"
+rust-version = "1.98"
 
 [lib]
 name = "gpt_refresh_fingerprint_lib"
@@ -16,15 +16,25 @@ path = "src/main.rs"
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
-[dev-dependencies]
-rusqlite = "0.32"
-
 [features]
-installed = ["dep:tauri-plugin-updater", "dep:tokio", "dep:reqwest", "dep:winreg"]
+installed = ["dep:tauri-plugin-updater", "dep:winreg"]
 
 [dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "json"], optional = true }
-tokio = { version = "1", features = ["rt", "time"], optional = true }
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "json"] }
+wreq = { version = "=0.16.5", default-features = false, features = ["tokio-rt", "webpki-roots", "cookies", "gzip", "brotli", "deflate", "socks", "system-proxy", "stream"] }
+wreq-util = { version = "=0.2.1", default-features = false, features = ["emulation"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+base64 = "0.22"
+hmac = "0.12"
+sha1 = "0.10"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+getrandom = "0.4"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+tokio = { version = "1", features = ["rt", "time"] }
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy"], optional = true }
 gpt-refresh-core = { path = "../crates/guard-core" }
 mail-core = { path = "../crates/mail-core" }
@@ -39,12 +49,13 @@ hex = "0.4"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39.1"
 windows-sys = { version = "0.59", features = [
     "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading",
     "Win32_System_Pipes", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_RemoteDesktop",
     "Win32_Security_Authorization", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Controls",
+    "Win32_UI_Controls", "Win32_System_ProcessStatus",
 ] }
 winreg = { version = "0.56", optional = true }
 windows-future = "0.3.2"

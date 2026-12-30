@@ -21,8 +21,8 @@ function open(saved = new Map()) {
     },
     addEventListener(name, callback) { this[name] = callback; },
     querySelectorAll(selector) {
-      assert.equal(selector, ".plan-badge");
-      return nodes;
+      assert.equal(selector, ".plan-badge[data-plan-key]");
+      return nodes.filter(node => "planKey" in node.dataset);
     },
   };
   let publish;
@@ -54,8 +54,20 @@ function open(saved = new Map()) {
     controls.planMinutes.value = value;
     controls.planMinutes.change();
   }
-  return { calls, controls, document, mount, report, setCards, change };
+  return { calls, controls, document, mount, nodes, report, setCards, change };
 }
+
+test("房卡刷新只更新带房卡标识的胶囊，保留 GPT 套餐及确认时间", async () => {
+  const page = open();
+  const card = page.mount("A");
+  const gpt = { dataset: {plan:"FREE"}, textContent:"FREE", title:"12/20 10:00" };
+  page.nodes.push(gpt);
+  page.setCards([account]);
+  await flush();
+  page.report({ A:"PLUS" }, 1800000000);
+  assert.equal(card.textContent,"PLUS");
+  assert.deepEqual(gpt, { dataset: {plan:"FREE"}, textContent:"FREE", title:"12/20 10:00" });
+});
 
 test("两页共用账号的套餐，切号后只更新确认升级的 A，保留 B 和档案原文", async () => {
   const saved = new Map();

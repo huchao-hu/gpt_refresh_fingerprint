@@ -38,12 +38,13 @@ function dashboard(hidden = false, event, saved = new Map()) {
     } } },
   });
   vm.runInContext(source, page);
+  const renderSnapshot = page.renderSnapshot;
   vm.runInContext(`
     applyDisplayPrefs = bindEvents = () => {};
     showToast = () => {};
     renderSnapshot = () => renders.push(uiState.snapshot);
   `, page);
-  return { page, timers, requests, versions, renders, document };
+  return { page, timers, requests, versions, renders, document, renderSnapshot };
 }
 
 test("房卡柜只消费最新一次成功切换，置顶在线账号，第二位可移动且刷新和重启不覆盖", () => {
@@ -558,6 +559,63 @@ test("分页切片覆盖全部结果，末页减少时回到最后一个有效�
       assert.equal(page.pageBounds(total, 0, size).page, 1);
     }
   }
+});
+
+test("进入 GPT 只传一次房卡摘要，后续变更和恢复按最新只读状态通知", () => {
+  const { page, document, renderSnapshot } = dashboard();
+  const controls = {};
+  document.getElementById = id => controls[id] ??= {style:{},classList:{toggle(){}}};
+  document.querySelectorAll = () => [];
+  document.querySelector = () => ({getAnimations: () => []});
+  page.renderSnapshot = renderSnapshot;
+  const calls = [];
+  page.window.GptUI = {
+    open: ctx => calls.push(["open",ctx]),
+    context: ctx => calls.push(["context",ctx]),
+  };
+  vm.runInContext(`uiState.snapshot = {
+    accounts:[{accountKey:"a",email:"a@example.test",extra:"private"}],
+    retired:[],singletonConflict:false
+  }`, page);
+  page.switchTab("gpt");
+  assert.deepEqual(calls.map(([name]) => name), ["open"]);
+  assert.deepEqual({...calls[0][1].cards[0]}, {accountKey:"a",email:"a@example.test"});
+
+  vm.runInContext("applySnapshot({...uiState.snapshot, recentLogs:[]})", page);
+  assert.equal(calls.length,1);
+  vm.runInContext('applySnapshot({...uiState.snapshot, accounts:[{accountKey:"b",email:"b@example.test"}]})', page);
+  assert.equal(calls.length,2);
+  assert.equal(calls[1][0],"context");
+  assert.equal(calls[1][1].cards[0].accountKey,"b");
+
+  vm.runInContext("gptCardsUnavailable = true; applySnapshot({...uiState.snapshot, singletonConflict:true})", page);
+  assert.deepEqual(calls.map(([,ctx]) => ctx.readOnly), [false,false,true]);
+  vm.runInContext("gptCardsUnavailable = true; applySnapshot({...uiState.snapshot})", page);
+  assert.equal(calls.length,4);
+  assert.equal(calls[3][1].cards[0].email,"b@example.test");
+});
+
+test("进出 GPT 账号页直接呈现，其他页面保留原有切换动画", () => {
+  const { page, document } = dashboard();
+  const controls = { btnLaunchCodex:{classList:{toggle(){}}} };
+  let played = 0, cancelled = 0;
+  const scroller = {
+    getAnimations: () => [{cancel(){ cancelled++; }}],
+    animate() { played++; }
+  };
+  document.getElementById = id => controls[id] ??= {style:{}};
+  document.querySelectorAll = () => [];
+  document.querySelector = () => scroller;
+  page.matchMedia = () => ({matches:false});
+  page.switchTab("gpt");
+  page.switchTab("overview");
+  assert.equal(played,0);
+  assert.equal(cancelled,2);
+  page.switchTab("accounts");
+  assert.equal(played,1);
+  page.matchMedia = () => ({matches:true});
+  page.switchTab("overview");
+  assert.equal(played,1);
 });
 
 test("房卡柜、档案库、主邮箱独立切换并在重开后恢复，其他页面隐藏切换器", () => {

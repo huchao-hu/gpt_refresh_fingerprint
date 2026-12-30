@@ -4,7 +4,7 @@ const fs = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, dirname } = require("node:path");
 const { createHash } = require("node:crypto");
-const { plan, publish } = require("../.github/scripts/release.cjs");
+const { plan, publish, releaseNotes } = require("../.github/scripts/release.cjs");
 const { setVersion } = require("../.github/scripts/set-version.cjs");
 
 const push = { eventName: "push", ref: "refs/heads/master", repo: { owner: "test", repo: "test" } };
@@ -12,6 +12,26 @@ const tag = (name, sha) => ({ name, commit: { sha } });
 const hash = data => createHash("sha256").update(data).digest("hex");
 const exe = "CodexAegis-Setup-v0.1.1.exe";
 const zip = "CodexAegis-v0.1.1.zip";
+
+test("发布页和更新弹窗提取新增的加粗条目，保留原有分隔符格式", () => {
+  const patch = [
+    "-- **旧条目** 未保留",
+    "+- **GPT 账号管理** 支持卡片和列表。",
+    "+- **GPT 账号管理** 支持卡片和列表。",
+    "+- **分页**：每页显示 20 条。",
+    "+- **空标题** ",
+    "+1. **操作步骤** 打开侧栏。",
+  ].join("\r\n");
+  const body = releaseNotes(push.repo, "v0.1.1", "v0.1.0", {
+    files: [{ filename: "使用与构建说明.md", patch }],
+    commits: [{ sha: "123456789", commit: { message: "新增账号管理" } }],
+  });
+  assert.deepEqual(body.split("\n").filter(line => line.startsWith("- **")), [
+    "- **GPT 账号管理** 支持卡片和列表。",
+    "- **分页**：每页显示 20 条。",
+  ]);
+  assert.match(body, /### 提交记录/);
+});
 
 function temp(t) {
   const dir = fs.mkdtempSync(join(tmpdir(), "guard-release-"));

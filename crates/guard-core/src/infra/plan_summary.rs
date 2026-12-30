@@ -146,6 +146,10 @@ fn expiry_seconds(value: &str) -> Option<i64> {
         })
 }
 
+pub fn subscription_expired(value: &str) -> bool {
+    expiry_seconds(value).is_some_and(|t| t <= chrono::Utc::now().timestamp())
+}
+
 fn subscription_label(raw: &str) -> Option<&'static str> {
     let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '_' | '-');
     let normalized = raw.trim_matches(separator).to_ascii_lowercase();
@@ -177,6 +181,15 @@ fn subscription_label(raw: &str) -> Option<&'static str> {
         ["promax"] | ["pro", "max" | "500"] => "PRO 500",
         _ => return None,
     })
+}
+
+/// GPT 管理页只显示明确档位，不能把普通 Pro 当作特定价格的订阅。
+pub fn explicit_plan(raw: &str) -> Option<&'static str> {
+    let label = subscription_label(raw)?;
+    if label == "PRO 200" && !raw.contains("200") && !raw.to_ascii_lowercase().contains("20x") {
+        return Some("PRO");
+    }
+    Some(label)
 }
 
 fn label(row: &Summary, now: i64) -> Option<&'static str> {
@@ -338,6 +351,13 @@ mod tests {
             plan_type: Some(plan.into()),
             subscription_active_until: None,
         }
+    }
+
+    #[test]
+    fn explicit_gpt_plans_do_not_invent_a_price() {
+        assert_eq!(explicit_plan("pro"), Some("PRO"));
+        assert_eq!(explicit_plan("pro_200"), Some("PRO 200"));
+        assert_eq!(explicit_plan("unrecognized"), None);
     }
 
     #[test]

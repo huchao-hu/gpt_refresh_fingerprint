@@ -15,7 +15,7 @@ mod schedule;
 mod storage;
 #[cfg(test)]
 mod tests;
-mod vault;
+pub mod vault;
 mod wait;
 
 pub use api::Files;

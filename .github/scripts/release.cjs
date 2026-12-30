@@ -95,7 +95,7 @@ function releaseNotes(repo, tag, base, changes) {
   const lines = ["## 本次更新", ""];
   const patch = changes.files?.find(f => f.filename === "使用与构建说明.md")?.patch || "";
   const highlights = patch.split(/\r?\n/)
-    .filter(line => /^\+- \*\*[^*]+\*\*：\S/.test(line) && line.length <= 500)
+    .filter(line => /^\+- \*\*[^*]+\*\*[： ]\S/.test(line) && line.length <= 500)
     .slice(0, 10)
     .map(line => line.slice(1));
   if (highlights.length) lines.push(...new Set(highlights), "", "### 提交记录", "");

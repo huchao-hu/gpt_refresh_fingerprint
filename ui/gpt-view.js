@@ -1,0 +1,302 @@
+// 仅接收展示字段，不接触凭据。账号资料和检查结果统一转义后渲染。
+(() => {
+  "use strict";
+  const M = window.GptModel;
+  const paths = {
+    add: "M5 12h14M12 5v14",
+    person: "M16 21v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2M13 7a4 4 0 11-8 0 4 4 0 018 0M19 8v6m-3-3h6",
+    user: "M20 21v-2a5 5 0 00-5-5H9a5 5 0 00-5 5v2M16 7a4 4 0 11-8 0 4 4 0 018 0",
+    mail: "M3 5h18v14H3zM3 6l9 7 9-7",
+    close: "M6 6l12 12M6 18L18 6",
+    search: "M17 10a7 7 0 11-14 0 7 7 0 0114 0M15 15l6 6",
+    grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+    list: "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12",
+    copy: "M8 8h12v13H8zM4 15H3V3h12v1",
+    link: "M9 15l6-6M8 11l-3 3a4 4 0 005 6l4-4M16 13l3-3a4 4 0 00-5-6l-4 4",
+    key: "M15 13a5.5 5.5 0 115-6 5.5 5.5 0 01-5 6l-2-.3-2 2H8v3H6V21H3v-5l7-7M16 7h.1",
+    safe: "M12 2l8 3v6q0 6-8 11-8-5-8-11V5zM8 12l3 3 5-6",
+    eye: "M2 12q10-16 20 0-10 16-20 0M15 12a3 3 0 11-6 0 3 3 0 016 0",
+    hide: "M3 3l18 18M9 5q7-2 13 7l-3 4M5 8l-3 4q6 9 13 7",
+    lock: "M5 10h14v11H5zM8 10V7a4 4 0 018 0v3M12 14v3",
+    more: "M4 12h.25M12 12h.25M20 12h.25",
+    gift: "M3 9h18v4H3zM5 13v8h14v-8M12 9v12m0-12C4 10 4 3 8 3q3 0 4 6c8 1 8-6 4-6q-3 0-4 6",
+    time: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M12 7v5l4 2",
+    login: "M14 3h6v18h-6M3 12h12M9 6l6 6-6 6",
+    done: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M7.5 12l3 3 6-6",
+    paused: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9v6M15 9v6",
+    info: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M12 11v5M12 7.5v.3",
+    warn: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M12 7v6M12 16.5v.3",
+    spinner: "M21 12a9 9 0 11-9-9",
+    refresh: "M3 10a9 9 0 0116-4l2 2M21 3v5h-5M21 14a9 9 0 01-16 4l-2-2M3 21v-5h5",
+    prev: "M15 6l-6 6 6 6", next: "M9 6l6 6-6 6"
+  };
+  const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" stroke-width="${name === "more" ? 3.7 : 1.7}"><path d="${paths[name]}"/></svg>`;
+  const btn = (cmd, text, glyph = "", css = "", disabled = false, attrs = "") =>
+    `<button type="button" class="${css}" data-act="${cmd}" ${disabled ? "disabled" : ""} ${attrs}>${glyph ? icon(glyph) : ""}${esc(text)}</button>`;
+  const tool = (cmd, label, glyph, attrs = "") =>
+    btn(cmd, "", glyph, "gp-icon", false, `aria-label="${esc(label)}" title="${esc(label)}" ${attrs}`);
+  let clock;
+  function time(stamp) {
+    // 存档采用秒。超出 Date 范围的时间会让 Intl.format 抛错并中断整页绘制。
+    if (!M.validStamp(stamp)) return "—";
+    clock ??= new Intl.DateTimeFormat("zh-CN", {
+      month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", hour12:false
+    });
+    return clock.format(stamp * 1000);
+  }
+  const statusIcons = {pending:"time",available:"done",retired:"paused",officialDisabled:"warn"};
+  const status = key => `<span class="gp-state ${esc(key)}">${icon(statusIcons[key])}${M.labels[key]}</span>`;
+  const planLabel = a => a.plan || (a.planError ? "未获取" : "待获取");
+  const plan = a => `<span class="plan-badge" data-plan="${esc(a.plan)}">${esc(planLabel(a))}</span>`;
+  const address = (a, privacy) => privacy ? a.email.slice(0,1) + "***@***" : a.email;
+  const linked = (state, email) => state.privacy ? "已隐藏" : !state.links ? "暂时无法确认" :
+    state.links.get(M.key(email)) ? "房卡 " + state.links.get(M.key(email)) : "未关联";
+  const fields = { password: "登录密码", mfa: "2FA 密钥" };
+  const stageText = { login: "正在登录 GPT", password: "正在验证密码", mfa: "正在验证 2FA", callback: "正在确认登录会话",
+    token: "正在校验 Token", trialAuth: "查询试用前校验 Token", trial: "正在核对 Plus 试用" };
+  const actions = {
+    login: { label:"登录 GPT", busy:"登录中", icon:"login", name:"登录" },
+    token: { label:"检查 Token", busy:"检查中", icon:"safe", name:"Token 检查" },
+    trial: { label:"检查试用", busy:"查询中", icon:"gift", name:"试用查询" },
+  };
+  const actionEntries = Object.entries(actions);
+  // 隐私视图只显示本地定义的文案，包含地址或服务端原文的字段不进入 DOM。
+  const safeText = (text, privacy, fallback = "已隐藏错误详情") => privacy || !text ? fallback : text;
+  function rowText(kind, row, privacy) {
+    if (M.official(row)) {
+      if (row.outcome === "skip") return "官方禁用，已跳过";
+      return M.officialLabel(row.officialReason) + (row.reason === "officialUnsaved" ? " · 状态未保存" : "");
+    }
+    if (row.reason === "retired") return "账号已停用，已跳过";
+    if (row.reason === "isolated") return "账号资料异常，已隔离";
+    if (row.reason === "invalidSessionUnsaved") return "授权已失效，停用状态未保存";
+    if (row.reason === "invalidSession") return "授权已失效，需重新登录";
+    if (row.reason === "trialRestricted") return "试用查询受限";
+    const name = actions[kind].name;
+    let label;
+    switch (row.outcome) {
+      case "yes":
+        label = kind === "login" ? "登录成功，Token 有效" : M.result(kind,true);
+        if (row.planSource === "missing") label += " · 套餐未获取";
+        break;
+      case "no": label = M.result(kind,false); break;
+      case "skip": label = "需登录，已跳过"; break;
+      case "cancelled": label = name + "已取消"; break;
+      default: label = name + "失败";
+    }
+    return safeText(row.text,privacy,label);
+  }
+
+  function secret(a, field, state) {
+    const has = field === "mfa" ? a.hasMfa : a.hasPassword;
+    const hide = state.privacy || state.readOnly;
+    const text = state.privacy ? "已隐藏" : !has ? "未设置" : field === "password" ? "••••••••••" : "•••• ••••";
+    return `<div class="gp-secret" data-field="${field}">
+      <span>${icon(field === "password" ? "key" : "safe")}${fields[field]}</span>
+      <code class="${!has && !state.privacy ? "gp-muted" : ""}">${text}</code>
+      <div>${!M.selectable(a) ? icon("lock") : hide ? "" : has ? tool("reveal","查看"+fields[field],"eye") + tool("copy","复制"+fields[field],"copy") :
+        btn("edit","补填","add","gp-link")}</div>
+    </div>`;
+  }
+  function result(a, kind, context, details = false) {
+    const {text,stamp,previous,current,tone} = M.checkResult(a,kind,context);
+    const at = time(stamp), h = a[kind];
+    const label = (previous ? "上次 " : current ? "本次 " : "") + text;
+    const tag = previous ? '<b class="gp-history">上次</b>' : current ? "本次 " : "";
+    const when = at === "—" ? "暂无记录" : at;
+    let note = "";
+    if (details && h.error && context.activeKind !== kind) {
+      const prefix = M.previousFailure(a,kind,context.confirmed) ? "上次 " : "";
+      const reason = h.cancelled || h.restricted ? "" : " · " + safeText(h.error,context.privacy);
+      const stamp = time(h.attemptedAt);
+      note = `<small>${prefix}${M.latest(a,kind,"").text}${stamp === "—" ? "" : " · " + stamp}${esc(reason)}</small>`;
+    }
+    return `<div class="gp-result ${tone}" role="group" aria-label="${label} · ${when}">
+      <span>${icon(kind === "token" ? "safe" : "gift")}${tag}${text}</span>
+      <time>${when}</time>${note}</div>`;
+  }
+  function actionButtons(a, state) {
+    const active = state.busy && state.stageId === a.id && state.stage && state.report?.kind;
+    return actionEntries.map(([kind,action]) => {
+      const running = active === kind;
+      const again = kind === "login" && (M.loginOnly(a) || a.hasSession || a.loginAt);
+      const disabled = state.readOnly || state.busy || (kind !== "login" && !M.canCheck(a,kind));
+      return btn(kind, running ? action.busy : again ? "重新登录" : action.label,
+        running ? "spinner" : action.icon, "gp-task" + (kind === "login" && (!a.hasSession || M.loginOnly(a)) ? " gp-first" : ""),
+        disabled, running ? 'aria-busy="true"' : "");
+    }).join("");
+  }
+  function feedback(state) {
+    const r = state.report, row = r.rows[0], name = actions[r.kind].name;
+    let tone = "info", glyph = "info", text;
+    if (state.busy) {
+      text = r.stopping ? "正在停止" : r.stopError || stageText[state.stage] || "正在准备";
+      if (r.stopError) { tone = "error"; glyph = "warn"; }
+      else glyph = "time";
+    } else if (row?.outcome === "cancelled" || (!row && r.cancelled)) {
+      text = name + "已取消";
+    } else if (row?.reason) {
+      tone = row.reason === "invalidSession" || M.official(row) ? "error" : "warn";
+      glyph = "warn";
+      text = rowText(r.kind,row,state.privacy);
+    } else if (!row || row.outcome === "failed") {
+      tone = "error"; glyph = "warn";
+      const reason = !state.privacy && row?.text;
+      text = name + "失败" + (reason ? " · " + reason : "");
+    } else {
+      text = rowText(r.kind,row,state.privacy);
+      if (row.outcome === "yes" && row.planSource !== "missing") { tone = "success"; glyph = "done"; }
+      else if (row.outcome !== "no" || r.kind !== "trial") { tone = "warn"; glyph = "warn"; }
+    }
+    const control = state.busy ? btn("cancel","取消","","gp-link",r.stopping,'aria-label="取消任务"') :
+      tool("dismiss-report","关闭结果","close");
+    return `<div class="gp-feedback" data-tone="${tone}"><span role="status" aria-atomic="true">${icon(glyph)}${esc(text)}</span>${control}</div>`;
+  }
+  function receipt(a,state) {
+    return `<section class="gp-receipt"><header><b>${esc(address(a,state.privacy))}</b></header>
+      ${feedback(state)}</section>`;
+  }
+  function taskNotice(a,state) {
+    const email = a?.email || state.report.fallbackEmail;
+    const title = email ? address({email},state.privacy) : state.busy ? "当前任务" : "本次操作结果";
+    return `<div class="gp-run"><b>${esc(title)}</b>
+      ${a && state.busy ? btn("locate","定位账号","search","gp-link") : ""}
+      ${feedback(state)}</div>`;
+  }
+  function loginNote(a, state) {
+    if (!a.loginError) return "";
+    const text = a.loginCancelled ? "登录已取消" :
+      "登录失败 · " + safeText(a.loginError,state.privacy);
+    return `<small>${esc(text)}</small>`;
+  }
+  function avatar(email) {
+    return `<span class="gp-avatar" aria-hidden="true" data-tone="${email.charCodeAt(0) % 4}">${esc(email[0].toUpperCase())}</span>`;
+  }
+  function notice(title, reason, {tone="error",stamp,close=""} = {}) {
+    const at = time(stamp);
+    return `<div class="gp-alert" data-tone="${tone}" role="status">
+      ${icon(tone === "error" ? "warn" : "info")}<div><strong>${esc(title)}</strong>${at === "—" ? "" : `<time>${at}</time>`}
+      ${reason ? `<p>${esc(reason)}</p>` : ""}</div>${close ? tool(close,"关闭结果","close") : ""}</div>`;
+  }
+  // 不复用正常账号的交互模板。即使字段存在，隔离行也没有可操作的编号或房卡关系。
+  function isolatedCard(a, privacy) {
+    const email = !privacy && M.key(a.email) ? a.email : "GPT 账号";
+    const field = text => text == null ? "无法读取" : text || "未设置";
+    const row = (label,value,stamp) => `<div><dt>${label}</dt><dd>${value}${stamp ? `<time>${time(stamp)}</time>` : ""}</dd></div>`;
+    const privateRow = (label,value) => row(label,privacy ? "已隐藏" : esc(field(value)));
+    const history = (label,kind) => {
+      const h = a[kind];
+      const value = !h ? "无法读取" : M.result(kind,h.value) || "未检查";
+      return row(label,value,h?.checkedAt);
+    };
+    const note = privacy ? "已隐藏" : field(a.note);
+    const tier = a.plan == null ? "无法读取" : a.plan ? plan(a) : "待获取";
+    return `<article class="gp-card gp-isolated">
+      <header>${avatar(email)}<div class="gp-title"><div class="gp-mail">
+        <strong title="${esc(email)}">${esc(email)}</strong>
+        <span class="gp-state isolated">${icon("lock")}已隔离</span></div>
+        <div><span class="gp-note" title="${esc(note)}">${esc(note)}</span></div></div></header>
+      <dl class="gp-readable">
+        ${privateRow("注册方式",a.method)}${privateRow("接码方式",a.sms)}${privateRow("支付方式",a.payment)}
+        ${row("账号套餐",tier,a.plan ? a.planAt : 0)}
+        ${history("上次 Token 校验","token")}${history("上次试用检查","trial")}
+        ${a.loginAt ? row("最近登录",time(a.loginAt)) : ""}
+        ${a.refreshedAt ? row("最近续期",time(a.refreshedAt)) : ""}
+        ${a.expiresAt ? row("Token 到期",time(a.expiresAt)) : ""}
+      </dl>
+      ${notice("本地资料异常 · 只读","部分资料无法读取，请核对备份。修复后可点击刷新重新核验。")}
+    </article>`;
+  }
+  function restriction(a, context) {
+    if (a.status === "officialDisabled") {
+      const reason = M.officialLabel(a.officialReason);
+      const hint = a.officialUnsaved ? "状态未保存，重新登录时将先重试保存。" : "仅可重新登录，通过校验并保存后恢复使用。";
+      return notice(reason,hint,{stamp:a.officialAt});
+    }
+    if (a.status !== "retired") return "";
+    if (a.retirementUnsaved) return notice("授权已失效","停用状态未保存，重新登录时将先重试保存。");
+    if (a.token.value === false || context.entry?.reason === "invalidSession") {
+      return notice("授权异常","Token 已失效，请重新登录。",{stamp:a.token.value === false && a.token.checkedAt});
+    }
+    return notice("已手动停用","重新登录并通过校验后可恢复使用。",{tone:"warn"});
+  }
+  function accountNotice(a, state, context) {
+    const {report,row,confirmed,privacy} = context;
+    const persistent = restriction(a,context);
+    if (report && (state.busy || !row)) return persistent + feedback(state);
+    const issue = M.lastIssue(a,context);
+    let message = "";
+    if (issue && !a.dismissedIssue) {
+      const {kind,stamp,cancelled,restricted} = issue;
+      const historical = kind !== "login" && M.previousFailure(a,kind,confirmed);
+      const name = kind === "trial" && a.trial.precheckFailed && !report?.syncing ? "试用前 Token 校验" : actions[kind].name;
+      const title = restricted ? "试用查询受限" : name + (cancelled ? "已取消" : "失败");
+      const reason = cancelled ? "" : restricted ? "本次未能确认试用资格。" : safeText(issue.error,privacy);
+      const tone = cancelled ? "info" : restricted ? "warn" : "error";
+      const close = report && !confirmed ? "dismiss-report" : "dismiss-issue";
+      message = notice((historical ? "上次 " : "") + title,reason,{tone,stamp,close});
+    }
+    if (report && !M.blocked(row) && (confirmed || (!issue && row))) message += feedback(state);
+    return persistent + message;
+  }
+  function card(a, state) {
+    const { privacy, readOnly, busy, selected } = state;
+    if (a.damaged) return isolatedCard(a,privacy);
+    const context = M.resultContext(a,state);
+    const {stage,row} = context;
+    const email = address(a,privacy), link = linked(state,a.email);
+    const locked = M.loginOnly(a), noAction = readOnly || busy || locked;
+    const planNote = a.planError && !stage ? [
+      row?.planSource === "missing" ? "" : safeText(a.planError,privacy,"套餐未获取"),
+      a.planAt ? "套餐确认时间 " + time(a.planAt) : ""
+    ].filter(Boolean).join(" · ") : "";
+    const id = esc(a.id);
+    return `<article class="gp-card" data-id="${id}">
+      <header>
+        ${locked ? "" : `<input type="checkbox" data-pick="${id}" aria-label="选择 ${esc(email)}" ${selected.has(a.id) ? "checked" : ""} ${noAction ? "disabled" : ""}>`}
+        ${avatar(email)}
+        <div class="gp-title">
+          <div class="gp-mail">${locked ? `<strong title="${esc(email)}">${esc(email)}</strong>` : `<button type="button" data-act="details" title="${esc(email)}">${esc(email)}</button>`}
+            ${privacy || locked ? "" : tool("email","复制邮箱","copy")}${status(a.status)}
+            ${locked ? "" : tool("details","账号详情","more")}</div>
+          <div class="gp-meta">${plan(a)}
+            ${!privacy && a.note ? `<span class="gp-note" title="${esc(a.note)}">${esc(a.note)}</span>` : ""}
+            ${locked ? `<span class="gp-pair">${icon("link")}${esc(link)}</span>` : `<button type="button" data-act="details" class="gp-pair" title="${esc(link)}">${icon("link")}${esc(link)}</button>`}
+          </div>
+        </div>
+      </header>
+      <div class="gp-credentials">${secret(a,"password",state)}${secret(a,"mfa",state)}</div>
+      <div class="gp-results">
+        ${result(a,"token",context)}${result(a,"trial",context)}
+        ${accountNotice(a,state,context)}
+        ${planNote ? `<small>${esc(planNote)}</small>` : ""}
+      </div>
+      <footer>${actionButtons(a,state)}</footer>
+    </article>`;
+  }
+  const line = (label,value) => `<div class="gp-line"><span>${label}</span><strong>${esc(value || "未记录")}</strong></div>`;
+  function details(a,s) {
+    const missing = s.privacy ? "已隐藏" : "未设置";
+    const context = M.resultContext(a,s);
+    return `<div class="gp-profile">${icon("user")}<b>${esc(address(a,s.privacy))}</b>${status(a.status)}</div>
+      ${line("关联房卡",linked(s,a.email))}
+      ${line("备注",s.privacy ? "已隐藏" : a.note)}
+      <div class="gp-pairs">
+      ${line("注册方式",s.privacy ? "已隐藏" : a.method)}${line("是否接码",s.privacy ? "已隐藏" : a.sms)}
+      ${line("登录密码",s.privacy || !a.hasPassword ? missing : "已设置")}
+      ${line("2FA 密钥",s.privacy || !a.hasMfa ? missing : "已设置")}
+      ${line("支付方式",s.privacy ? "已隐藏" : a.payment)}
+      ${line("账号套餐",a.plan ? planLabel(a)+" · "+time(a.planAt) : planLabel(a))}
+      ${line("最近登录",time(a.loginAt))}${line("Token 到期",time(a.expiresAt))}
+      ${line("最近续期",time(a.refreshedAt))}${line("后台续期",a.renewable ? "已授权" : "未授权")}
+      ${line("套餐来源",a.planSource === "token" ? "后台登录会话" : "")}
+      ${line("登录授权",a.hasSession ? "后台登录会话" : "未授权")}</div>
+      <div class="gp-review">${context.activeKind === "login" ? "" : loginNote(a,s)}${result(a,"token",context,true)}
+        ${a.planError ? `<small>${esc(safeText(a.planError,s.privacy,"套餐未获取"))}</small>` : ""}</div>
+      <div class="gp-review"><b>Plus 一个月试用</b>${result(a,"trial",context,true)}</div>`;
+  }
+  window.GptView = { esc, icon, tool, btn, status, plan, time, fields, actions, stageText, address, linked,
+    safeText, rowText, card, receipt, taskNotice, details };
+})();

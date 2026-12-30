@@ -308,7 +308,7 @@ pub(crate) fn storage_summary(
     let link = ss
         .link
         .as_mut()
-        .filter(|l| l.request.is_empty() && id.as_ref().map_or(true, |x| l.matches(x)))?;
+        .filter(|l| l.request.is_empty() && id.as_ref().is_none_or(|x| l.matches(x)))?;
     if let Some(failed) = legacy_failed {
         link.legacy_done(!failed, legacy_ms);
     }
