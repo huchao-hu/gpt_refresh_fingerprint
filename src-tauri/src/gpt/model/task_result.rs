@@ -3,24 +3,75 @@ use super::{
     commit, open, record, sql_error, start, task_account, Account, Connection, Kind, OpenMode,
     PendingTask, Stage, ISOLATED, NOT_FOUND, R, TASK,
 };
-use crate::gpt::model::CommitError;
+use crate::gpt::model::{CommitError, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
 impl PendingTask {
+    pub(in crate::gpt) fn update_activity_authorization(
+        &mut self,
+        path: &Path,
+        session: &Session,
+        renewed_at: Option<u64>,
+    ) -> Result<bool, CommitError> {
+        let account = &mut self.account;
+        let was_current = account.info.expires_at == session.expires && account.info.renewable;
+        let previous = std::mem::take(&mut account.session);
+        account.save_session(session)?;
+        let changed = !account.session.is_empty();
+        let previous = if changed {
+            &previous
+        } else {
+            account.session = previous;
+            &account.session
+        };
+        let a = &account.info;
+        let key = params![a.id, a.email, previous, account.revision, a.status.key()];
+        // 查看设备时只存已验证的续期授权，不触碰各类历史确认。
+        if !changed && was_current && renewed_at.is_none() {
+            let _stage = start(Stage::SessionVersion);
+            let conn = open(path, OpenMode::ReadOnly)?.ok_or(CommitError::Stale)?;
+            let found: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1 AND email=?2
+                 AND session=?3 AND revision=?4 AND state=?5)",
+                    key,
+                    |r| r.get(0),
+                )
+                .map_err(sql_error)?;
+            return if found {
+                Ok(false)
+            } else {
+                Err(CommitError::Stale)
+            };
+        }
+        let _stage = start(Stage::SessionUpdate);
+        let mut conn = open(path, OpenMode::UpdateExisting)?.ok_or(CommitError::Stale)?;
+        let txn = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let authorization = params![account.session, a.expires_at, renewed_at];
+        let updated = txn
+            .execute(
+                "UPDATE accounts SET session=?6,expires_at=?7,renewable=1,
+             refreshed_at=coalesce(?8,refreshed_at)
+             WHERE id=?1 AND email=?2 AND session=?3 AND revision=?4 AND state=?5",
+                rusqlite::params_from_iter(key.iter().chain(authorization)),
+            )
+            .map_err(sql_error)?;
+        if updated != 1 {
+            return Err(CommitError::Stale);
+        }
+        commit(txn)?;
+        Ok(true)
+    }
+
     // 官方拒绝或会话失效写入失败时，保存校验摘要，不在内存中保留原账号和会话。
     pub(in crate::gpt) fn restriction_key(&self) -> (&str, Kind, [u8; 32]) {
-        use sha2::{Digest, Sha256};
         let a = &self.account;
-        let key = Sha256::new()
-            .chain_update(a.revision.to_le_bytes())
-            .chain_update(a.info.status.key())
-            .chain_update([0])
-            .chain_update(&a.info.email)
-            .chain_update([0])
-            .chain_update(&a.session)
-            .finalize();
-        (&a.info.id, self.kind, key.into())
+        let key =
+            super::super::logout::version(a.revision, a.info.status, &a.info.email, &a.session);
+        (&a.info.id, self.kind, key)
     }
 
     pub(in crate::gpt) fn for_restriction_retry(
@@ -219,7 +270,7 @@ impl PendingTask {
 fn result_sql(kind: Kind, changed: bool) -> &'static str {
     static SQL: std::sync::LazyLock<[[String; 2]; 3]> = std::sync::LazyLock::new(|| {
         [
-            ", login_at=?,login_error=?,login_cancelled=?,login_attempted_at=NULL,
+            ", login_at=?,login_error=?,login_cancelled=?,login_attempted_at=NULL,revision=revision+1,
                official_reason=NULL,official_at=NULL",
             "",
             ", trial_attempted_at=?,trial_error=?,trial_cancelled=?,

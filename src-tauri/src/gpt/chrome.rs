@@ -97,6 +97,22 @@ fn network_error(error: wreq::Error) -> String {
     format!("{ERROR}（{detail}）")
 }
 
+// 退出请求需要区分真正的超时和其他传输失败。其他调用继续收到原来的错误信息。
+pub(super) enum SendError {
+    Timeout(String),
+    Other(String),
+}
+
+impl From<wreq::Error> for SendError {
+    fn from(error: wreq::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout(network_error(error))
+        } else {
+            Self::Other(network_error(error))
+        }
+    }
+}
+
 struct CurlCookies(Arc<Jar>);
 
 impl CookieStore for CurlCookies {
@@ -263,16 +279,16 @@ impl Client {
         Ok(outgoing)
     }
 
-    fn execute(&self, request: RequestBuilder<'_>) -> R<Response> {
-        let url = Url::parse(&request.url).map_err(|_| "请求地址无效")?;
+    fn execute(&self, request: RequestBuilder<'_>) -> Result<Response, SendError> {
+        let url = Url::parse(&request.url).map_err(|_| SendError::Other("请求地址无效".into()))?;
         if !allowed(&url) || request.body.len() > MAX_BODY {
-            return Err("浏览器指纹请求超出允许范围".into());
+            return Err(SendError::Other("浏览器指纹请求超出允许范围".into()));
         }
-        let outgoing = self.outgoing(request)?;
+        let outgoing = self.outgoing(request).map_err(SendError::Other)?;
         self.runtime.block_on(async {
             let response = {
                 let _stage = metrics::start(metrics::Stage::Request);
-                outgoing.send().await.map_err(network_error)?
+                outgoing.send().await?
             };
             let status = response.status();
             let headers = response.headers().clone();
@@ -285,9 +301,9 @@ impl Client {
             );
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(network_error)?;
+                let chunk = chunk?;
                 if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
-                    return Err("浏览器指纹响应内容过大".into());
+                    return Err(SendError::Other("浏览器指纹响应内容过大".into()));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -346,6 +362,11 @@ impl<'a> RequestBuilder<'a> {
         self.header("content-type", "application/json")
     }
     pub fn send(self) -> R<Response> {
+        self.send_classified().map_err(|err| match err {
+            SendError::Timeout(message) | SendError::Other(message) => message,
+        })
+    }
+    pub fn send_classified(self) -> Result<Response, SendError> {
         let client = self.client;
         client.execute(self)
     }
@@ -362,6 +383,9 @@ impl Response {
     }
     pub fn headers(&self) -> &HeaderMap {
         &self.headers
+    }
+    pub fn buffered_body(&self) -> &[u8] {
+        self.body.get_ref()
     }
 }
 impl Read for Response {

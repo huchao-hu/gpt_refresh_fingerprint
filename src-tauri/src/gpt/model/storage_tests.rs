@@ -609,6 +609,35 @@ fn initialization_and_missing_or_unrecognized_store_are_distinct() {
 }
 
 #[test]
+fn store_file_checks_revalidate_the_marker_and_all_sidecars_on_each_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gpt-accounts.sqlite3");
+    seed(&path, 1);
+    let marker = path.with_file_name(crate::data_location::GPT_MARKER);
+    let original = fs::read(&path).unwrap();
+
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = dir.path().join(format!("gpt-accounts.sqlite3{suffix}"));
+        fs::write(&sidecar, b"test").unwrap();
+        assert!(Database::check_transfer(&path).is_err());
+        if suffix != "-journal" {
+            assert!(Database::page(&path, PageQuery::default(), false).is_err());
+        }
+        fs::remove_file(sidecar).unwrap();
+        Database::check_transfer(&path).unwrap();
+    }
+    fs::remove_file(&marker).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(Database::page(&path, PageQuery::default(), false).is_err());
+    fs::remove_dir(&marker).unwrap();
+    Database::page(&path, PageQuery::default(), true).unwrap();
+    assert!(!marker.exists());
+    assert_eq!(page(&path, json!({}))["total"], 1);
+    assert!(marker.is_file());
+    assert_eq!(fs::read(&path).unwrap(), original);
+}
+
+#[test]
 fn interrupted_or_failed_update_keeps_original_record() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gpt-accounts.sqlite3");

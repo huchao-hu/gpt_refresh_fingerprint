@@ -119,18 +119,23 @@ impl History {
 }
 
 impl Account {
-    // 本地失效结果只包含发生时间和来源，补存时不需要访问原会话。
-    pub fn invalidate(&mut self, kind: Kind, at: u64) {
+    fn clear_authorization(&mut self) {
         self.session.zeroize();
         self.session_digest = None;
         self.has_session = false;
         self.info.expires_at = 0;
         self.info.renewable = false;
+    }
+
+    // 本地失效结果只包含发生时间和来源，补存时不需要访问原会话。
+    pub fn invalidate(&mut self, kind: Kind, at: u64) {
+        self.clear_authorization();
         self.record_token_at(Ok(false), at);
         if kind == Kind::Trial {
             self.info.trial.finish(Err(INVALID_SESSION.into()), at);
         }
     }
+
     pub fn set_retired(&mut self, retired: bool) -> R<()> {
         if !retired {
             return Err("请重新登录并通过 Token 校验后恢复账号".into());
@@ -246,7 +251,7 @@ impl Kind {
     ) -> bool {
         self != Self::Login
             && (!has_session
-                || (self == Self::Trial
-                    && (token == Some(false) || (!renewable && expires <= now()))))
+                || token == Some(false)
+                || (self == Self::Trial && !renewable && expires <= now()))
     }
 }

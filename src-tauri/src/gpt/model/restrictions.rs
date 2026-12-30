@@ -1,4 +1,5 @@
-//! 只持有本进程已经核实的异常。没有本地异常时，分页不产生额外查询。
+//! 合并当前进程的限制和持久化的退出待办。无待办时分页不产生额外查询。
+use super::storage::logout::{self, Receipt};
 use super::{
     Account, AccountList, CommitError, Database, Kind, OfficialRejection, PendingTask, Row,
     SkipReason, Status, TokenCheck, R,
@@ -49,15 +50,35 @@ impl Restriction {
 #[derive(Default)]
 pub(super) struct Changes {
     pending: BTreeMap<String, Restriction>,
+    logout: BTreeMap<String, Receipt>,
+    restored: bool,
     pub(super) isolated: BTreeSet<String>,
 }
 
 impl Changes {
+    pub(super) fn empty(&self) -> bool {
+        self.logout.is_empty() && self.pending.is_empty() && self.isolated.is_empty()
+    }
+
+    pub(super) fn restore_on(&mut self, conn: &rusqlite::Connection) -> R<()> {
+        if !self.restored {
+            self.logout = Receipt::load_on(conn)?;
+            self.restored = true;
+        }
+        Ok(())
+    }
+
     // None 表示隔离，不属于任何可筛选的账号状态。
     pub(super) fn targets(&self) -> impl Iterator<Item = (&str, Option<Status>)> {
         self.pending
             .iter()
             .map(|(id, item)| (id.as_str(), Some(item.decision.status())))
+            .chain(
+                self.logout
+                    .iter()
+                    .filter(|(_, r)| r.accepted)
+                    .map(|(id, _)| (id.as_str(), Some(Status::Pending))),
+            )
             .chain(self.isolated.iter().map(|id| (id.as_str(), None)))
     }
 }
@@ -93,7 +114,72 @@ impl Restrictions {
     ) -> R<TaskResult> {
         let kind = pending.kind();
         let saved = self.persist(pending, Decision::Invalid, at, commit)?;
-        Ok(TaskResult::invalid(kind, saved))
+        Ok(TaskResult::invalid(kind, saved, at))
+    }
+
+    pub fn restored(&self) -> bool {
+        self.changes().restored
+    }
+
+    pub fn restore(&self, path: &Path) -> R<()> {
+        let mut changes = self.changes();
+        if !changes.restored {
+            changes.logout = Receipt::load(path)?;
+            changes.restored = true;
+        }
+        Ok(())
+    }
+
+    pub fn followups(&self, path: &Path, page: usize) -> R<serde_json::Value> {
+        logout::page(path, &self.changes().logout, page)
+    }
+
+    pub fn remember_logout(&self, id: &str, receipt: Receipt) {
+        self.changes().logout.insert(id.to_owned(), receipt);
+    }
+
+    pub fn logout_count(&self) -> usize {
+        self.changes().logout.len()
+    }
+
+    pub fn forget_logout(&self, id: &str) {
+        self.changes().logout.remove(id);
+    }
+
+    pub fn awaiting_review(&self, id: &str, operation: Option<&str>) -> bool {
+        self.changes().logout.get(id).is_some_and(|receipt| {
+            !receipt.accepted && operation.is_none_or(|op| op == receipt.operation)
+        })
+    }
+
+    pub fn reviewed(&self, path: &Path, id: &str) -> R<()> {
+        let mut changes = self.changes();
+        let Some(receipt) = changes.logout.get(id) else {
+            return Ok(());
+        };
+        if receipt.accepted {
+            return Err("请先处理本机清理".into());
+        }
+        match receipt.record(path, id) {
+            Ok(()) | Err(CommitError::Stale) => {}
+            Err(e) => return Err(e.into()),
+        }
+        changes.logout.remove(id);
+        Ok(())
+    }
+
+    pub fn retry_logout(&self, path: &Path, id: &str, operation: &str) -> Result<(), CommitError> {
+        let mut changes = self.changes();
+        let receipt = changes
+            .logout
+            .get(id)
+            .filter(|item| item.accepted && item.operation == operation)
+            .ok_or(CommitError::Stale)?;
+        let saved = receipt.clean(path, id);
+        if matches!(saved, Ok(()) | Err(CommitError::Stale)) {
+            changes.logout.remove(id);
+        }
+        saved
     }
 
     fn persist(
@@ -112,10 +198,15 @@ impl Restrictions {
             decision,
         };
         match commit(pending, &|a| entry.apply(a)) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.forget_logout(&id);
+                Ok(true)
+            }
             Err(CommitError::Stale) => Err(CommitError::Stale.into()),
             Err(CommitError::Storage(_)) => {
-                self.changes().pending.insert(id, entry);
+                let mut changes = self.changes();
+                changes.logout.remove(&id);
+                changes.pending.insert(id, entry);
                 Ok(false)
             }
         }
@@ -130,6 +221,9 @@ impl Restrictions {
         if changes.isolated.contains(id) {
             return Some(SkipReason::Damaged);
         }
+        if changes.logout.get(id).is_some_and(|r| r.accepted) {
+            return Some(SkipReason::LoginRequired);
+        }
         changes.pending.get(id).map(|r| match r.decision {
             Decision::Official(..) => SkipReason::OfficialDisabled,
             Decision::Invalid => SkipReason::Retired,
@@ -140,6 +234,7 @@ impl Restrictions {
         match self.skip(id) {
             Some(SkipReason::OfficialDisabled) => Err("官方禁用状态未保存，仅可重新登录".into()),
             Some(SkipReason::Retired) => Err("停用状态未保存，仅可重新登录".into()),
+            Some(SkipReason::LoginRequired) => Err("退出状态未保存，请先保存或重新登录".into()),
             Some(_) => Err("账号资料异常，已隔离".into()),
             None => Ok(()),
         }
@@ -150,14 +245,22 @@ impl Restrictions {
         if query.recheck && !changes.isolated.is_empty() {
             Database::recheck_isolated(path, &mut changes.isolated)?;
         }
-        if changes.pending.is_empty() && changes.isolated.is_empty() {
+        let search = (!read_only && !query.recheck && !query.query.trim().is_empty())
+            .then_some(&self.search);
+        if changes.restored && changes.empty() {
             drop(changes);
-            if read_only || query.recheck || query.query.trim().is_empty() {
-                return Database::page(path, query, read_only);
-            }
-            return Database::page_in_scope(path, query, read_only, None, Some(&self.search));
+            return if search.is_none() {
+                Database::page(path, query, read_only)
+            } else {
+                Database::page_in_scope(path, query, read_only, None, search)
+            };
         }
-        let mut page = Database::page_in_scope(path, query, read_only, Some(&changes), None)?;
+        // 冷启动时让待办和第一页共用连接、事务与快照。
+        let mut page = Database::page_in_scope(path, query, read_only, Some(&mut changes), search)?;
+        if changes.empty() {
+            return Ok(page);
+        }
+        page.logout_count = changes.logout.len();
         for row in &mut page.accounts {
             let Row::Normal {
                 info, has_session, ..
@@ -165,6 +268,14 @@ impl Restrictions {
             else {
                 continue;
             };
+            if changes.logout.get(&info.id).is_some_and(|r| r.accepted) {
+                info.status = Status::Pending;
+                info.logout_unsaved = true;
+                *has_session = false;
+                info.renewable = false;
+                info.expires_at = 0;
+                continue;
+            }
             let Some(result) = changes.pending.get(&info.id) else {
                 continue;
             };
@@ -177,6 +288,12 @@ impl Restrictions {
                 }
                 Decision::Invalid => {
                     info.retirement_unsaved = true;
+                    info.token = super::History {
+                        value: Some(false),
+                        checked_at: result.at,
+                        attempted_at: result.at,
+                        ..Default::default()
+                    };
                     *has_session = false;
                     info.renewable = false;
                     info.expires_at = 0;
@@ -192,7 +309,7 @@ impl Restrictions {
         Ok(page)
     }
 
-    // 只在用户重新登录或更正资料时补存。补存失败不能继续，版本不符时丢弃旧结论。
+    // 补存只写本地。失败不能继续使用旧授权，版本不符时丢弃旧结论。
     pub fn retry(&self, path: &Path, id: &str) -> R<()> {
         let mut changes = self.changes();
         if changes.isolated.contains(id) {

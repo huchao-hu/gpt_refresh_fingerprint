@@ -149,6 +149,7 @@ fn info(row: &SqlRow<'_>, c: &SummaryColumns) -> rusqlite::Result<Option<Summary
         official_at,
         official_unsaved: false,
         retirement_unsaved: false,
+        logout_unsaved: false,
         login_attempted_at: optional_time(c.login_attempted_at)?,
         note: row.get(c.note)?,
         method: row.get(c.method)?,

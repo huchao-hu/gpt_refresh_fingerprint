@@ -274,12 +274,18 @@ fn check_disk_attributes(path: &Path) -> Option<R<()>> {
     Some(Ok(()))
 }
 pub(super) fn check_link(p: &Path) -> R<()> {
+    child_metadata(p).map(|_| ())
+}
+
+// 仅检查末级。检查同一目录内的一组文件时，由调用方先验证公共父路径。
+pub(crate) fn child_metadata(p: &Path) -> R<Option<fs::Metadata>> {
     let m = match fs::symlink_metadata(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(e)),
         Ok(m) => m,
     };
-    reject_link(&m)
+    reject_link(&m)?;
+    Ok(Some(m))
 }
 
 #[cfg(all(windows, test))]
@@ -310,6 +316,9 @@ fn attribute_walk_checks_every_parent_and_falls_back_for_long_paths() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert_eq!(clean_path(&link).unwrap_err(), LINK_ERROR);
+    assert_eq!(child_metadata(&link).unwrap_err(), LINK_ERROR);
+    assert!(child_metadata(&real).unwrap().unwrap().is_dir());
+    assert!(child_metadata(&missing).unwrap().is_none());
     assert_eq!(
         clean_path(&link.join("missing/child")).unwrap_err(),
         LINK_ERROR

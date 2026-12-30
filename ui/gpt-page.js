@@ -32,19 +32,26 @@ window.createGptPage = function (core) {
     if (M.official(row)) {
       if (a.officialAt && row.officialAt && a.officialAt > row.officialAt) return;
       a.status = "officialDisabled";
+      a.retirementUnsaved = false;
       if (row.officialReason) a.officialReason = row.officialReason;
       if (row.officialAt) a.officialAt = row.officialAt;
       a.officialUnsaved = row.reason === "officialUnsaved";
     } else if (a.status !== "officialDisabled" && ["retired","invalidSession","invalidSessionUnsaved"].includes(row?.reason)) {
       a.status = "retired";
       a.retirementUnsaved = row.reason === "invalidSessionUnsaved";
+      if (row.reason !== "retired") {
+        a.hasSession = a.renewable = false;
+        a.expiresAt = 0;
+        const stamp = row.invalidAt || (a.token?.value === false && a.token.checkedAt);
+        if (stamp) a.token = {value:false,checkedAt:stamp,attemptedAt:stamp};
+      }
     }
   }
   // 列表请求尚未返回时也不能使用旧弹窗或旧勾选。
-  function restrictActions(row) {
+  function restrictActions(row, keepDialog = false) {
     if (row?.reason === "officialUnsaved" || row?.reason === "invalidSessionUnsaved") {
-      const {reason,officialReason,officialAt} = row;
-      unsaved.set(row.id,{reason,officialReason,officialAt});
+      const {reason,officialReason,officialAt,invalidAt} = row;
+      unsaved.set(row.id,{reason,officialReason,officialAt,invalidAt});
     } else if ((M.official(row) && row.outcome !== "skip") ||
                (state.report?.kind === "login" && row?.outcome === "yes")) {
       unsaved.delete(row.id);
@@ -52,7 +59,7 @@ window.createGptPage = function (core) {
     if (!M.blocked(row)) return false;
     state.selected.delete(row.id);
     const {draft,dismiss} = core.dialogs;
-    if (draft?.id === row.id || (draft?.batch && draft.ids.includes(row.id))) dismiss(true);
+    if (!keepDialog && (draft?.id === row.id || (draft?.batch && draft.ids.includes(row.id)))) dismiss(true);
     const index = state.items.findIndex(a => a.id === row.id);
     if (index < 0) return false;
     const a = state.items[index];
@@ -83,7 +90,7 @@ window.createGptPage = function (core) {
       for (const a of state.items) if (!visible.has(a.id)) state.selected.delete(a.id);
     }
     for (const [index,a] of accounts.entries()) {
-      const row = state.report?.byId.get(a.id);
+      const row = state.report?.superseded?.has(a.id) ? null : state.report?.byId.get(a.id);
       // 页面查询不解密会话。若本次操作才识别出损坏，把这条摘要降为只读。
       if (!a.damaged && isolated.has(a.id)) {
         accounts[index] = isolatedSummary(a);
@@ -115,6 +122,7 @@ window.createGptPage = function (core) {
     if (damagedEmails.size) {
       for (const [id,item] of state.selected) if (damagedEmails.has(item.email)) state.selected.delete(id);
     }
+    state.logoutCount = data.logoutCount || 0;
     Object.assign(state,{items:accounts,total,matched,damaged:damaged+unreadable,page,pages});
   }
   function clearPage() {
@@ -192,7 +200,7 @@ window.createGptPage = function (core) {
           state.error = message(err);
           clearPage();
           resetSelection();
-          if (core.dialogs.draft?.type !== "edit") core.dialogs.dismiss(true);
+          if (core.dialogs.draft?.type !== "edit" && !core.dialogs.sessions.hasResult) core.dialogs.dismiss(true);
         }
         state.loading = false;
         if (state.report) state.report.syncing = false;

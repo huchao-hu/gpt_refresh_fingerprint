@@ -446,6 +446,9 @@ pub(crate) async fn storage_start(
         let s = &state.storage;
         let preview = {
             let mut ss = s.session();
+            if ss.gpt_logout {
+                return Err("正在处理 GPT 全部退出，请稍后再迁移".into());
+            }
             if s.busy() || s.cleaning.load(SeqCst) || ss.request.as_ref() == Some(&request_id) {
                 return Err("正在处理迁移，请勿重复操作".into());
             }

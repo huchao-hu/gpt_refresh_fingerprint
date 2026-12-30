@@ -31,7 +31,11 @@
     return { rows: rows.slice((current - 1) * size, current * size), pages, current };
   }
   const loginOnly = a => a?.status === "retired" || a?.status === "officialDisabled";
-  const selectable = a => !!a && !a.damaged && !loginOnly(a);
+  const invalidSession = a => !!a && (a.retirementUnsaved || (a.hasSession && a.token?.value === false));
+  const selectable = a => !!a && !a.damaged && !loginOnly(a) && !invalidSession(a) && !a.logoutUnsaved;
+  const awaitingLogin = a => a.status === "pending" && !a.hasSession && (a.logoutUnsaved || validStamp(a.loginAt));
+  const canManageSessions = (a,state) => canCheck(a,"token") &&
+    !state.busy && !state.sessionBusy && !state.readOnly && !state.loading && !state.error;
   // 复制本地资料与账号是否允许检查、编辑无关。隔离和隐私保护始终优先。
   function canCopy(a, field, state) {
     if (!a || a.damaged || state.privacy) return false;
@@ -47,7 +51,7 @@
   }
   function canCheck(a, kind) {
     return selectable(a) && !!a.hasSession &&
-      (kind !== "trial" || (a.token.value !== false && (a.renewable || a.expiresAt * 1000 > Date.now())));
+      (kind !== "trial" || a.renewable || a.expiresAt * 1000 > Date.now());
   }
   function result(kind, value) {
     if (typeof value !== "boolean") return null;
@@ -55,7 +59,7 @@
     return value ? "Token 有效" : "Token 失效";
   }
   function resultContext(a, state) {
-    const r = state.report;
+    const r = state.report?.superseded?.has(a.id) ? null : state.report;
     const stage = state.stageId !== a.id ? "" : state.stage === "trialAuth" ? "trial" : state.stage;
     const report = r && !r.batch && r.ids[0] === a.id ? r : null;
     const entry = r?.byId ? r.byId.get(a.id) :
@@ -72,11 +76,12 @@
     const loginFailed = a.loginError && validStamp(a.loginAttemptedAt) && a.loginAttemptedAt > (h.checkedAt || 0);
     const earlierTrial = !token && validStamp(a.loginAt) && h.checkedAt < a.loginAt;
     const pending = a.dismissedIssue?.pending && a.dismissedIssue.kind;
-    const invalid = token && a.status === "retired" && h.value === false;
+    const invalid = token && h.value === false && (a.status === "retired" || invalidSession(a));
     const precheckFailed = token && a.trial.precheckFailed &&
       (h.checkedAt || 0) <= a.trial.attemptedAt && confirmed !== "token" && confirmed !== "login";
     const previous = !invalid && (loginOnly(a) || loginFailed || earlierTrial || precheckFailed ||
       pending === kind || pending === "login" || !!h.error || h.restricted ||
+      awaitingLogin(a) ||
       stage === kind || (failed && (task === kind || task === "login")));
     if (!known || !validStamp(h.checkedAt)) {
       const text = previous || h.checkedAt ? (token ? "Token 未确认" : "试用未确认") : latest(a,kind,"").text;
@@ -97,6 +102,7 @@
     // 活动项已预写中断恢复记录。只有任务结束或退出后才能把它作为失败提示。
     if (activeKind) return null;
     const locked = loginOnly(a);
+    if (awaitingLogin(a) && !a.loginError) return null;
     if (a.loginError && validStamp(a.loginAttemptedAt) && (!a.officialAt || a.loginAttemptedAt >= a.officialAt) &&
         (locked || a.loginAttemptedAt >= Math.max(a.token.attemptedAt || 0,a.trial.attemptedAt || 0))) {
       return {kind:"login",stamp:a.loginAttemptedAt,error:a.loginError,cancelled:a.loginCancelled};
@@ -177,7 +183,7 @@
       const row = rows[i];
       return row && seen.id === row.id && seen.outcome === row.outcome && seen.text === row.text &&
         seen.planSource === row.planSource && seen.renewed === row.renewed && seen.reason === row.reason &&
-        seen.officialReason === row.officialReason && seen.officialAt === row.officialAt;
+        seen.officialReason === row.officialReason && seen.officialAt === row.officialAt && seen.invalidAt === row.invalidAt;
     });
     if (!matched) {
       data.rows.length = 0;
@@ -205,6 +211,6 @@
       plans.missing && "套餐未获取 "+plans.missing].filter(Boolean).join("　");
   }
   window.GptModel = Object.freeze({ key, labels, associations, picked, reportPage, selectable, loginOnly, official,
-    officialLabel, blocked, canCheck, canCopy, checkResult, lastIssue, validStamp,
+    officialLabel, blocked, awaitingLogin, canManageSessions, canCheck, canCopy, checkResult, lastIssue, validStamp,
     resultContext, previousFailure, reportState, latest, result, validProxy, reportData, finishReport, compactReport, addResult, planSummary });
 })();

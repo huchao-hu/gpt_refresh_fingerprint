@@ -19,6 +19,9 @@
     eye: "M2 12q10-16 20 0-10 16-20 0M15 12a3 3 0 11-6 0 3 3 0 016 0",
     hide: "M3 3l18 18M9 5q7-2 13 7l-3 4M5 8l-3 4q6 9 13 7",
     lock: "M5 10h14v11H5zM8 10V7a4 4 0 018 0v3M12 14v3",
+    device: "M3 4h18v12H3zM8 21h8M12 16v5",
+    devices: "M11 16H4a2 2 0 01-2-2V5a2 2 0 012-2h13a2 2 0 012 2v1M8 16v4m-3 0h6M15 9h6a1 1 0 011 1v10a1 1 0 01-1 1h-6a1 1 0 01-1-1V10a1 1 0 011-1M17.5 18h1",
+    phone: "M7 2h10a2 2 0 012 2v16a2 2 0 01-2 2H7a2 2 0 01-2-2V4a2 2 0 012-2M10 18h4",
     more: "M4 12h.25M12 12h.25M20 12h.25",
     gift: "M3 9h18v4H3zM5 13v8h14v-8M12 9v12m0-12C4 10 4 3 8 3q3 0 4 6c8 1 8-6 4-6q-3 0-4 6",
     time: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M12 7v5l4 2",
@@ -48,7 +51,7 @@
     return clock.format(stamp * 1000);
   }
   const statusIcons = {pending:"time",available:"done",retired:"paused",officialDisabled:"warn"};
-  const status = key => `<span class="gp-state ${esc(key)}">${icon(statusIcons[key])}${M.labels[key]}</span>`;
+  const status = (key,label = M.labels[key]) => `<span class="gp-state ${esc(key)}">${icon(statusIcons[key])}${label}</span>`;
   function editorHealth(a, state) {
     const current = a?.status || "pending";
     const context = a ? M.resultContext(a,state) : {};
@@ -58,6 +61,10 @@
       a?.hasSession ? {text:"已登录",tone:"ok"} : {text:"待登录",tone:"info"};
     function check(kind) {
       if (!a) return {text:kind === "token" ? "未检查" : "未查询"};
+      if (M.awaitingLogin(a) && !context.stage && M.checkResult(a,kind,context).previous) {
+        const label = kind === "token" ? (a.token.value ? "有效" : "失效") : (a.trial.value ? "有资格" : "无资格");
+        return {text:"上次"+label};
+      }
       const item = M.latest(a,kind,context.stage,true);
       // 重新登录前的试用记录、失败的前置校验均不能作为当前结论。
       if (!a[kind].error && !a[kind].restricted && context.stage !== kind &&
@@ -147,14 +154,19 @@
   }
   function actionButtons(a, state) {
     const active = state.busy && state.stageId === a.id && state.stage && state.report?.kind;
-    return actionEntries.map(([kind,action]) => {
+    const buttons = actionEntries.map(([kind,action]) => {
       const running = active === kind;
       const again = kind === "login" && (M.loginOnly(a) || a.hasSession || a.loginAt);
-      const disabled = state.readOnly || state.busy || (kind !== "login" && !M.canCheck(a,kind));
+      const disabled = state.readOnly || state.busy || state.sessionBusy || (kind !== "login" && !M.canCheck(a,kind));
       return btn(kind, running ? action.busy : again ? "重新登录" : action.label,
         running ? "spinner" : action.icon, "gp-task" + (kind === "login" && (!a.hasSession || M.loginOnly(a)) ? " gp-first" : ""),
         disabled, running ? 'aria-busy="true"' : "");
     }).join("");
+    const running = state.sessionBusy === a.id;
+    const hint = state.readOnly ? "当前为只读模式" : !M.canCheck(a,"token") ?
+      "请先重新登录并通过 Token 校验" : "查看此账号已登录的设备";
+    return buttons + btn("sessions",running ? "处理中" : "活动会话",running ? "spinner" : "devices","gp-task gp-sessions",
+      !M.canManageSessions(a,state),running ? 'aria-busy="true"' : `title="${hint}"`);
   }
   function feedback(state) {
     const r = state.report, row = r.rows[0], name = actions[r.kind].name;
@@ -238,6 +250,7 @@
     </article>`;
   }
   function restriction(a, context) {
+    if (a.logoutUnsaved) return notice("本机授权清理待保存","请在账号页上方点击「查看并处理」。",{tone:"warn"});
     if (a.status === "officialDisabled") {
       const reason = M.officialLabel(a.officialReason);
       const hint = a.officialUnsaved ? "状态未保存，重新登录时将先重试保存。" : "重新登录并通过校验后可恢复使用。";
@@ -253,6 +266,7 @@
   function accountNotice(a, state, context) {
     const {report,row,confirmed,privacy} = context;
     const persistent = restriction(a,context);
+    if (state.sessionBusy === a.id) return persistent + notice("处理活动会话中","完成后将自动更新。",{tone:"info"});
     if (report && (state.busy || !row)) return persistent + feedback(state);
     const issue = M.lastIssue(a,context);
     let message = "";
@@ -275,7 +289,7 @@
     const context = M.resultContext(a,state);
     const {stage,row} = context;
     const email = address(a,privacy), link = linked(state,a.email);
-    const locked = M.loginOnly(a), noAction = readOnly || busy || locked;
+    const locked = M.loginOnly(a) || a.logoutUnsaved, noAction = readOnly || busy || !M.selectable(a);
     const planNote = a.planError && !stage ? [
       row?.planSource === "missing" ? "" : safeText(a.planError,privacy,"套餐未获取"),
       a.planAt ? "套餐确认时间 " + time(a.planAt) : ""
@@ -287,7 +301,7 @@
         ${avatar(email)}
         <div class="gp-title">
           <div class="gp-mail">${locked ? `<strong title="${esc(email)}">${esc(email)}</strong>` : `<button type="button" data-act="details" title="${esc(email)}">${esc(email)}</button>`}
-            ${M.canCopy(a,"email",state) ? `<span class="gp-mail-copy">${tool("email","复制邮箱","copy")}</span>` : ""}${status(a.status)}
+            ${M.canCopy(a,"email",state) ? `<span class="gp-mail-copy">${tool("email","复制邮箱","copy")}</span>` : ""}${status(a.status,M.awaitingLogin(a) ? "待登录" : undefined)}
             ${locked ? "" : tool("details","账号详情","more")}</div>
           <div class="gp-meta">${plan(a)}
             ${!privacy && a.note ? `<span class="gp-note" title="${esc(a.note)}">${esc(a.note)}</span>` : ""}
@@ -308,7 +322,7 @@
   function details(a,s) {
     const missing = s.privacy ? "已隐藏" : "未设置";
     const context = M.resultContext(a,s);
-    return `<div class="gp-profile">${icon("user")}<b>${esc(address(a,s.privacy))}</b>${status(a.status)}</div>
+    return `<div class="gp-profile">${icon("user")}<b>${esc(address(a,s.privacy))}</b>${status(a.status,M.awaitingLogin(a) ? "待登录" : undefined)}</div>
       ${line("关联房卡",linked(s,a.email))}
       ${line("备注",s.privacy ? "已隐藏" : a.note)}
       <div class="gp-pairs">

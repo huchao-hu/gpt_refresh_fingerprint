@@ -59,7 +59,7 @@ window.createGptTasks = function (core, page) {
     box.innerHTML = taskNotice(r.people.get(r.ids[0]),state);
   }
   async function run(kind, ids, proxy, batch) {
-    if (state.busy || state.readOnly) return;
+    if (state.busy || state.sessionBusy || state.readOnly) return;
     const taskId = ++taskSequence;
     const index = !batch && state.filter ? state.items.findIndex(a => a.id === ids[0]) : -1;
     const anchor = index < 0 ? null : { index, query:state.query, filter:state.filter, page:state.page };
@@ -119,6 +119,7 @@ window.createGptTasks = function (core, page) {
     }
   }
   function onProgress({payload}) {
+    if (payload.stage === "sessionCheck") return core.dialogs.sessions.checking(payload);
     const r = state.report;
     if (!state.busy || !r || r.taskId !== payload.taskId || !r.remaining.has(payload.id)) return;
     // 单账号等待最终列表统一刷新，避免完成事件与结果返回之间闪回准备状态。
@@ -182,7 +183,7 @@ window.createGptTasks = function (core, page) {
     resetSelection();
     for (const row of state.report.rows) {
       const a = find(row.id) || state.report.people.get(row.id);
-      if (row.outcome === "failed" && !M.blocked(row) && M.selectable(a)) state.selected.set(row.id,M.picked(a));
+      if (!state.report.superseded?.has(row.id) && row.outcome === "failed" && !M.blocked(row) && M.selectable(a)) state.selected.set(row.id,M.picked(a));
     }
     state.query = state.filter = ""; state.page = 1;
     await changePage();
@@ -207,5 +208,5 @@ window.createGptTasks = function (core, page) {
       state.report.refreshTimer = null;
     }
   }
-  return {run, cancel, pauseRefresh, selectFailures, showReport, batchProgress, singleNotice};
+  return {run, cancel, listen, pauseRefresh, selectFailures, showReport, batchProgress, singleNotice};
 };

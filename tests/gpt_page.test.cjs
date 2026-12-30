@@ -12,7 +12,7 @@ const scripts = Array.from(readFileSync(join(__dirname,"..","ui","index.html"),"
 test("桌面页面先装载 GPT 依赖，再启动入口，各模块只装载一次", () => {
   assert.equal(scripts.at(-1),"gpt.js");
   assert.equal(new Set(scripts).size,scripts.length);
-  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-dialogs"]) {
+  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-session-view","gpt-sessions","gpt-dialogs"]) {
     assert.ok(scripts.includes(dep+".js"),dep);
   }
 });
@@ -100,8 +100,8 @@ async function page(size = 41, { listen } = {}) {
     get notice() {return node("#gp-task-notice").innerHTML;},
     get records() {return node("#gp-records").innerHTML;},
     card(id) { return this.records.split(`data-id="${id}"`)[1]?.split("</article>")[0] || ""; },
-    click(act,id) {
-      const button = {dataset:{act},closest:()=>id ? {dataset:{id}} : null};
+    click(act,id,row) {
+      const button = {dataset:{act,row},closest:()=>id ? {dataset:{id}} : null};
       events.click({target:{closest:()=>button}});
     },
     select(id) {
@@ -116,6 +116,368 @@ async function page(size = 41, { listen } = {}) {
     }
   };
 }
+
+async function sessionPage() {
+  const p = await page(2);
+  const [account, other] = p.rows;
+  Object.assign(account,{status:"available",hasSession:true,renewable:true,loginAt:1700000000,
+    token:{value:true,checkedAt:1700000000},trial:{value:false,checkedAt:1700000001}});
+  const current = {name:"ChatGPT Web",platform:"Windows",current:true,location:"Test City"};
+  const device = {name:"Codex <test>",platform:"Windows",current:false,ticket:"one-ticket"};
+  p.api.listSessions = request => {
+    assert.equal(request.id,account.id);
+    return {result:"listed",devices:[current,device],currentKnown:true,allTicket:"all-ticket"};
+  };
+  await p.gp.refresh();
+  const body = p.node(".gp-dialog .gp-body");
+  const footer = p.node(".gp-dialog footer");
+  return {p,account,other,current,body,footer};
+}
+
+test("卡片和列表均可打开活动会话，单个退出需确认且只发送一次",async()=>{
+  const {p,account,other,current,body,footer} = await sessionPage();
+  assert.match(p.card(account.id),/data-act="sessions"(?! disabled)/);
+  assert.match(p.card(other.id),/data-act="sessions" disabled/);
+  assert.equal(p.calls.filter(action => action === "listSessions").length,0);
+  p.click("list");
+  assert.equal(p.node("#gp-records").className,"gp-list");
+  p.click("sessions",account.id);
+  await tick();
+  assert.match(body.innerHTML,/当前会话/);
+  assert.match(body.innerHTML,/Codex &lt;test&gt;/);
+  assert.doesNotMatch(body.innerHTML,/one-ticket|all-ticket/);
+  p.click("session-revoke",null,0);
+  assert.doesNotMatch(footer.innerHTML,/session-confirm/);
+  p.click("session-revoke",null,1);
+  assert.match(footer.innerHTML,/确认退出/);
+  p.click("session-back");
+  assert.equal(p.calls.includes("revokeSession"),false);
+
+  let finish;
+  p.api.revokeSession = request => {
+    assert.equal(request.id,account.id);
+    assert.equal(request.ticket,"one-ticket");
+    return new Promise(resolve => { finish = () => resolve({result:"listed",devices:[current],
+      allTicket:"new-ticket",currentKnown:true,notice:"会话已退出，列表已刷新"}); });
+  };
+  p.click("session-revoke",null,1);
+  p.click("session-confirm");
+  p.click("session-confirm");
+  assert.equal(p.calls.filter(action => action === "revokeSession").length,1);
+  finish();
+  await tick();
+  assert.match(body.innerHTML,/会话已退出/);
+  assert.doesNotMatch(body.innerHTML,/Codex/);
+  assert.match(p.card(account.id),/可用/);
+});
+
+test("全部退出保留历史，未清理时通过独立的退出记录补存一次本地状态",async()=>{
+  const {p,account,other,body,footer} = await sessionPage();
+  p.api.logoutAllSessions = request => {
+    assert.equal(request.id,account.id);
+    assert.equal(request.ticket,"all-ticket");
+    Object.assign(account,{status:"pending",hasSession:false,logoutUnsaved:true});
+    return {result:"loggedOut",local:"pending",operation:"local-op",logoutCount:1};
+  };
+  const list = p.api.list;
+  p.api.list = query => ({...list(query),logoutCount:account.logoutUnsaved ? 1 : 0});
+  p.api.sessionFollowups = () => ({items:[{id:account.id,email:account.email,accepted:true,operation:"local-op"}],
+    total:1,page:1,pages:1});
+  p.api.retrySessionCleanup = request => {
+    assert.equal(request.operation,"local-op");
+    assert.equal(request.id,account.id);
+    assert.equal(request.ticket,undefined);
+    account.logoutUnsaved = false;
+  };
+  p.select(account.id);
+  p.click("sessions",account.id);
+  await tick();
+  p.click("session-all");
+  assert.match(body.innerHTML,/包括此账号在本应用中的会话/);
+  assert.equal(p.calls.includes("logoutAllSessions"),false);
+  p.click("session-confirm");
+  await tick();
+  assert.match(body.innerHTML,/ChatGPT 已受理全部退出/);
+  assert.match(footer.innerHTML,/重试本机清理/);
+  assert.match(p.card(account.id),/待登录/);
+  assert.match(p.card(account.id),/上次<\/b>Token 有效/);
+  assert.match(p.card(account.id),/上次<\/b>无试用资格/);
+  assert.doesNotMatch(p.count,/已选/);
+  assert.match(p.card(other.id),/待检查/);
+
+  p.click("close");
+  assert.match(p.card(account.id),/data-act="sessions" disabled/);
+  p.click("sessions",account.id);
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.match(p.node("#gp-session-notice").innerHTML,/查看并处理/);
+  p.click("session-review");
+  await tick();
+  assert.match(body.innerHTML,/重试本机清理/);
+  assert.doesNotMatch(body.innerHTML,/local-op/);
+  p.click("session-resolve",null,0);
+  await tick();
+  assert.match(body.innerHTML,/本机授权已清理/);
+  assert.match(p.card(account.id),/data-act="sessions" disabled/);
+  assert.equal(p.calls.filter(action => action === "listSessions").length,1);
+  assert.equal(p.calls.filter(action => action === "logoutAllSessions").length,1);
+  assert.equal(p.calls.filter(action => action === "retrySessionCleanup").length,1);
+});
+
+test("退出结果未知时撤销旧按钮，开启隐私模式后迟到的列表无法重开弹窗",async()=>{
+  const {p,account,body,footer} = await sessionPage();
+  p.api.logoutAllSessions = () => Promise.reject("模拟连接断开");
+  p.click("sessions",account.id);
+  await tick();
+  p.click("session-all");
+  p.click("session-confirm");
+  await tick();
+  assert.match(body.innerHTML,/未能确认退出结果/);
+  assert.match(footer.innerHTML,/刷新列表/);
+  p.click("session-confirm");
+  assert.equal(p.calls.filter(action => action === "logoutAllSessions").length,1);
+
+  let finish;
+  p.api.listSessions = () => new Promise(resolve => { finish = resolve; });
+  p.click("session-refresh");
+  p.gp.context({...p.ctx,privacy:true});
+  finish({result:"listed",devices:[{name:"private-name",location:"private-location"}]});
+  await tick();
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.doesNotMatch(body.innerHTML,/private-name|private-location/);
+});
+
+test("全部退出已受理后，账号列表读取失败仍保留了操作回执",async()=>{
+  const {p,account,body} = await sessionPage();
+  p.api.logoutAllSessions = () => ({result:"loggedOut",local:"saved"});
+  p.click("sessions",account.id);
+  await tick();
+  p.click("session-all");
+  p.api.list = () => { throw "模拟账号读取失败"; };
+  p.click("session-confirm");
+  await tick();
+  assert.equal(p.node(".gp-dialog").open,true);
+  assert.match(body.innerHTML,/已受理全部退出/);
+  assert.match(p.records,/模拟账号读取失败/);
+});
+
+
+test("成功的空列表、刷新失败和恢复分开展示，旧操作凭据不再可用",async()=>{
+  const {p,account,body,footer} = await sessionPage();
+  const header = p.node(".gp-dialog header");
+  const pages = p.calls.filter(action=>action==="list").length;
+  const listed = p.api.listSessions;
+  p.click("sessions",account.id);
+  await tick();
+  assert.match(header.innerHTML,/2 个会话/);
+  p.api.listSessions = () => ({result:"failed",message:"会话管理请求被拒绝"});
+  p.click("session-refresh");
+  await tick();
+  assert.match(body.innerHTML,/会话管理请求被拒绝/);
+  assert.doesNotMatch(body.innerHTML,/当前没有活动会话|Codex|session-revoke/);
+  assert.doesNotMatch(header.innerHTML,/个会话/);
+  assert.match(footer.innerHTML,/session-refresh/);
+  p.click("session-revoke",null,1);
+  p.click("session-all");
+  p.click("session-confirm");
+  assert.equal(p.calls.includes("revokeSession") || p.calls.includes("logoutAllSessions"),false);
+  p.api.listSessions = () => ({result:"listed",devices:[],currentKnown:false});
+  p.click("session-refresh");
+  await tick();
+  assert.match(header.innerHTML,/0 个会话/);
+  assert.match(body.innerHTML,/当前没有活动会话/);
+  assert.doesNotMatch(footer.innerHTML,/session-all/);
+  p.api.listSessions = listed;
+  p.click("session-refresh");
+  await tick();
+  assert.match(body.innerHTML,/Codex/);
+  assert.equal(p.calls.filter(action=>action==="list").length,pages);
+  assert.equal(p.calls.filter(action=>action==="listSessions").length,4);
+});
+
+test("长设备列表保留每一行，跨组重排后重试仍只使用目标的新凭据",async()=>{
+  const {p,account,current,body} = await sessionPage();
+  const devices = [current,...Array.from({length:199},(_,i)=>({
+    name:"Codex",platform:"Windows",ticket:"credential-"+(i+1)
+  }))];
+  const listed = {result:"listed",devices,currentKnown:true,allTicket:"all"};
+  p.api.listSessions = () => listed;
+  p.click("sessions",account.id);
+  await tick();
+  const rendered = () => body.innerHTML;
+  assert.match(rendered(),/aria-describedby="gp-session-count"/);
+  assert.deepEqual(Array.from(rendered().matchAll(/role="listitem" aria-posinset="(\d+)" aria-setsize="200"/g),m=>Number(m[1])),
+    Array.from({length:200},(_,i)=>i+1));
+  assert.deepEqual(Array.from(rendered().matchAll(/data-row="(\d+)"/g),m=>Number(m[1])),
+    Array.from({length:199},(_,i)=>i+1));
+  const sent = [];
+  p.api.revokeSession = ({ticket}) => {
+    sent.push(ticket);
+    const moved = devices.slice();
+    moved[199] = moved[8];
+    moved[8] = {...devices[199],ticket:"moved-ticket"};
+    return {...listed,devices:moved,retry:{kind:"one",index:8,timeout:true}};
+  };
+  p.click("session-revoke",null,199);
+  p.click("session-confirm");
+  await tick();
+  assert.match(rendered(),/data-row="8"[^>]*>再次退出/);
+  assert.doesNotMatch(rendered(),/credential-|moved-ticket/);
+  p.click("session-revoke",null,8);
+  p.click("session-confirm");
+  await tick();
+  assert.deepEqual(sent,["credential-199","moved-ticket"]);
+});
+
+test("当前授权失效时立即撤销三个入口和旧勾选，复查失败不抹掉历史试用",async()=>{
+  const {p,account,other,body,footer} = await sessionPage();
+  p.select(account.id); p.select(other.id);
+  p.api.revokeSession = () => ({result:"blocked",exitUnconfirmed:true,
+    restriction:{reason:"invalidSessionUnsaved",invalidAt:1700000009,outcome:"failed"}});
+  p.click("sessions",account.id); await tick();
+  p.click("session-revoke",null,1); p.click("session-confirm"); await tick();
+  assert.match(body.innerHTML,/授权已失效.*退出结果未确认/);
+  assert.doesNotMatch(body.innerHTML,/Codex|data-act="session-/);
+  assert.match(footer.innerHTML,/返回账号/);
+  assert.doesNotMatch(footer.innerHTML,/session-/);
+  assert.match(p.count,/已选 1/);
+  assert.match(p.card(account.id),/已停用/);
+  assert.match(p.card(account.id),/Token 失效/);
+  assert.match(p.card(account.id),/上次<\/b>无试用资格/);
+  assert.doesNotMatch(p.card(account.id),/上次<\/b>Token|Token 有效/);
+  assert.match(p.card(account.id),/data-act="login"(?! disabled)/);
+  p.click("close");
+  const before = p.calls.length;
+  for (const key of ["token","trial","sessions"]) {
+    assert.ok(p.card(account.id).includes('data-act="'+key+'" disabled'));
+    p.click(key,account.id);
+    assert.equal(p.node(".gp-dialog").open,false);
+  }
+  assert.equal(p.calls.length,before);
+  p.click("login",account.id);
+  assert.match(p.node(".gp-dialog").innerHTML,/重新登录 GPT/);
+});
+
+test("单退错误只标记目标行，取消重试保留错误，进度只接受当前操作",async()=>{
+  const {p,account,current,body} = await sessionPage();
+  const mac = {name:"Codex",platform:"macOS",ticket:"first",location:"Tokyo",lastLoginAt:1700000000};
+  const win = {name:"Codex",platform:"Windows",ticket:"second"};
+  p.api.listSessions = () => ({result:"listed",devices:[current,mac,win],currentKnown:true,allTicket:"all"});
+  p.click("sessions",account.id); await tick();
+  const header = p.node(".gp-dialog header");
+  assert.match(header.innerHTML,/3 个会话/);
+  p.click("session-revoke",null,1);
+  assert.match(body.innerHTML,/macOS.*Tokyo.*最近登录/);
+  assert.doesNotMatch(body.innerHTML,/Windows/);
+  let finish,op;
+  p.api.revokeSession = req => new Promise(resolve=>{op=req;finish=resolve;});
+  p.click("session-confirm");
+  assert.equal(op.ticket,"first");
+  p.events.progress({payload:{stage:"sessionCheck",taskId:op.requestId-1,id:account.id}});
+  assert.doesNotMatch(body.innerHTML,/正在核对设备/);
+  p.events.progress({payload:{stage:"sessionCheck",taskId:op.requestId,id:account.id}});
+  assert.match(body.innerHTML,/正在核对设备/);
+  finish({result:"listed",devices:[current,win,{...mac,ticket:"fresh-ticket"}],
+    currentKnown:true,allTicket:"all",retry:{kind:"one",index:2,timeout:true}});
+  await tick();
+  const rows = body.innerHTML.split('role="listitem"').slice(1);
+  assert.equal(rows.length,3);
+  assert.match(rows[1],/Windows.*data-row="1"[^>]*>退出会话/s);
+  assert.match(rows[2],/macOS.*data-row="2"[^>]*>再次退出/s);
+  assert.equal((body.innerHTML.match(/role="alert">/g)||[]).length,1);
+  assert.doesNotMatch(body.innerHTML,/fresh-ticket/);
+  p.click("session-revoke",null,2); p.click("session-back");
+  assert.match(body.innerHTML,/再次退出/);
+  p.click("session-revoke",null,2); p.click("session-confirm");
+  assert.equal(op.ticket,"fresh-ticket");
+  finish({result:"listed",devices:[current,win,mac],currentKnown:true,allTicket:"all",
+    retry:{kind:"one",index:2,timeout:false}});
+  await tick();
+  assert.match(body.innerHTML,/重试退出/);
+  assert.doesNotMatch(body.innerHTML,/再次退出/);
+  p.api.listSessions = () => ({result:"failed",message:"普通错误"});
+  p.click("session-refresh");await tick();
+  assert.doesNotMatch(body.innerHTML,/Codex|退出会话|没有活动会话/);
+  assert.doesNotMatch(header.innerHTML,/个会话/);
+  assert.equal(p.calls.filter(x=>x==="revokeSession").length,2);
+  assert.equal(p.queries.length,2);
+});
+
+test("全部退出拒绝后只在底部展示重试，取消不提交，超时只留刷新",async()=>{
+  const {p,account,current,body,footer} = await sessionPage();
+  p.click("sessions",account.id);await tick();
+  p.api.logoutAllSessions = () => ({result:"listed",devices:[current],currentKnown:true,allTicket:"updated",retry:{kind:"all"}});
+  p.click("session-all");p.click("session-confirm");await tick();
+  assert.match(body.innerHTML,/当前会话/);
+  assert.match(footer.innerHTML,/全部退出失败.*重试全部退出/s);
+  p.click("session-all");p.click("session-back");
+  assert.match(footer.innerHTML,/重试全部退出/);
+  assert.equal(p.calls.filter(x=>x==="logoutAllSessions").length,1);
+  p.api.logoutAllSessions = ({ticket}) => {
+    assert.equal(ticket,"updated");
+    return {result:"uncertain",message:"全部退出请求超时，请刷新核对",logoutCount:1};
+  };
+  p.click("session-all");p.click("session-confirm");await tick();
+  assert.match(footer.innerHTML,/刷新列表/);
+  assert.doesNotMatch(footer.innerHTML,/session-all|session-cleanup/);
+  assert.doesNotMatch(body.innerHTML,/当前会话/);
+  assert.match(p.card(account.id),/可用/);
+  assert.equal(p.queries.length,2);
+});
+
+test("退出进行中关闭弹窗、切换页面不能重复发起，后台结束不重开",async()=>{
+  const {p,account} = await sessionPage();
+  let finish;
+  p.api.revokeSession = () => new Promise(resolve=>{finish=resolve;});
+  p.click("sessions",account.id);await tick();
+  p.click("session-revoke",null,1);p.click("session-confirm");p.click("close");
+  assert.match(p.card(account.id),/处理活动会话中/);
+  for (const action of ["sessions","login","token","trial"]) p.click(action,account.id);
+  assert.equal(p.node(".gp-dialog").open,false);
+  p.gp.close();await p.open();
+  assert.match(p.card(account.id),/data-act="sessions" disabled/);
+  finish({result:"uncertain",message:"late message"});
+  await tick();
+  assert.doesNotMatch(p.records,/处理活动会话中/);
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.match(p.card(account.id),/data-act="sessions"(?! disabled)/);
+  assert.equal(p.calls.filter(x=>x==="listSessions").length,1);
+  assert.equal(p.calls.filter(x=>x==="revokeSession").length,1);
+});
+
+test("重启后跨筛选读取退出记录，分别核对和清理，不暴露操作号或地点",async()=>{
+  const {p,account,body,footer} = await sessionPage();
+  p.gp.context({...p.ctx,privacy:true});
+  const list = p.api.list;
+  let saved = false;
+  p.api.list = query => ({...list(query),logoutCount:saved ? 1 : 2});
+  p.api.sessionFollowups = () => ({items:[
+    {id:"else",email:"else@example.test",accepted:true,operation:"hidden-key"},
+    {id:account.id,email:account.email,accepted:false,operation:"other-key"}
+  ],total:2,page:1,pages:1});
+  await p.gp.refresh();
+  p.click("session-review");await tick();
+  assert.doesNotMatch(body.innerHTML,/else@|hidden-key|other-key/);
+  assert.match(body.innerHTML,/刷新核对/);
+  p.click("close");
+  p.click("session-review");await tick();
+  p.api.retrySessionCleanup = () => {throw "secret-message";};
+  p.click("session-resolve",null,0);await tick();
+  assert.match(footer.innerHTML,/重试本机清理/);
+  assert.doesNotMatch(body.innerHTML,/secret-message/);
+  p.api.retrySessionCleanup = ({operation,id})=>{
+    assert.equal(id,"else");assert.equal(operation,"hidden-key");saved=true;return {changed:true,logoutCount:1};
+  };
+  p.click("session-cleanup");p.click("session-cleanup");await tick();
+  assert.match(body.innerHTML,/授权已更新/);
+  assert.doesNotMatch(footer.innerHTML,/重试本机清理/);
+  assert.equal(p.calls.filter(x=>x==="retrySessionCleanup").length,2);
+  assert.equal(p.calls.includes("listSessions"),false);
+  p.click("close");p.click("session-review");await tick();
+  p.click("session-resolve",null,1);await tick();
+  assert.equal(p.calls.filter(x=>x==="listSessions").length,1);
+  assert.doesNotMatch(body.innerHTML,/Test City/);
+  assert.equal(p.calls.includes("logoutAllSessions"),false);
+});
 
 test("GPT 重进先按最新隐私设置请求一页，读取期间准备房卡和加载提示", async () => {
   const p = await page();

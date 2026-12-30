@@ -9,6 +9,8 @@ mod paths;
 mod prefs;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::with_sandbox_runtime;
 mod transfer;
 
 use super::AppRuntimeState;
@@ -18,7 +20,7 @@ use gpt_refresh_core::infra::storage::AccountTransition;
 pub(crate) use handoff::{handoff_active, run_progress_window};
 use handoff::{Cleanup, Link, Phase};
 use paths::*;
-pub(crate) use paths::{clean_path, GPT_MARKER};
+pub(crate) use paths::{child_metadata, clean_path, GPT_MARKER};
 pub(crate) use prefs::*;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -347,6 +349,7 @@ struct Preview {
 }
 #[derive(Default)]
 struct Session {
+    gpt_logout: bool,
     selection: Option<PathBuf>,
     preview: Option<Preview>,
     request: Option<String>,
@@ -379,7 +382,23 @@ pub(crate) struct Storage {
     measure_stop: AtomicBool,
     pub flush: Mutex<Option<std::sync::mpsc::Sender<bool>>>,
 }
+pub(crate) struct LogoutGuard<'a>(&'a Storage);
+impl Drop for LogoutGuard<'_> {
+    fn drop(&mut self) {
+        self.0.session().gpt_logout = false;
+    }
+}
+
 impl Storage {
+    // 与迁移启动共用极短的互斥区，远程等待期间不持有目录锁、设置锁或数据库事务。
+    pub(crate) fn begin_gpt_logout(&self) -> R<LogoutGuard<'_>> {
+        let mut session = self.session();
+        if self.busy() || session.gpt_logout {
+            return Err(BUSY.into());
+        }
+        session.gpt_logout = true;
+        Ok(LogoutGuard(self))
+    }
     /// 与迁移、清理共用写入边界。网络请求期间不占有存储锁。
     pub(crate) fn with_gpt<T>(&self, f: impl FnOnce(&Path) -> R<T>) -> R<T> {
         let _gate = self.enter()?;

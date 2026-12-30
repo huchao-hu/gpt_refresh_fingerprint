@@ -95,6 +95,33 @@ fn task_account(row: &Row<'_>, login: bool) -> rusqlite::Result<Account> {
 }
 
 impl Database {
+    // 活动会话使用单独的只读入口，不写 Token 或试用的尝试记录。
+    pub(in crate::gpt) fn activity_authorization(
+        path: &Path,
+        id: &str,
+    ) -> R<Result<(PendingTask, Session), SkipReason>> {
+        let conn = open(path, OpenMode::ReadOnly)?.ok_or(NOT_FOUND)?;
+        let read = start(Stage::TaskRead);
+        let mut stmt = conn.prepare(TASK).map_err(sql_error)?;
+        let mut rows = stmt.query(params![id, false]).map_err(sql_error)?;
+        let row = rows.next().map_err(sql_error)?.ok_or(NOT_FOUND)?;
+        let kind = Kind::Token;
+        if let Some(reason) = selection(row, kind).map_err(sql_error)? {
+            return Ok(Err(reason));
+        }
+        let mut account = task_account(row, false).map_err(|_| ISOLATED)?;
+        drop(read);
+        drop(rows);
+        drop(stmt);
+        drop(conn);
+        match account.task_session() {
+            Ok(Some(session)) if !session.chat_cookie.is_empty() => {
+                Ok(Ok((PendingTask { account, kind }, session)))
+            }
+            _ => Ok(Err(SkipReason::Damaged)),
+        }
+    }
+
     pub(in crate::gpt) fn selection(
         path: &Path,
         ids: &[String],

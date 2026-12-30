@@ -12,6 +12,16 @@ pub(super) enum Stage {
     TaskRead,
     SessionDecrypt,
     SessionEncrypt,
+    SessionVersion,
+    SessionUpdate,
+    SessionList,
+    SessionExit,
+    SessionRecheck,
+    LogoutPrepare,
+    LogoutRecord,
+    LogoutClean,
+    LogoutRestore,
+    LogoutVerify,
     TaskCommit,
     ReadForEdit,
     Edit,
@@ -31,6 +41,12 @@ pub(super) struct Totals {
     pub decrypts: usize,
     pub encrypts: usize,
     pub commits: usize,
+    pub versions: usize,
+    pub updates: usize,
+    pub lists: usize,
+    pub exits: usize,
+    pub rechecks: usize,
+    pub verified_receipts: usize,
 }
 
 thread_local! {
@@ -55,8 +71,8 @@ impl Drop for TaskMeter {
         if let Some(n) = ACTIVE.replace(self.0) {
             if enabled() {
                 let _ = writeln!(std::io::stderr().lock(),
-                    "gpt_local stage=TaskTotals preflight={} reads={} decrypts={} encrypts={} commits={}",
-                    n.preflight,n.reads,n.decrypts,n.encrypts,n.commits);
+                    "gpt_local stage=TaskTotals preflight={} reads={} decrypts={} encrypts={} commits={} versions={} updates={} lists={} exits={} rechecks={} verified_receipts={}",
+                    n.preflight,n.reads,n.decrypts,n.encrypts,n.commits,n.versions,n.updates,n.lists,n.exits,n.rechecks,n.verified_receipts);
             }
         }
     }
@@ -95,6 +111,12 @@ pub(super) fn start(stage: Stage) -> Option<Span> {
         Stage::TaskRead => count(|n| n.reads += 1),
         Stage::SessionDecrypt => count(|n| n.decrypts += 1),
         Stage::SessionEncrypt => count(|n| n.encrypts += 1),
+        Stage::SessionVersion => count(|n| n.versions += 1),
+        Stage::SessionUpdate => count(|n| n.updates += 1),
+        Stage::SessionList => count(|n| n.lists += 1),
+        Stage::SessionExit => count(|n| n.exits += 1),
+        Stage::SessionRecheck => count(|n| n.rechecks += 1),
+        Stage::LogoutVerify => count(|n| n.verified_receipts += 1),
         _ => {}
     }
     enabled().then(|| Span {

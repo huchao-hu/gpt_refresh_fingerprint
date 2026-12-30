@@ -380,10 +380,11 @@ impl Database {
         path: &Path,
         request: PageQuery,
         read_only: bool,
-        pending: Option<&Changes>,
+        mut pending: Option<&mut Changes>,
         search: Option<&SearchCount>,
     ) -> R<AccountList> {
         let mut result = AccountList {
+            logout_count: 0,
             read_only,
             accounts: Vec::new(),
             total: 0,
@@ -396,6 +397,11 @@ impl Database {
             return Ok(result);
         };
         let txn = conn.transaction().map_err(sql_error)?;
+        if let Some(changes) = pending.as_deref_mut() {
+            changes.restore_on(&txn)?;
+        }
+        let pending = pending.as_deref().filter(|changes| !changes.empty());
+        let search = if pending.is_none() { search } else { None };
         result
             .load(&txn, request, pending, search)
             .map_err(sql_error)?;

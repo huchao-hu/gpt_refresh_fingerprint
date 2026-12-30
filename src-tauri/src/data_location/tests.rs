@@ -641,6 +641,60 @@ fn gpt_store_is_part_of_migration_and_recovery() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn gpt_logout_pending_survives_migration_and_read_only_open() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let id = {
+        let state = sandbox_runtime(&f, f.open());
+        let storage = &state.storage;
+        let guard = storage.begin_gpt_logout().unwrap();
+        assert!(storage.session().gpt_logout);
+        assert!(storage.begin_gpt_logout().is_err());
+        // 退出保护期间仍可访问账号库，迁移与退出不能同时进入。
+        let id = storage
+            .with_gpt(|path| Ok(crate::gpt::seed_test_logout(path)))
+            .unwrap();
+        drop(guard);
+        assert!(!storage.session().gpt_logout);
+        storage.moving.store(true, Ordering::Release);
+        assert!(storage.begin_gpt_logout().is_err());
+        storage.moving.store(false, Ordering::Release);
+        id
+    };
+    let moved = stage(&f).join("settings").join(GPT_ACCOUNTS);
+    let bytes = fs::read(&moved).unwrap();
+    {
+        let state = sandbox_runtime(&f, f.open());
+        state.singleton_conflict.store(true, Ordering::SeqCst);
+        let page = request(&state, json!({"action":"list","filter":"available"})).unwrap();
+        assert_eq!(page["readOnly"], true);
+        assert_eq!(page["matched"], 0);
+        assert_eq!(page["logoutCount"], 1);
+        assert!(request(&state, json!({"action":"sessionFollowups","page":1})).is_err());
+        assert!(request(
+            &state,
+            json!({"action":"retrySessionCleanup","id":id,"operation":"old"})
+        )
+        .is_err());
+        assert_eq!(fs::read(&moved).unwrap(), bytes);
+    }
+    let state = sandbox_runtime(&f, f.open());
+    let data = request(&state, json!({"action":"sessionFollowups","page":1})).unwrap();
+    let row = &data["items"][0];
+    assert_eq!(row["id"], id);
+    assert_eq!(row["accepted"], true);
+    let action = json!({"action":"retrySessionCleanup","id":id,"operation":row["operation"]});
+    let saved = request(&state, action.clone()).unwrap();
+    assert_eq!(saved["logoutCount"], 0);
+    assert_eq!(request(&state, action).unwrap()["changed"], true);
+    let page = request(&state, json!({"action":"list"})).unwrap();
+    assert_eq!(page["accounts"][0]["hasSession"], false);
+    assert_eq!(page["accounts"][0]["plan"], "PLUS");
+    assert_eq!(page["logoutCount"], 0);
+}
+
 #[test]
 fn gpt_second_move_preserves_current_data_and_ignores_development_files() {
     use crate::gpt::test_request as request;
@@ -766,6 +820,12 @@ fn large_archive() -> Fixture {
         );
     }
     f
+}
+
+pub(crate) fn with_sandbox_runtime(test: impl FnOnce(&AppRuntimeState)) {
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    test(&state);
 }
 
 fn sandbox_runtime(f: &Fixture, storage: Storage) -> AppRuntimeState {

@@ -9,7 +9,7 @@
   const pageSize = 20;
   const state = {
     generation: 0, items: [], total: 0, matched: 0, damaged: 0, selected: new Map(), query: "", filter: "",
-    page: 1, pages: 1, view: "grid", busy: false,
+    page: 1, pages: 1, view: "grid", busy: false, sessionBusy: "", logoutCount: 0,
     stage: "", stageId: "", report: null, active: false, privacy: true, links: null,
     error: "", loading: false, conflict: false, locked: false,
     get readOnly() { return this.conflict || this.locked; },
@@ -17,7 +17,7 @@
   let revealVersion = 0, revealed, timer, composing = false;
   const message = err => typeof err === "string" ? err : "操作未完成，请重试";
   const toast = (text, bad = false) => { if (state.active) showToast(text, bad ? "err" : "ok"); };
-  const core = {root, $, state, api, find, draw, conceal, message, toast, pageSize, get dialogs() { return dialogs; }};
+  const core = {root, $, state, api, find, draw, conceal, message, toast, pageSize, listen: () => tasks.listen(), get dialogs() { return dialogs; }};
   const page = window.createGptPage(core);
   const tasks = window.createGptTasks(core,page);
   const dialogs = window.createGptDialogs(core,page,tasks.run);
@@ -53,6 +53,7 @@
       <label><input type="checkbox" id="gp-all">全选本页</label><span id="gp-count"></span>
       <div id="gp-actions"></div>
     </div>
+    <div id="gp-session-notice" role="status"></div>
     <div id="gp-task-notice"></div>
     <div id="gp-report" aria-live="polite"></div>
     <div id="gp-records"></div><div id="gp-pager"></div>
@@ -79,7 +80,7 @@
       `已选 ${count} 个${count > here ? "（含其他页 " + (count - here) + " 个）" : ""}` :
       (state.query.trim() || state.filter ? `匹配 ${total} / ` : "") + `共 ${state.total} 个账号`;
     if (state.damaged) $("#gp-count").textContent += ` · 已隔离 ${state.damaged} 个`;
-    $("#gp-actions").innerHTML = !count || state.busy || state.readOnly ? "" :
+    $("#gp-actions").innerHTML = !count || state.busy || state.sessionBusy || state.readOnly ? "" :
       btn("clear","取消选择","","gp-link") + btn("batch-token","批量检查 Token","safe") + btn("batch-trial","批量查试用","gift");
     root.querySelectorAll("[data-pick]").forEach(el => { el.checked = state.selected.has(el.dataset.pick); });
   }
@@ -94,6 +95,7 @@
     $(".gp-toolbar select").value = state.filter;
     $(".gp-toolbar [data-act=add]").disabled = state.readOnly || !!state.error || state.loading;
     selection(rows,total);
+    dialogs.sessions.banner();
     tasks.batchProgress();
     tasks.singleNotice(rows);
     const grid = $("#gp-records");
@@ -221,6 +223,11 @@
     if (["details","edit","retire","reveal"].includes(cmd) && !M.selectable(a)) return;
     if (Object.hasOwn(actions,cmd) && !a) return;
     if (cmd === "close") { dismiss(); return; }
+    if (cmd === "sessions") return dialogs.sessions.open(a);
+    if (cmd === "session-review") return dialogs.sessions.review();
+    if (state.sessionBusy && (Object.hasOwn(actions,cmd) || cmd.startsWith("batch-") ||
+        (a?.id === state.sessionBusy && ["edit","retire"].includes(cmd)))) return;
+    if (cmd.startsWith("session-")) return dialogs.sessions.click(cmd,b);
     if (cmd === "add") { editor(); return; }
     if (cmd === "refresh") { await refresh(null,true); return; }
     if (cmd === "locate") {
@@ -327,7 +334,7 @@
   let cancelIdleRelease;
   function scheduleIdleRelease() {
     cancelIdleRelease?.();
-    if (state.busy || document.visibilityState !== "visible") return;
+    if (state.busy || state.sessionBusy || document.visibilityState !== "visible") return;
     const idleMs = 60_000;
     const controller = new AbortController();
     const options = { capture:true, passive:true, signal:controller.signal };
@@ -350,7 +357,7 @@
         return;
       }
       cancel();
-      if (state.active || state.busy || document.hidden) return;
+      if (state.active || state.busy || state.sessionBusy || document.hidden) return;
       if (document.querySelector('dialog[open], [aria-busy="true"]') ||
           document.getElementById("confirmModal")?.offsetHeight) return;
       window.__TAURI__?.core?.invoke("release_idle_gpt_view").catch(() => {});

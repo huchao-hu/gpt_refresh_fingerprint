@@ -1,4 +1,5 @@
 //! GPT 独立账号库。授权只属于本应用，不读取 Codex 登录文件，不修改房卡。
+mod activity_sessions;
 mod chat;
 mod chrome;
 mod fingerprint;
@@ -118,6 +119,7 @@ pub(super) struct Runtime {
     tasks: task_control::Tasks,
     restrictions: model::Restrictions,
     copy: model::CopySlot,
+    activity_sessions: activity_sessions::ActivitySessions,
 }
 
 #[derive(Deserialize)]
@@ -153,6 +155,30 @@ enum Request {
         id: String,
         retired: bool,
     },
+    ListSessions {
+        id: String,
+        privacy: bool,
+        operation: Option<String>,
+    },
+    RevokeSession {
+        id: String,
+        ticket: String,
+        privacy: bool,
+        #[serde(rename = "requestId", default)]
+        request_id: u64,
+    },
+    LogoutAllSessions {
+        id: String,
+        ticket: String,
+        privacy: bool,
+    },
+    RetrySessionCleanup {
+        id: String,
+        operation: String,
+    },
+    SessionFollowups {
+        page: usize,
+    },
     Run {
         #[serde(rename = "taskId")]
         task_id: u64,
@@ -170,6 +196,7 @@ enum Request {
 #[serde(untagged)]
 pub(super) enum Reply {
     List(model::AccountList),
+    Sessions(activity_sessions::Response),
     Report {
         rows: Vec<ReportRow>,
         cancelled: bool,
@@ -227,6 +254,18 @@ pub(super) async fn gpt_command(
     .map_err(|_| "账号操作中断，请刷新后核对")?
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn seed_test_logout(path: &Path) -> String {
+    let id = tests::login_fixture(path, "move@example.test");
+    let (task, _) = Database::activity_authorization(path, &id)
+        .unwrap()
+        .unwrap();
+    let mut receipt = model::Receipt::prepare(path, &task).unwrap();
+    receipt.accepted = true;
+    receipt.record(path, &id).unwrap();
+    id
+}
+
 #[cfg(test)]
 pub(crate) fn test_request(s: &AppRuntimeState, data: Value) -> R<Value> {
     let reply = handle(
@@ -254,20 +293,32 @@ fn handle(
         });
     }
     s.primary()?;
+    if !matches!(req, Request::Cancel { .. }) && !s.gpt.restrictions.restored() {
+        s.storage
+            .with_gpt(|path| s.gpt.restrictions.restore(path))?;
+    }
     match req {
         Request::Contains { email } => s
             .storage
             .with_gpt(|path| Database::contains(path, &email).map(Value::Bool)),
         Request::Save { form } => s.storage.with_gpt(|path| {
-            if let Some(id) = &form.id {
-                s.gpt.restrictions.ensure_editable(id)?;
+            if let Some(id) = form.id.clone() {
+                return s.gpt.activity_sessions.edit_account(&id, || {
+                    s.gpt.restrictions.ensure_editable(&id)?;
+                    let new_version=!form.password.is_empty() || !form.mfa.trim().is_empty();
+                    let result=Database::save_form(path, form)?;
+                    if new_version {s.gpt.restrictions.forget_logout(&id);}
+                    Ok(result)
+                });
             }
             Database::save_form(path, form)
         }),
         Request::RepairLogin { id, password, mfa } => s.storage.with_gpt(|path| {
-            s.gpt.restrictions.retry(path, &id)?;
-            Database::repair_login(path, &id, password, mfa)?;
-            Ok(Value::Null)
+            s.gpt.activity_sessions.edit_account(&id, || {
+                s.gpt.restrictions.retry(path, &id)?;
+                Database::repair_login(path, &id, password, mfa)?;
+                Ok(Value::Null)
+            })
         }),
         Request::Reveal { id, field } => s.storage.with_gpt(|path| {
             s.gpt.restrictions.ensure_editable(&id)?;
@@ -290,9 +341,46 @@ fn handle(
             Ok(Value::Null)
         }
         Request::Retire { id, retired } => s.storage.with_gpt(|path| {
-            s.gpt.restrictions.ensure_editable(&id)?;
-            Database::retire(path, &id, retired)
+            s.gpt.activity_sessions.edit_account(&id, || {
+                s.gpt.restrictions.ensure_editable(&id)?;
+                let result=Database::retire(path, &id, retired)?;
+                s.gpt.restrictions.forget_logout(&id);
+                Ok(result)
+            })
         }),
+        Request::ListSessions { id, privacy, operation } => {
+            let action=operation.as_deref().map_or(activity_sessions::Action::List,activity_sessions::Action::Review);
+            return Ok(Reply::Sessions(activity_sessions::handle(s, &id, privacy, action, ||{})));
+        }
+        Request::RevokeSession {
+            id,
+            ticket,
+            privacy,
+            request_id,
+        } => return Ok(Reply::Sessions(activity_sessions::handle(s, &id, privacy, activity_sessions::Action::Revoke(&ticket),
+             ||emit(Progress{task_id:request_id,id:&id,stage:"sessionCheck",result:None})))),
+        Request::LogoutAllSessions {
+            id,
+            ticket,
+            privacy,
+        } => return Ok(Reply::Sessions(activity_sessions::handle(
+            s,
+            &id,
+            privacy,
+            activity_sessions::Action::LogoutAll(&ticket),
+            ||{}
+        ))),
+        Request::SessionFollowups {page} => s.storage.with_gpt(|path|s.gpt.restrictions.followups(path,page)),
+        Request::RetrySessionCleanup { id, operation } => {
+            let _task = s.gpt.tasks.start(0)?;
+            s.storage.with_gpt(|path| {
+                match s.gpt.restrictions.retry_logout(path, &id, &operation) {
+                    Ok(()) => Ok(serde_json::json!({"logoutCount":s.gpt.restrictions.logout_count()})),
+                    Err(model::CommitError::Stale) => Ok(serde_json::json!({"changed":true,"logoutCount":s.gpt.restrictions.logout_count()})),
+                    Err(e)=>Err(e.into())
+                }
+            })
+        }
         Request::Cancel { task_id } => {
             s.gpt.tasks.cancel(task_id);
             Ok(Value::Null)
@@ -507,8 +595,12 @@ impl Task<'_> {
                     "token"
                 },
             );
-            match self.unless_stopped(|| chat::profile(self.proxy, email, &mut session)) {
-                Ok((profile, plan, renewed)) => (Ok(profile.is_some()), plan, renewed),
+            match self.unless_stopped(|| {
+                let (profile, plan, renewed) = chat::profile(self.proxy, email, &mut session)?;
+                profile.ok_or(TaskFailure::InvalidSession)?;
+                Ok((plan, renewed))
+            }) {
+                Ok((plan, renewed)) => (Ok(true), plan, renewed),
                 Err(TaskFailure::Official(reason)) => return self.official(pending, reason, None),
                 Err(TaskFailure::InvalidSession) => (Ok(false), None, false),
                 Err(e) => (Err(e), None, false),
@@ -525,15 +617,15 @@ impl Task<'_> {
         }
         // 报告和账号存档使用同一份本次套餐结果，缺失时不把历史套餐算成本次获取。
         let plan = model::plan_result(plan);
+        if !login && valid == Ok(false) {
+            drop(session);
+            return self.invalid(pending, now());
+        }
         let valid = if self.stopped() {
             Err(TaskFailure::Cancelled)
         } else {
             valid
         };
-        if !login && valid == Ok(false) {
-            drop(session);
-            return self.invalid(pending, now());
-        }
         self.finish(pending, |a| {
             if self.kind == Kind::Login {
                 if valid != Ok(true) {
@@ -555,7 +647,12 @@ impl Task<'_> {
             Ok(())
         })?;
         match valid {
-            Ok(true) => Ok(TaskResult::verified(self.kind, renewed, plan)),
+            Ok(true) => {
+                if login || renewed {
+                    self.app.gpt.restrictions.forget_logout(id);
+                }
+                Ok(TaskResult::verified(self.kind, renewed, plan))
+            }
             Ok(false) => Err("新登录会话无效，请重试".into()),
             Err(error) => Ok(TaskResult::error(error)),
         }
@@ -601,6 +698,9 @@ impl Task<'_> {
             a.info.trial.restricted = matches!(reason, Some(Reason::TrialRestricted));
             Ok(())
         })?;
+        if check.valid == Ok(true) && check.renewed {
+            self.app.gpt.restrictions.forget_logout(id);
+        }
         match (result, reason) {
             (Ok(eligible), _) => Ok(TaskResult::trial(eligible)),
             (Err(message), Some(reason)) => Ok(TaskResult::error(message).with_reason(reason)),
@@ -616,8 +716,13 @@ impl Task<'_> {
             return Err(TaskFailure::Cancelled);
         }
         let result = call();
-        // 取消不会撤销已经明确收到的官方限制。
-        if self.stopped() && !matches!(result, Err(TaskFailure::Official(_))) {
+        // 停止后续操作，但不丢弃当前授权已经确认的限制。
+        if self.stopped()
+            && !matches!(
+                result,
+                Err(TaskFailure::Official(_) | TaskFailure::InvalidSession)
+            )
+        {
             Err(TaskFailure::Cancelled)
         } else {
             result

@@ -44,6 +44,8 @@ pub(super) struct TaskResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     official_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    invalid_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     plan_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     renewed: Option<bool>,
@@ -57,6 +59,7 @@ impl TaskResult {
             reason: None,
             official_reason: None,
             official_at: None,
+            invalid_at: None,
             plan_source: None,
             renewed: None,
         }
@@ -94,17 +97,20 @@ impl TaskResult {
         }
     }
 
-    pub fn invalid(kind: Kind, saved: bool) -> Self {
-        if !saved {
-            return Self::new(Outcome::Failed, "授权已失效，停用状态未保存")
-                .with_reason(Reason::InvalidSessionUnsaved);
-        }
-        let outcome = if kind == Kind::Token {
-            Outcome::No
+    pub fn invalid(kind: Kind, saved: bool, at: u64) -> Self {
+        let mut row = if !saved {
+            Self::new(Outcome::Failed, "授权已失效，停用状态未保存")
+                .with_reason(Reason::InvalidSessionUnsaved)
         } else {
-            Outcome::Failed
+            let outcome = if kind == Kind::Token {
+                Outcome::No
+            } else {
+                Outcome::Failed
+            };
+            Self::new(outcome, super::INVALID_SESSION).with_reason(Reason::InvalidSession)
         };
-        Self::new(outcome, super::INVALID_SESSION).with_reason(Reason::InvalidSession)
+        row.invalid_at = Some(at);
+        row
     }
 
     pub fn error(error: TaskFailure) -> Self {

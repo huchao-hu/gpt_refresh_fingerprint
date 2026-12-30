@@ -1,12 +1,14 @@
 //! 本地资料库。每条命令使用一个短连接，在同一事务中完成读取与变更。
 use super::{email_key, Account, Database, Form, Kind, Row, Summary, R};
-use crate::data_location::{clean_path, GPT_MARKER};
+use crate::data_location::{child_metadata, clean_path, GPT_MARKER};
 use crate::gpt::metrics::{start, Stage};
 use rusqlite::{Connection, Error, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
+#[path = "logout.rs"]
+pub(super) mod logout;
 #[path = "page.rs"]
 mod page;
 #[path = "record.rs"]
@@ -42,23 +44,24 @@ fn sql_error(error: Error) -> String {
     .into()
 }
 
-fn exists(path: &Path) -> R<bool> {
-    clean_path(path)?;
-    path.try_exists()
-        .map_err(|_| "无法确认 GPT 资料库是否存在".into())
+struct StoreFiles {
+    present: bool,
+    marked: bool,
 }
 
-fn check_files(path: &Path, transfer: bool) -> R<bool> {
-    let present = exists(path)?;
-    let marker = path.with_file_name(GPT_MARKER);
-    if exists(&marker)? && (!present || !marker.is_file()) {
+fn check_files(path: &Path, transfer: bool) -> R<StoreFiles> {
+    // 同一次检查中的五个文件共用父目录。每次打开都重新核验目录和每个文件的链接属性。
+    clean_path(path.parent().ok_or(INVALID)?)?;
+    let present = child_metadata(path)?.is_some();
+    let marker = child_metadata(&path.with_file_name(GPT_MARKER))?;
+    if marker.as_ref().is_some_and(|m| !present || !m.is_file()) {
         return Err(MISSING.into());
     }
     // 本库始终使用 DELETE 日志。不得将崩溃恢复用的文件误作空库，也不复制未合并的主库。
     for suffix in ["-journal", "-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
-        if !exists(Path::new(&name))? {
+        if child_metadata(Path::new(&name))?.is_none() {
             continue;
         }
         if !present {
@@ -68,7 +71,10 @@ fn check_files(path: &Path, transfer: bool) -> R<bool> {
             return Err("GPT 账号库有未完成的日志，请先恢复并关闭资料库后再迁移".into());
         }
     }
-    Ok(present)
+    Ok(StoreFiles {
+        present,
+        marked: marker.is_some(),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +134,8 @@ fn open(path: &Path, mode: OpenMode) -> R<Option<Connection>> {
         OpenMode::CreateIfMissing | OpenMode::Page { read_only: false }
     );
     let _stage = start(Stage::OpenStore);
-    if !check_files(path, false)? {
+    let files = check_files(path, false)?;
+    if !files.present {
         if !initialize_missing {
             return Ok(None);
         }
@@ -142,13 +149,12 @@ fn open(path: &Path, mode: OpenMode) -> R<Option<Connection>> {
     if pragma("application_id")? != 0x47505441 || pragma("user_version")? != SCHEMA_VERSION {
         return Err(INVALID.into());
     }
-    if initialize_missing {
+    if initialize_missing && !files.marked {
         let marker = path.with_file_name(GPT_MARKER);
-        if !exists(&marker)? {
-            fs::File::create_new(marker)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| WRITE)?;
-        }
+        clean_path(&marker)?;
+        fs::File::create_new(marker)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| WRITE)?;
     }
     Ok(Some(conn))
 }

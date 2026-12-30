@@ -114,7 +114,7 @@
 }
 #panel-gpt .gp-title button:hover:enabled { color: var(--gp-blue); }
 #panel-gpt .gp-title .gp-pair {
-  font-size: 12px; font-weight: 400; color: var(--gp-blue); flex: 0 0 auto; max-width: 44%;
+  font-size: 12px; font-weight: 400; color: var(--gp-blue); flex: 0 1 auto; max-width: 44%;
   min-height: 0; padding: 0; border: none; background: transparent;
 }
 #panel-gpt .gp-pair svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 3px; }
@@ -219,7 +219,7 @@
 }
 .gp-receipt header { display: flex; gap: 8px; min-width: 0; }
 .gp-receipt b { overflow-wrap: anywhere; }
-.gp-card footer { margin-top: auto; gap: 8px; }
+.gp-card footer { margin-top: auto; gap: 8px; flex-wrap: wrap; container: gpt-actions / inline-size; }
 #panel-gpt .gp-task {
   --ink: #bddaff; --accent: #5098ff;
   flex: 1; min-width: 0; min-height: 36px; padding: 0 5px; gap: 7px;
@@ -235,6 +235,18 @@
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   border-color: color-mix(in srgb, var(--accent) 68%, transparent);
 }
+#panel-gpt .gp-task.gp-sessions:enabled {
+  background: #493823; border-color: #a97936; color: #ffda92; font-weight: 600;
+}
+#panel-gpt .gp-task.gp-sessions:enabled svg { color: #ffc05c; }
+#panel-gpt .gp-task.gp-sessions:enabled:hover { background: #604524; border-color: #f2b555; }
+/* 按按钮区宽度换行。列表中的可用宽度不一定等于卡片宽度。 */
+@container gpt-actions (width < 380px) {
+  #panel-gpt .gp-task { flex-basis: calc(50% - 5px); }
+}
+@container gpt-actions (380px <= width < 435px) {
+  #panel-gpt .gp-task { gap: 4px; padding-inline: 2px; font-size: 12px; }
+}
 #panel-gpt .gp-task.gp-first {
   background: linear-gradient(180deg, #3475ee, #235cce); border-color: #508bf4; color: white;
   box-shadow: inset 0 1px 0 #ffffff1a; font-weight: 600;
@@ -243,7 +255,7 @@
 #panel-gpt .gp-task:active:enabled { transform: translateY(1px); }
 #panel-gpt .gp-task:disabled:not([aria-busy]) {
   color: var(--text-secondary); background: var(--ct-hover); box-shadow: none;
-  border-color: var(--ct-border); opacity: .75;
+  border-color: var(--ct-border); opacity: 1;
 }
 #panel-gpt .gp-task[aria-busy] { opacity: 1; cursor: progress; }
 @media (prefers-reduced-motion: no-preference) {
@@ -281,7 +293,7 @@
   .gp-selection, #gp-actions { flex-wrap: wrap; }
 }
 @container gpt (max-width: 355px) {
-  .gp-card .gp-avatar, #panel-gpt .gp-task:not([aria-busy]) svg { display: none; }
+  .gp-card .gp-avatar { display: none; }
   .gp-results .gp-result svg { display: none; }
   .gp-results .gp-result time { padding-left: 0; }
 }
@@ -297,6 +309,7 @@
 }
 .gp-dialog::backdrop { background: rgba(3,10,25,.7); }
 #panel-gpt .gp-dialog[data-type=edit] { width: min(704px,95vw); }
+#panel-gpt .gp-dialog[data-type=sessions] { width: min(658px,95vw); }
 .gp-dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 26px); padding: 18px 22px; }
 #panel-gpt .gp-dialog :is(header, footer) { justify-content: space-between; flex-shrink: 0; }
 .gp-dialog header { border-bottom: 1px solid var(--ct-border); padding-bottom: 12px; }
@@ -383,3 +396,94 @@
 .gp-review { margin-top: 10px; }
 .gp-review .gp-result { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 5px; }
 .gp-review small { color: var(--gp-warn); }
+
+/* 活动会话：标题和操作区固定，仅设备列表滚动。 */
+#gp-session-notice:not(:empty) {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px; margin-bottom: 12px;
+  background: #e99c2010; border: 1px solid #e99c204d; color: var(--gp-warn); border-radius: 10px;
+}
+#gp-session-notice span { flex: 1; }
+.gp-dialog[data-type=sessions] form { padding: 0; }
+#panel-gpt .gp-dialog[data-type=sessions] header { gap: 12px; padding: 18px 20px; }
+.gp-session-title { flex: 1; min-width: 0; }
+.gp-session-title h2 { flex-wrap: wrap; }
+.gp-session-title small {
+  display: block; margin-top: 4px; font-size: 12px; color: var(--text-secondary);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.gp-session-mark, .gp-session-symbol {
+  display: grid; place-items: center; flex: none; background: var(--ct-nav-active);
+  color: var(--gp-blue); border-radius: 10px; width: 36px; height: 36px;
+}
+.gp-session-mark { width: 42px; height: 42px; color: #ffcd77; background: #e89d2224; }
+#panel-gpt .gp-session-mark svg { width: 23px; height: 23px; }
+.gp-session-count, .gp-session-current { font-size: 12px; font-weight: 500; white-space: nowrap; }
+.gp-session-count { border-radius: 12px; background: var(--ct-hover); color: var(--text-secondary); padding: 3px 9px; }
+.gp-dialog[data-type=sessions] .gp-body {
+  margin: 0; padding: 16px 20px; max-height: min(58vh,480px); overscroll-behavior: contain;
+}
+.gp-session-list { --row-height: 74px; --row-gap: 9px; list-style: none; padding: 0; margin: 0; }
+.gp-session-device {
+  display: grid; align-items: center; grid-template-columns: auto minmax(0,1fr) auto;
+  gap: 6px 12px; min-height: var(--row-height,74px); border: 1px solid var(--ct-border); border-radius: 11px;
+  background: var(--gp-inset); padding: 12px 14px;
+}
+.gp-session-device + .gp-session-device, .gp-session-confirm .gp-session-device,
+.gp-session-group + .gp-session-group { margin-top: var(--row-gap,9px); }
+/* 退出记录单独分页，保持原有的逐行延迟排版。 */
+ul.gp-session-list > .gp-session-device:nth-child(n + 9) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 48px;
+}
+/* 设备列表首尾按实际高度排版，避免窄窗口换行时跳到末尾后最后一行被遮住。 */
+.gp-session-group:not(:first-child):not(:last-child) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto calc((var(--row-height) + var(--row-gap)) * var(--group-rows) - var(--row-gap));
+}
+.gp-session-device.current { background: var(--gp-soft); border-color: #579cee65; }
+.gp-session-symbol { background: var(--ct-hover); color: var(--text-secondary); }
+.gp-session-device.current .gp-session-symbol { background: var(--ct-nav-active); color: var(--gp-blue); }
+#panel-gpt .gp-session-symbol svg { width: 19px; height: 19px; }
+.gp-session-description { overflow-wrap: anywhere; min-width: 0; }
+.gp-session-description strong { font-weight: 600; font-size: 14px; }
+.gp-session-description small { display: block; margin-top: 4px; font-size: 12px; line-height: 1.55; color: var(--text-secondary); }
+.gp-session-current {
+  border-radius: 7px; padding: 4px 8px;
+  color: var(--success-text); background: var(--success-soft); border: 1px solid var(--success-border);
+}
+.gp-session-current::before {
+  content: ""; display: inline-block; margin-right: 6px; width: 6px; height: 6px;
+  background: currentColor; border-radius: 50%; vertical-align: 2px;
+}
+.gp-session-device.failed { background: #f43f5e09; border-color: #fb718558; }
+.gp-session-device [role=alert] { grid-column: 2 / -1; line-height: 1.5; }
+#panel-gpt .gp-dialog[data-type=sessions] footer {
+  border-top: 1px solid var(--ct-border); padding: 14px 20px; flex-wrap: wrap;
+  color: var(--text-secondary); background: var(--gp-inset);
+}
+#panel-gpt .gp-dialog[data-type=sessions] footer:empty { display: none; }
+.gp-dialog[data-type=sessions] footer small, .gp-session-all { font-size: 12px; }
+.gp-session-all { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 9px; }
+#panel-gpt button.gp-session-danger { color: #ffc0c8; background: #f43f5e1a; border-color: #fb71855c; }
+#panel-gpt button.gp-session-danger:hover:enabled { background: #f43f5e33; border-color: #fb7185; }
+.gp-session-confirm { padding: 5px 0; }
+#panel-gpt .gp-session-confirm p { font-size: 13px; line-height: 1.75; }
+.gp-session-state {
+  display: flex; justify-content: center; align-items: center; gap: 9px; min-height: 88px;
+  padding: 14px; border-radius: 10px; background: var(--gp-inset); color: var(--text-secondary);
+  line-height: 1.65; overflow-wrap: anywhere;
+}
+#panel-gpt .gp-session-confirm h3 svg, #panel-gpt .gp-dialog[data-type=sessions] [role=alert] { color: #ffacb8; }
+#panel-gpt .gp-session-state[role=alert] { background: #f43f5e0b; border: 1px solid #fb71853d; }
+#panel-gpt p.gp-session-notice { color: var(--success-text); }
+.gp-dialog[data-type=sessions] .gp-body > p:not([hidden]) { margin-bottom: 10px; }
+@media (prefers-reduced-motion: no-preference) {
+  .gp-session-state[aria-busy] svg { animation: gp-spin 1s linear infinite; }
+}
+@media (max-width: 530px) {
+  #panel-gpt .gp-dialog[data-type=sessions] :is(header,footer,.gp-body) { padding: 12px; gap: 7px; }
+  .gp-session-device { padding: 10px; gap: 6px 8px; }
+  .gp-session-mark, .gp-session-symbol { display: none; }
+  .gp-session-device { grid-template-columns: minmax(0,1fr) auto; }
+  .gp-session-device [role=alert] { grid-column: 1 / -1; }
+}

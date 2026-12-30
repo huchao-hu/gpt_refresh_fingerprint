@@ -6,9 +6,13 @@ window.createGptDialogs = function (core, page, run) {
   const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
   let dialog, draft, editorTimer, emailTimer, saving = false;
+  const sessions = window.createGptSessions(core,page,{show,get draft() { return draft; }});
   function mount() {
     dialog = $(".gp-dialog");
-    dialog.addEventListener("cancel", e => { e.preventDefault(); dismiss(); });
+    dialog.addEventListener("cancel", e => {
+      e.preventDefault();
+      if (!sessions.back()) dismiss();
+    });
   }
   function unmount() {
     dismiss(true);
@@ -34,6 +38,7 @@ window.createGptDialogs = function (core, page, run) {
   function syncDialog() {
     const a = draft?.id && find(draft.id);
     if (!dialog?.open) return;
+    if (draft?.type === "sessions") { sessions.sync(); return; }
     if (draft?.type === "connect" && draft.batch) {
       if (draft.ids.some(id => !state.selected.has(id))) dismiss(true);
       return;
@@ -57,21 +62,25 @@ window.createGptDialogs = function (core, page, run) {
   function dismiss(force = false) {
     clearTimeout(emailTimer);
     if (saving && !force) return;
+    const previous = draft;
     draft = null;
     if (dialog?.open) dialog.close();
     dialog?.replaceChildren();
     clearTimeout(editorTimer);
+    if (previous?.type === "sessions") sessions.closed(previous,force);
   }
   function show(type, title, body, footer, data = {}) {
     dismiss(); conceal();
     draft = { type, ...data };
     dialog.dataset.type = type;
+    const heading = type === "sessions" ? window.GptSessionView.header(draft) :
+      `<h2 id="gp-heading">${icon(type === "edit" ? "person" : "user")}${title}</h2>${tool("close","关闭","close")}`;
     dialog.innerHTML = `<form autocomplete="off" novalidate>
-      <header><h2 id="gp-heading">${icon(type === "edit" ? "person" : "user")}${title}</h2>
-      ${tool("close","关闭","close")}</header>
+      <header>${heading}</header>
       <div class="gp-body">${body}<p id="gp-error" role="alert" hidden></p></div>
       <footer>${footer}</footer></form>`;
     dialog.showModal();
+    return draft;
   }
   const submit = title => `<button type="submit" class="gp-primary">${title}</button>`;
   const cancel = () => btn("close","取消");
@@ -151,7 +160,7 @@ window.createGptDialogs = function (core, page, run) {
     show("details","账号详情",details(a,state),footer,{ id:a.id });
   }
   function connection(kind,ids,batch = false) {
-    if (state.busy || state.readOnly || !ids.length) return;
+    if (state.busy || state.sessionBusy || state.readOnly || !ids.length) return;
     const lookup = id => find(id) || (batch && state.selected.get(id));
     if (batch) ids = ids.filter(id => M.selectable(lookup(id)));
     const a = lookup(ids[0]), trial = kind === "trial", login = kind === "login";
@@ -168,8 +177,9 @@ window.createGptDialogs = function (core, page, run) {
       `<details class="gp-repair" ${missing || a.loginError ? "open" : ""}>
         <summary>补填或更正登录资料</summary><p>只保存本次填写的字段。登录失败时保留「${M.labels[a.status]}」状态。</p>
         ${secretField("password",a.hasPassword,true)}${secretField("mfa",a.hasMfa,true)}</details>`;
-    const pending = a.officialUnsaved || a.retirementUnsaved ?
-      `<p>提交时先保存${a.officialUnsaved ? "官方禁用" : "停用"}状态。若保存失败，将停止本次操作。</p>` : "";
+    const pending = a.logoutUnsaved ? "<p>提交时先保存本机授权清理。保存成功后才开始登录。</p>" :
+      a.officialUnsaved || a.retirementUnsaved ?
+        `<p>提交时先保存${a.officialUnsaved ? "官方禁用" : "停用"}状态。若保存失败，将停止本次操作。</p>` : "";
     const body = `<div class="gp-summary"><strong>${esc(who)}</strong><p>${hint}</p>${pending}</div>${repair}
       <label class="gp-entry" for="gp-proxy"><span>${trial ? "试用资格" : login ? "登录" : "Token 检查"}代理
         <small>选填</small></span>
@@ -239,7 +249,7 @@ window.createGptDialogs = function (core, page, run) {
     const ctx = draft, {kind,ids,batch,id} = ctx;
     const input = $("#gp-proxy"), proxy = input.value.trim();
     const a = find(id);
-    if (state.busy || state.readOnly || state.error ||
+    if (state.busy || state.sessionBusy || state.readOnly || state.error ||
         (batch ? ids.some(key => !M.selectable(state.selected.get(key))) :
           !a || ctx.status !== a.status || (kind !== "login" && !M.canCheck(a,kind)))) {
       dismiss(true);
@@ -291,7 +301,7 @@ window.createGptDialogs = function (core, page, run) {
   return {
     get draft() { return draft; },
     get open() { return !!dialog?.open; },
-    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit,
+    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit, sessions,
     sync:syncDialog, mask:hideEditorSecrets,
   };
 };

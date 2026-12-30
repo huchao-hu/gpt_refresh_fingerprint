@@ -24,6 +24,7 @@ use form::email_key;
 pub(super) use form::Form;
 pub(super) use restrictions::Restrictions;
 pub(super) use status::{plan_result, History, Kind, OfficialRejection, Status, TokenCheck};
+pub(super) use storage::logout::Receipt;
 pub(super) use storage::{PendingTask, SkipReason};
 
 #[derive(Default, Deserialize)]
@@ -77,6 +78,8 @@ pub(super) struct Summary {
     pub official_unsaved: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub retirement_unsaved: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub logout_unsaved: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_attempted_at: Option<u64>,
     pub note: String,
@@ -156,6 +159,7 @@ struct Confirmation {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountList {
+    logout_count: usize,
     read_only: bool,
     accounts: Vec<Row<Summary>>,
     total: usize,

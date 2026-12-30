@@ -214,7 +214,7 @@ fn list_response_matches_single_views_without_protected_fields() {
     }
 }
 
-fn chat_session() -> Session {
+pub(super) fn chat_session() -> Session {
     Session {
         subject: "user".into(),
         workspace: "home".into(),
@@ -740,6 +740,32 @@ fn verified_report_distinguishes_login_and_renewal_even_without_a_plan() {
 }
 
 #[cfg(windows)]
+pub(super) fn login_fixture(path: &Path, email: &str) -> String {
+    let saved = Database::save_form(
+        path,
+        serde_json::from_value(json!({
+            "email":email,"note":"原备注","password":"fixture","mfa":"fixture"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let id = saved["id"].as_str().unwrap().to_owned();
+    let task = Database::begin_task(path, &id, Kind::Login, |_| Ok(()))
+        .unwrap()
+        .unwrap();
+    assert!(task.old.is_none());
+    task.pending
+        .finish(path, |a| {
+            a.authorize(&chat_session())?;
+            a.checked(Kind::Login, Ok(true), a.revision);
+            a.record_plan(Ok(("PLUS", "token")));
+            Ok(())
+        })
+        .unwrap();
+    id
+}
+
+#[cfg(windows)]
 mod task_storage {
     use super::*;
     use rusqlite::Connection;
@@ -747,28 +773,258 @@ mod task_storage {
     fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accounts.sqlite3");
-        let saved = Database::save_form(
-            &path,
-            serde_json::from_value(json!({
-                "email":"local@example.test","note":"原备注","password":"fixture","mfa":"fixture"
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let id = saved["id"].as_str().unwrap().to_owned();
-        let task = Database::begin_task(&path, &id, Kind::Login, |_| Ok(()))
+        let id = login_fixture(&path, "local@example.test");
+        (dir, path, id)
+    }
+
+    #[test]
+    fn confirmed_invalid_session_is_rejected_before_secret_access() {
+        let (_dir, path, id) = fixture();
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE accounts SET status='pending',token_value=0", [])
+            .unwrap();
+        let meter = metrics::TaskMeter::begin().unwrap();
+        for kind in [Kind::Token, Kind::Trial] {
+            assert_eq!(
+                Database::selection(&path, std::slice::from_ref(&id), kind).unwrap(),
+                [Some(model::SkipReason::LoginRequired)]
+            );
+            assert!(matches!(
+                Database::begin_task(&path, &id, kind, |_| Ok(())),
+                Ok(Err(model::SkipReason::LoginRequired))
+            ));
+        }
+        assert!(matches!(
+            Database::activity_authorization(&path, &id),
+            Ok(Err(model::SkipReason::LoginRequired))
+        ));
+        assert_eq!(meter.totals().decrypts, 0);
+        assert_eq!(meter.totals().commits, 0);
+    }
+
+    #[test]
+    fn logout_records_are_versioned_across_restarts_and_a_new_login() {
+        let (_dir, path, id) = fixture();
+        let (task, _) = Database::activity_authorization(&path, &id)
             .unwrap()
             .unwrap();
-        assert!(task.old.is_none());
-        task.pending
+        let mut receipt = model::Receipt::prepare(&path, &task).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TRIGGER deny_ack BEFORE UPDATE ON session_logout BEGIN SELECT RAISE(ABORT,'fixture');END;").unwrap();
+        receipt.accepted = true;
+        assert!(receipt.clean(&path, &id).is_err());
+        let pending = model::Restrictions::default();
+        pending.restore(&path).unwrap();
+        assert_eq!(pending.logout_count(), 1);
+        assert!(pending.skip(&id).is_none());
+        assert!(pending
+            .retry_logout(&path, &id, &receipt.operation)
+            .is_err());
+        assert_eq!(
+            pending.followups(&path, 1).unwrap()["items"][0]["accepted"],
+            false
+        );
+        conn.execute_batch("DROP TRIGGER deny_ack").unwrap();
+        receipt.record(&path, &id).unwrap();
+        let prior = model::Restrictions::default();
+        prior.restore(&path).unwrap();
+        assert_eq!(prior.skip(&id), Some(model::SkipReason::LoginRequired));
+        let login = Database::begin_task(&path, &id, Kind::Login, |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        login
+            .pending
             .finish(&path, |a| {
-                a.authorize(&chat_session())?;
+                a.authorize(login.old.as_ref().unwrap())?;
                 a.checked(Kind::Login, Ok(true), a.revision);
-                a.record_plan(Ok(("PLUS", "token")));
                 Ok(())
             })
             .unwrap();
-        (dir, path, id)
+        // 登录返回完全相同的会话时，也不能用旧回执清除新授权。
+        let restored = model::Restrictions::default();
+        restored.restore(&path).unwrap();
+        assert_eq!(restored.logout_count(), 0);
+        let (fresh, _) = Database::activity_authorization(&path, &id)
+            .unwrap()
+            .unwrap();
+        let latest = model::Receipt::prepare(&path, &fresh).unwrap();
+        assert!(matches!(
+            prior.retry_logout(&path, &id, &receipt.operation),
+            Err(model::CommitError::Stale)
+        ));
+        assert_eq!(prior.logout_count(), 0);
+        let recovered = model::Restrictions::default();
+        recovered.restore(&path).unwrap();
+        assert_eq!(
+            recovered.followups(&path, 1).unwrap()["items"][0]["operation"],
+            latest.operation
+        );
+        assert_eq!(
+            Database::one(&path, &id).unwrap().view()["status"],
+            "available"
+        );
+    }
+
+    #[test]
+    fn logout_recovery_checks_only_affected_rows_and_pages_without_decryption() {
+        let (_dir, path, id) = fixture();
+        let meter = metrics::TaskMeter::begin().unwrap();
+        let empty = model::Restrictions::default();
+        empty.restore(&path).unwrap();
+        assert_eq!(meter.totals().verified_receipts, 0);
+        let make = |id: &str, accepted| {
+            let (task, _) = Database::activity_authorization(&path, id)
+                .unwrap()
+                .unwrap();
+            let mut receipt = model::Receipt::prepare(&path, &task).unwrap();
+            if accepted {
+                receipt.accepted = true;
+                receipt.record(&path, id).unwrap();
+            }
+            receipt
+        };
+        let first = make(&id, true);
+        for n in 1..=20 {
+            let other = login_fixture(&path, &format!("sample{n}@example.test"));
+            make(&other, n % 2 == 0);
+        }
+        let _unrelated = login_fixture(&path, "outside@example.test");
+        let meter = metrics::TaskMeter::begin().unwrap();
+        let recovered = model::Restrictions::default();
+        recovered.restore(&path).unwrap();
+        recovered.restore(&path).unwrap();
+        assert_eq!(meter.totals().verified_receipts, 21);
+        assert_eq!(
+            recovered.followups(&path, 1).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            20
+        );
+        assert_eq!(
+            recovered.followups(&path, 99).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let list = |status: &str| {
+            json!(recovered
+                .page(
+                    &path,
+                    serde_json::from_value(json!({"filter":status})).unwrap(),
+                    true
+                )
+                .unwrap())
+        };
+        assert_eq!(list("available")["matched"], 11);
+        assert_eq!(list("pending")["matched"], 11);
+        assert_eq!(list("pending")["logoutCount"], 21);
+        recovered
+            .retry_logout(&path, &id, &first.operation)
+            .unwrap();
+        assert_eq!(recovered.logout_count(), 20);
+        assert_eq!(meter.totals().decrypts, 0);
+        assert_eq!(meter.totals().exits, 0);
+    }
+
+    #[test]
+    fn activity_authorization_and_logout_cleanup_preserve_confirmed_history() {
+        let (_dir, path, id) = fixture();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE accounts SET trial_checked_at=37,trial_attempted_at=37,trial_value=0;",
+            )
+            .unwrap();
+        let view = || Database::one(&path, &id).unwrap().view();
+        let before = view();
+        let meter = metrics::TaskMeter::begin().unwrap();
+        let (mut task, mut session) = Database::activity_authorization(&path, &id)
+            .unwrap()
+            .unwrap();
+        task.update_activity_authorization(&path, &session, None)
+            .unwrap();
+        assert_eq!(meter.totals().reads, 1);
+        assert_eq!(meter.totals().decrypts, 1);
+        assert_eq!(meter.totals().versions, 1);
+        assert_eq!(meter.totals().updates, 0);
+        assert_eq!(meter.totals().commits, 0);
+        assert_eq!(view(), before);
+
+        session.expires += 60;
+        task.update_activity_authorization(&path, &session, Some(41))
+            .unwrap();
+        assert_eq!(meter.totals().updates, 1);
+        assert_eq!(meter.totals().commits, 1);
+        let refreshed = view();
+        assert_eq!(refreshed["refreshedAt"], 41);
+        assert_eq!(refreshed["expiresAt"], session.expires);
+
+        let mut receipt = model::Receipt::prepare(&path, &task).unwrap();
+        receipt.accepted = true;
+        receipt.record(&path, &id).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TRIGGER reject_logout BEFORE UPDATE OF session ON accounts BEGIN SELECT RAISE(ABORT,'fixture'); END;").unwrap();
+        assert!(matches!(
+            receipt.clean(&path, &id),
+            Err(model::CommitError::Storage(_))
+        ));
+        let restrictions = model::Restrictions::default();
+        restrictions.restore(&path).unwrap();
+        assert_eq!(
+            restrictions.skip(&id),
+            Some(model::SkipReason::LoginRequired)
+        );
+        let pending = json!(restrictions
+            .page(&path, model::PageQuery::default(), false)
+            .unwrap());
+        let pending = &pending["accounts"][0];
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["hasSession"], false);
+        assert_eq!(pending["logoutUnsaved"], true);
+        assert_eq!(view(), refreshed);
+
+        let meter = metrics::TaskMeter::begin().unwrap();
+        assert!(restrictions
+            .retry_logout(&path, &id, "old-operation")
+            .is_err());
+        assert!(restrictions
+            .retry_logout(&path, &id, &receipt.operation)
+            .is_err());
+        assert_eq!(restrictions.logout_count(), 1);
+        conn.execute_batch("DROP TRIGGER reject_logout").unwrap();
+        restrictions
+            .retry_logout(&path, &id, &receipt.operation)
+            .unwrap();
+        assert_eq!(meter.totals().decrypts, 0);
+        assert_eq!(restrictions.logout_count(), 0);
+        let restored = model::Restrictions::default();
+        restored.restore(&path).unwrap();
+        assert_eq!(restored.logout_count(), 0);
+        assert!(matches!(
+            Database::activity_authorization(&path, &id),
+            Ok(Err(model::SkipReason::LoginRequired))
+        ));
+        let after = view();
+        assert_eq!(after["status"], "pending");
+        assert_eq!(after["hasSession"], false);
+        assert_eq!(after["renewable"], false);
+        assert_eq!(after["expiresAt"], 0);
+        for key in [
+            "token",
+            "trial",
+            "loginAt",
+            "plan",
+            "planAt",
+            "hasPassword",
+            "hasMfa",
+            "note",
+        ] {
+            assert_eq!(pending[key], before[key], "pending {key}");
+            assert_eq!(after[key], before[key], "saved {key}");
+        }
     }
 
     #[test]
@@ -1366,7 +1622,8 @@ mod task_storage {
                     reads: 1,
                     decrypts: 1,
                     encrypts: usize::from(change),
-                    commits: 2
+                    commits: 2,
+                    ..Default::default()
                 }
             );
             drop(meter);
