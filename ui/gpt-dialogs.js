@@ -3,7 +3,7 @@ window.createGptDialogs = function (core, page, run) {
   "use strict";
   const {state, $, api, find, draw, conceal, toast, message} = core;
   const M = window.GptModel;
-  const {esc, icon, tool, btn, status, plan, time, fields, actions, address, safeText, details} = window.GptView;
+  const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
   let dialog, draft, editorTimer, emailTimer, saving = false;
   function mount() {
@@ -48,8 +48,7 @@ window.createGptDialogs = function (core, page, run) {
       return;
     }
     if (draft.type === "edit") {
-      $("#gp-state").innerHTML = status(a.status);
-      $(".gp-state-line small").textContent = statusTip(a.status);
+      $("#gp-health").innerHTML = editorHealth(a,state);
       $("#gp-plan").innerHTML = planText(a);
     } else if (draft.type === "details") {
       $(".gp-body").innerHTML = details(a,state) + '<p id="gp-error" role="alert" hidden></p>';
@@ -110,8 +109,6 @@ window.createGptDialogs = function (core, page, run) {
     }
     return !!key && (!duplicate || state.privacy);
   }
-  const statusTip = current => current === "pending" ? "Token 校验通过后自动转为「可用」" :
-    current === "available" ? "此账号已通过 Token 校验" : "仅可重新登录，通过校验并保存后恢复使用";
   const planText = a => a?.plan ? plan(a) + time(a.planAt) + " 确认" :
     icon("refresh") + (a?.planError ? "未获取，下次校验时重试" : "检查 Token 时自动获取");
   function secretField(field,has,login = false) {
@@ -127,8 +124,6 @@ window.createGptDialogs = function (core, page, run) {
     const label = a ? "编辑 GPT 账号" : "添加 GPT 账号";
     const option = (name,label,values) => `<label class="gp-entry gp-${name}">${label}<select name="${name}">
       <option value="">未记录</option>${values.map(v => `<option ${a?.[name] === v ? "selected" : ""}>${v}</option>`).join("")}</select></label>`;
-    const current = a?.status || "pending";
-    const tip = statusTip(current);
     const body = `<h3>${icon("user")}账号资料</h3><div class="gp-form">
       <div class="gp-entry"><label for="gp-email">账号邮箱 <em>*</em></label>
         <div class="gp-slot">${icon("mail")}<input id="gp-email" name="email" type="email" autocomplete="off"
@@ -136,15 +131,13 @@ window.createGptDialogs = function (core, page, run) {
       <div class="gp-entry"><span>关联房卡 <small>自动匹配</small></span>
         <div class="gp-slot gp-auto">${icon("link")}<output id="gp-link"></output></div></div>
       ${secretField("password",a?.hasPassword)}${secretField("mfa",a?.hasMfa)}
-      <div class="gp-state-line"><label for="gp-state">账号状态</label><output id="gp-state">${status(current)}</output><small>${tip}</small></div>
       ${option("method","注册方式",["邮箱注册","手机注册","第三方登录"])}
       ${option("sms","是否接码",["是","否"])}
       ${option("payment","支付方式",["日本 PayPal","巴西 PIX","美区 PayPal","印度 UPI","其他"])}
       <div class="gp-entry"><label for="gp-plan">账号套餐 <small>只读</small></label>
       <output class="gp-slot gp-auto" id="gp-plan">${planText(a)}</output></div>
       <label class="gp-entry">备注<input name="note" maxlength="2000" placeholder="如工作账号、备用账号" value="${esc(a?.note)}"></label></div>
-      <div class="gp-login-hint">${icon("time")}${a ? "仅更新本次填写的资料，保留登录状态和检查记录。" :
-        "登录与检查　<span class='gp-state pending'>待登录</span>　Token 未检查　 试用未查"}</div>`;
+      <section id="gp-health" aria-label="账号状态与登录检查结果" aria-live="polite">${editorHealth(a,state)}</section>`;
     show("edit",label,body,(a ? "" : `<label class="gp-left"><input type="checkbox" id="gp-after">保存后登录 GPT</label>`) +
       cancel()+submit(a ? "保存修改" : "保存账号"),{id:a?.id, original:a});
     matchEmail();

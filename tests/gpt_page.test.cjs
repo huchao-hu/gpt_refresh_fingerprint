@@ -268,6 +268,99 @@ test("房卡不可用时同步更新已打开的详情", async () => {
   assert.match(p.node(".gp-body").innerHTML,/暂时无法确认/);
 });
 
+function editorValues(html) {
+  return Array.from(html.matchAll(/<strong>([^<]+)<\/strong>/g),m=>m[1]);
+}
+
+test("受限账号单项复制使用一次性请求，切换隐私、只读、离页后丢弃结果", async () => {
+  for (const action of ["copy","privacy","readOnly","leave","detach"]) {
+    const p=await page(1);
+    Object.assign(p.rows[0],{status:"officialDisabled",hasPassword:true,hasMfa:true});
+    await p.gp.refresh();
+    const requests=[];
+    let release;
+    p.api.prepareCopy=req=>new Promise(resolve=>{requests.push(req);release=resolve});
+    p.api.finishCopy=req=>{requests.push(req)};
+    const button={
+      dataset:{act:"copy"},isConnected:true,title:"复制 2FA 密钥",
+      closest:s=>s==="[data-field]" ? {dataset:{field:"mfa"}} : {dataset:{id:"a0"},querySelector:()=>null},
+      setAttribute(){},removeAttribute(){},
+    };
+    p.events.click({target:{closest:()=>button}});
+    await tick();
+    assert.equal(requests[0]?.action,"prepareCopy");
+    assert.equal(requests[0].id,"a0");
+    assert.equal(requests[0].field,"mfa");
+    if(action==="leave")p.gp.close();
+    if(action==="detach")button.isConnected=false;
+    if(action==="privacy"||action==="readOnly")p.gp.context({...p.ctx,[action]:true});
+    release("opaque-1");
+    await tick();
+    assert.equal(requests[1]?.action,"finishCopy");
+    assert.equal(requests[1].ticket,"opaque-1");
+    assert.equal(requests[1].commit,action==="copy");
+    assert.ok(!p.calls.includes("reveal")&&!p.calls.includes("run"));
+    assert.equal(p.toasts.length,0);
+    p.gp.close();
+  }
+});
+
+test("复制完整邮箱，重试失败时清掉旧对勾且只在当前卡片显示安全提示", async () => {
+  const p = await page(1);
+  const email = "a".repeat(60) + "@example.test";
+  Object.assign(p.rows[0], {email, status:"retired"});
+  await p.gp.refresh();
+  let written, warning;
+  p.sandbox.navigator = {clipboard:{writeText:async value => { written = value; }}};
+  p.sandbox.document.createElement = () => ({setAttribute(){}, remove(){warning = null;}});
+  const card = {dataset:{id:"a0"}, querySelector:selector =>
+    selector === ".gp-credentials" ? {append:el => {warning = el;}} : warning};
+  const button = {dataset:{act:"email"}, isConnected:true, closest:() => card, setAttribute(){}};
+  const copy = async () => { p.events.click({target:{closest:() => button}}); await tick(); };
+  await copy();
+  assert.equal(written,email);
+  assert.equal(button.dataset.copied,"true");
+  p.sandbox.navigator.clipboard.writeText = async () => { throw Error("PRIVATE"); };
+  await copy();
+  assert.equal(button.dataset.copied,undefined);
+  assert.equal(button.title,"复制邮箱");
+  assert.equal(warning.textContent,"邮箱复制失败，请重试。");
+  assert.deepEqual(p.toasts,[]);
+  p.gp.close();
+});
+
+test("添加账号的四项状态在表单后、保存操作前，三个选项仍使用原始表单字段", async () => {
+  const p=await page(1);
+  p.click("add");
+  const html=p.node(".gp-dialog").innerHTML;
+  assert.deepEqual(editorValues(html),["待检查","待登录","未检查","未查询"]);
+  assert.doesNotMatch(html,/gp-state-line|gp-login-hint/);
+  assert.ok(html.indexOf("账号状态")>html.indexOf('name="note"'));
+  assert.ok(html.indexOf("未查询")<html.indexOf("保存后登录 GPT"));
+  assert.deepEqual([...html.matchAll(/<select name="(\w+)"/g)].map(m=>m[1]),["method","sms","payment"]);
+  assert.match(html,/Token 校验通过后自动转为/);
+});
+
+test("编辑弹窗同步四项结果，试用受限不覆盖可用、已登录和 Token 有效",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{status:"available",hasSession:true,renewable:true,loginAt:100,token:{value:true,checkedAt:120},
+    trial:{value:false,checkedAt:130},method:"邮箱注册",payment:"巴西 PIX",sms:"否"});
+  await p.gp.refresh();p.click("edit",a.id);
+  const html=p.node(".gp-dialog").innerHTML;
+  assert.deepEqual(editorValues(html),["可用","已登录","有效","无资格"]);
+  for(const option of [a.method,a.sms,a.payment])assert.ok(html.includes("selected>"+option+"</option>"));
+  a.trial={...a.trial,error:"PRIVATE",restricted:true,attemptedAt:140};
+  await p.gp.refresh();
+  const summary=()=>p.node("#gp-health").innerHTML;
+  assert.deepEqual(editorValues(summary()),["可用","已登录","有效","查询受限"]);
+  assert.doesNotMatch(summary(),/PRIVATE/);
+  a.trial={value:true,checkedAt:160};
+  a.token={value:true,checkedAt:120,error:"PRIVATE",attemptedAt:170};
+  await p.gp.refresh();
+  assert.deepEqual(editorValues(summary()),["可用","已登录","检查失败","有资格"]);
+  assert.doesNotMatch(summary(),/PRIVATE/);
+});
+
 test("旧详情里的停用操作完成时不能关掉另一个账号的编辑框", async () => {
   const p = await page(2);
   let finish;
@@ -529,7 +622,7 @@ test("手动停用和授权失效都不允许旧操作、跨页全选和失败�
   await p.gp.refresh();
   assert.equal(p.node(".gp-dialog").open,false);
   assert.doesNotMatch(p.count,/已选/);
-  for (const cmd of ["details","edit","copy","reveal","email","retire"]) p.click(cmd,"a21");
+  for (const cmd of ["details","edit","reveal","retire"]) p.click(cmd,"a21");
   p.select("a21");
   assert.doesNotMatch(p.count,/已选/);
   assert.equal(p.node(".gp-dialog").open,false);
@@ -928,7 +1021,7 @@ test("官方限制先于列表到达时撤销旧勾选和窗口，过期列表�
     assert.match(p.card(a.id),/官方禁用/);
     assert.equal(p.card(a.id).split("官方已删除账号").length,2,stage);
     assert.doesNotMatch(p.card(a.id),/data-pick|已手动停用/);
-    for(const act of ["details","edit","token","trial","reveal","copy"])p.click(act,a.id);
+    for(const act of ["details","edit","token","trial","reveal"])p.click(act,a.id);
     assert.equal(p.node(".gp-dialog").open,false);
     if(stage==="收到结果"){release();await tick();}
   }
@@ -952,7 +1045,8 @@ test("官方结果未保存时本页保持保护，关闭报告、切换视图�
   p.click("dismiss-report");p.click("list");await p.gp.refresh();
   assert.match(p.card(a.id),/官方已禁用账号/);
   assert.match(p.card(a.id),/未保存/);
-  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:copy|reveal|details)"/);
+  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:reveal|details)"/);
+  assert.match(p.card(a.id),/data-act="copy"/);
   p.click("token",a.id);assert.equal(p.node(".gp-dialog").open,false);
   p.api.run=()=>({rows:[{id:a.id,outcome:"yes"}]});
   p.click("login",a.id);p.submit();await tick();
@@ -985,7 +1079,8 @@ test("禁用状态补存后不再显示未保存，旧报告不能覆盖已保�
   await p.gp.refresh();
   assert.doesNotMatch(p.card(a.id),/未保存/);
   assert.match(p.card(a.id),/官方已删除账号/);
-  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:copy|reveal|details)"/);
+  assert.doesNotMatch(p.card(a.id),/data-pick|data-act="(?:reveal|details)"/);
+  assert.match(p.card(a.id),/data-act="copy"/);
 });
 
 test("关闭本次错误只收起提示，保留上次结果和官方原因，后续新错误仍可见",async()=>{

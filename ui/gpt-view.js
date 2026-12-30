@@ -11,7 +11,8 @@
     search: "M17 10a7 7 0 11-14 0 7 7 0 0114 0M15 15l6 6",
     grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     list: "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12",
-    copy: "M8 8h12v13H8zM4 15H3V3h12v1",
+    copy: "M10 8h9a2 2 0 012 2v9a2 2 0 01-2 2h-9a2 2 0 01-2-2v-9a2 2 0 012-2zM15 5a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2",
+    check: "M4 12.5l5.5 5.5L20 6.5",
     link: "M9 15l6-6M8 11l-3 3a4 4 0 005 6l4-4M16 13l3-3a4 4 0 00-5-6l-4 4",
     key: "M15 13a5.5 5.5 0 115-6 5.5 5.5 0 01-5 6l-2-.3-2 2H8v3H6V21H3v-5l7-7M16 7h.1",
     safe: "M12 2l8 3v6q0 6-8 11-8-5-8-11V5zM8 12l3 3 5-6",
@@ -48,6 +49,32 @@
   }
   const statusIcons = {pending:"time",available:"done",retired:"paused",officialDisabled:"warn"};
   const status = key => `<span class="gp-state ${esc(key)}">${icon(statusIcons[key])}${M.labels[key]}</span>`;
+  function editorHealth(a, state) {
+    const current = a?.status || "pending";
+    const context = a ? M.resultContext(a,state) : {};
+    const hint = current === "pending" ? "Token 校验通过后自动转为「可用」" : "此账号已通过 Token 校验";
+    const login = context.activeKind === "login" ? {text:"登录中",tone:"info"} :
+      a?.loginError ? {text:a.loginCancelled ? "已取消" : "登录失败",tone:"warn"} :
+      a?.hasSession ? {text:"已登录",tone:"ok"} : {text:"待登录",tone:"info"};
+    function check(kind) {
+      if (!a) return {text:kind === "token" ? "未检查" : "未查询"};
+      const item = M.latest(a,kind,context.stage,true);
+      // 重新登录前的试用记录、失败的前置校验均不能作为当前结论。
+      if (!a[kind].error && !a[kind].restricted && context.stage !== kind &&
+          M.checkResult(a,kind,context).previous) {
+        return {text:"上次"+item.text};
+      }
+      return item;
+    }
+    const content = (glyph,label,text) => `<i>${icon(glyph)}</i><span>${label}</span><strong>${text}</strong>`;
+    const cell = (glyph,label,{text,tone=""}) =>
+      `<div class="gp-stat ${tone}">${content(glyph,label,text)}</div>`;
+    return `<button type="button" class="gp-stat ${current === "pending" ? "warn" : "ok"}"
+      popovertarget="gp-state-tip" aria-describedby="gp-state-tip" title="${hint}">
+      ${content(statusIcons[current],"账号状态",M.labels[current])}</button>
+      ${cell("login","登录",login)}${cell("safe","Token",check("token"))}${cell("gift","试用",check("trial"))}
+      <div id="gp-state-tip" popover>${hint}</div>`;
+  }
   const planLabel = a => a.plan || (a.planError ? "未获取" : "待获取");
   const plan = a => `<span class="plan-badge" data-plan="${esc(a.plan)}">${esc(planLabel(a))}</span>`;
   const address = (a, privacy) => privacy ? a.email.slice(0,1) + "***@***" : a.email;
@@ -91,13 +118,14 @@
 
   function secret(a, field, state) {
     const has = field === "mfa" ? a.hasMfa : a.hasPassword;
-    const hide = state.privacy || state.readOnly;
+    const editable = !state.privacy && !state.readOnly && M.selectable(a);
     const text = state.privacy ? "已隐藏" : !has ? "未设置" : field === "password" ? "••••••••••" : "•••• ••••";
+    const action = !editable ? "" : has ? tool("reveal","查看"+fields[field],"eye") : btn("edit","补填","add","gp-link");
+    const copy = M.canCopy(a,field,state) ? tool("copy","复制"+fields[field],"copy") : "";
     return `<div class="gp-secret" data-field="${field}">
       <span>${icon(field === "password" ? "key" : "safe")}${fields[field]}</span>
       <code class="${!has && !state.privacy ? "gp-muted" : ""}">${text}</code>
-      <div>${!M.selectable(a) ? icon("lock") : hide ? "" : has ? tool("reveal","查看"+fields[field],"eye") + tool("copy","复制"+fields[field],"copy") :
-        btn("edit","补填","add","gp-link")}</div>
+      <div>${action}${copy}</div>
     </div>`;
   }
   function result(a, kind, context, details = false) {
@@ -212,7 +240,7 @@
   function restriction(a, context) {
     if (a.status === "officialDisabled") {
       const reason = M.officialLabel(a.officialReason);
-      const hint = a.officialUnsaved ? "状态未保存，重新登录时将先重试保存。" : "仅可重新登录，通过校验并保存后恢复使用。";
+      const hint = a.officialUnsaved ? "状态未保存，重新登录时将先重试保存。" : "重新登录并通过校验后可恢复使用。";
       return notice(reason,hint,{stamp:a.officialAt});
     }
     if (a.status !== "retired") return "";
@@ -259,7 +287,7 @@
         ${avatar(email)}
         <div class="gp-title">
           <div class="gp-mail">${locked ? `<strong title="${esc(email)}">${esc(email)}</strong>` : `<button type="button" data-act="details" title="${esc(email)}">${esc(email)}</button>`}
-            ${privacy || locked ? "" : tool("email","复制邮箱","copy")}${status(a.status)}
+            ${M.canCopy(a,"email",state) ? `<span class="gp-mail-copy">${tool("email","复制邮箱","copy")}</span>` : ""}${status(a.status)}
             ${locked ? "" : tool("details","账号详情","more")}</div>
           <div class="gp-meta">${plan(a)}
             ${!privacy && a.note ? `<span class="gp-note" title="${esc(a.note)}">${esc(a.note)}</span>` : ""}
@@ -297,6 +325,6 @@
         ${a.planError ? `<small>${esc(safeText(a.planError,s.privacy,"套餐未获取"))}</small>` : ""}</div>
       <div class="gp-review"><b>Plus 一个月试用</b>${result(a,"trial",context,true)}</div>`;
   }
-  window.GptView = { esc, icon, tool, btn, status, plan, time, fields, actions, stageText, address, linked,
+  window.GptView = { esc, icon, tool, btn, status, editorHealth, plan, time, fields, actions, stageText, address, linked,
     safeText, rowText, card, receipt, taskNotice, details };
 })();

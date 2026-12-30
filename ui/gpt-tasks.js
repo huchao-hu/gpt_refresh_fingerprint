@@ -153,7 +153,8 @@ window.createGptTasks = function (core, page) {
     }
     if (restricted) return;
     const {draft} = core.dialogs;
-    if (draft?.type === "details" && (draft.id === previous || draft.id === payload.id)) core.dialogs.sync();
+    if ((draft?.type === "details" || draft?.type === "edit") && draft.id &&
+        (draft.id === previous || draft.id === payload.id)) core.dialogs.sync();
     // 普通进度变化只更新相应的卡片，最终结果由 run 统一核对。
     for (const el of root.querySelectorAll(".gp-card[data-id]")) {
       const id = el.dataset.id;

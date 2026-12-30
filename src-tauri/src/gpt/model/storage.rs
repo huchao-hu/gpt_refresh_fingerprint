@@ -154,10 +154,10 @@ fn open(path: &Path, mode: OpenMode) -> R<Option<Connection>> {
 }
 
 const RECORD_BY_ID: &str = "SELECT * FROM accounts WHERE id=?1";
-// 本地查看只取被请求的字段。停用不取这两份密文，原有会话仍须通过完整性校验。
+// 查看和复制都只取一个字段。只有显式复制允许选取受限账号的密文。
 const ACTION_BY_ID: &str = "SELECT v.*,a.session,a.revision,
-    CASE WHEN ?2='password' AND v.state IN ('pending','available') THEN a.password ELSE '' END AS password,
-    CASE WHEN ?2='mfa' AND v.state IN ('pending','available') THEN a.mfa ELSE '' END AS mfa
+    CASE WHEN ?2='password' AND (?3 OR v.state IN ('pending','available')) THEN a.password ELSE '' END AS password,
+    CASE WHEN ?2='mfa' AND (?3 OR v.state IN ('pending','available')) THEN a.mfa ELSE '' END AS mfa
     FROM account_list v JOIN accounts a ON a.seq=v.seq WHERE v.id=?1";
 
 impl Database {
@@ -322,19 +322,36 @@ impl Database {
 
     pub(in crate::gpt) fn reveal(path: &Path, id: &str, field: &str) -> R<String> {
         let conn = open(path, OpenMode::ReadOnly)?.ok_or(NOT_FOUND)?;
-        let (account, ..) = Self::local_action(&conn, id, field)?;
+        let (account, ..) = Self::local_action(&conn, id, field, false)?;
         account.reveal(field)
+    }
+
+    pub(super) fn encrypted_copy_field(path: &Path, id: &str, field: &str) -> R<String> {
+        let conn = open(path, OpenMode::ReadOnly)?.ok_or(NOT_FOUND)?;
+        let (account, ..) = Self::local_action(&conn, id, field, true)?;
+        let encrypted = match field {
+            "password" => account.password,
+            "mfa" => account.mfa,
+            _ => return Err("该字段不可复制".into()),
+        };
+        if encrypted.is_empty() {
+            return Err("尚未设置".into());
+        }
+        Ok(encrypted)
     }
 
     pub(super) fn local_action(
         conn: &Connection,
         id: &str,
         field: &str,
+        for_copy: bool,
     ) -> R<(Account, bool, bool)> {
         let item = conn
-            .query_row(ACTION_BY_ID, [id, field], |row| {
-                Ok((record(row)?, row.get("has_password")?, row.get("has_mfa")?))
-            })
+            .query_row(
+                ACTION_BY_ID,
+                rusqlite::params![id, field, for_copy],
+                |row| Ok((record(row)?, row.get("has_password")?, row.get("has_mfa")?)),
+            )
             .optional()
             .map_err(sql_error)?
             .ok_or(NOT_FOUND)?;
@@ -380,7 +397,7 @@ impl Database {
             .map_err(sql_error)?;
         let (mut account, has_password, has_mfa) = {
             let _stage = start(Stage::ReadForEdit);
-            Self::local_action(&txn, id, "")?
+            Self::local_action(&txn, id, "", false)?
         };
         account.set_retired(retired)?;
         {
@@ -490,4 +507,10 @@ fn record_by_id_never_scans_the_account_table() {
         .unwrap()
         .is_none());
     assert_eq!(stmt.get_status(StatementStatus::FullscanStep), 0);
+    let mut copy = conn.prepare(ACTION_BY_ID).unwrap();
+    let selected = copy
+        .query_row(rusqlite::params!["997", "mfa", true], record)
+        .unwrap();
+    assert_eq!(selected.info.id, "997");
+    assert_eq!(copy.get_status(StatementStatus::FullscanStep), 0);
 }

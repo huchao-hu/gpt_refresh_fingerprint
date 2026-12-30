@@ -150,8 +150,55 @@
     if (dialogs.draft?.type === "edit") matchEmail();
     else if (dialogs.draft?.type === "details") dialogs.sync();
   }
-  async function secretAction(button, a, copy) {
-    if (!M.selectable(a)) return;
+  const copyTimers = new WeakMap();
+  function resetCopy(button,label) {
+    if (!copyTimers.has(button)) return;
+    clearTimeout(copyTimers.get(button));
+    copyTimers.delete(button);
+    delete button.dataset.copied;
+    button.innerHTML = icon("copy");
+    button.setAttribute("aria-label",button.title = "复制"+label);
+  }
+  function copied(button, label) {
+    button.dataset.copied = "true";
+    button.innerHTML = icon("check");
+    button.setAttribute("aria-label",button.title = label+"已复制");
+    copyTimers.set(button,setTimeout(() => resetCopy(button,label),2000));
+  }
+  // 同一时间只准备一个字段。离页、打码、失焦或点击另一项时，取消尚未提交的写入。
+  let copying = Promise.resolve();
+  function copyField(button, a) {
+    const field = button.dataset.act === "email" ? "email" : button.closest("[data-field]")?.dataset.field;
+    if (!M.canCopy(a,field,state)) return;
+    conceal();
+    const seq = revealVersion, label = field === "email" ? "邮箱" : fields[field];
+    const current = () => seq === revealVersion && state.active && button.isConnected && !document.hidden &&
+      M.canCopy(find(a.id),field,state);
+    const card = button.closest(".gp-card");
+    resetCopy(button,label);
+    card.querySelector(".gp-copy-error")?.remove();
+    copying = copying.then(async () => {
+      if (!current()) return;
+      if (field === "email") {
+        await navigator.clipboard.writeText(a.email);
+      } else {
+        const ticket = await api("prepareCopy",{id:a.id,field});
+        const commit = current();
+        await api("finishCopy",{ticket,commit});
+        if (!commit) return;
+      }
+      if (current()) copied(button,label);
+    }).catch(() => {
+      if (!current()) return;
+      const hint = document.createElement("div");
+      hint.className = "gp-copy-error";
+      hint.setAttribute("role","alert");
+      hint.textContent = label+"复制失败，请重试。";
+      card.querySelector(".gp-credentials").append(hint);
+    });
+    return copying;
+  }
+  async function revealField(button, a) {
     const entry = button.closest("[data-field]"), field = entry.dataset.field;
     const same = revealed?.button === button;
     conceal();
@@ -160,10 +207,6 @@
     const text = await api("reveal",{id:a.id,field});
     if (seq !== revealVersion || !state.active || state.privacy || state.readOnly ||
         !M.selectable(find(a.id)) || !button.isConnected || document.hidden) return;
-    if (copy) {
-      await navigator.clipboard.writeText(text);
-      toast("已复制"+fields[field]); return;
-    }
     const el = entry.querySelector("code");
     revealed = { el, mask:el.textContent, button, label:button.title };
     el.textContent = text; el.classList.add("gp-shown");
@@ -175,7 +218,7 @@
     const cmd = b.dataset.act;
     const {draft} = dialogs;
     const a = find(b.closest("[data-id]")?.dataset.id || draft?.id);
-    if (["details","edit","retire","email","copy","reveal"].includes(cmd) && !M.selectable(a)) return;
+    if (["details","edit","retire","reveal"].includes(cmd) && !M.selectable(a)) return;
     if (Object.hasOwn(actions,cmd) && !a) return;
     if (cmd === "close") { dismiss(); return; }
     if (cmd === "add") { editor(); return; }
@@ -207,8 +250,8 @@
       return;
     }
     if (cmd === "peek") return dialogs.peek(b);
-    if (cmd === "email" && !state.privacy) { await copyText(a.email,b); return; }
-    if (cmd === "copy" || cmd === "reveal") { await secretAction(b,a,cmd === "copy"); return; }
+    if (cmd === "email" || cmd === "copy") return copyField(b,a);
+    if (cmd === "reveal") return revealField(b,a);
     if (Object.hasOwn(actions,cmd)) { connection(cmd,[a.id]); return; }
     if (cmd.startsWith("batch-")) { connection(cmd.slice(6),[...state.selected.keys()],true); return; }
     if (cmd === "cancel") return tasks.cancel();

@@ -23,13 +23,13 @@
 /* 保留原生 select 的键盘操作和 change 事件。旧版 WebView2 使用系统菜单。 */
 @supports (appearance: base-select) and selector(::picker(select)) {
   :is(.settings-row, .skin-position, .page-size) select,
-  #panel-mail .field select,
+  :is(#panel-mail .field, #panel-gpt) select,
   select::picker(select) {
     appearance: base-select;
   }
   select { display: flex; align-items: center; }
   :is(.skin-position, .page-size) select::picker-icon { display: none; }
-  :is(.settings-row, #panel-mail .field) select::picker-icon {
+  :is(.settings-row, #panel-mail .field, #panel-gpt) select::picker-icon {
     content: "";
     width: 7px;
     height: 7px;
@@ -39,7 +39,7 @@
     transform: rotate(45deg);
     transition: transform .15s;
   }
-  :is(.settings-row, #panel-mail .field) select:open::picker-icon {
+  :is(.settings-row, #panel-mail .field, #panel-gpt) select:open::picker-icon {
     border-color: var(--ct-primary);
     transform: translateY(3px) rotate(225deg);
   }
@@ -88,7 +88,7 @@
   }
   .page-size select::picker(select) { min-width: 134px; }
   .page-size option { background-color: transparent; }
-  #panel-mail .field select::picker(select) {
+  :is(#panel-mail .field, #panel-gpt) select::picker(select) {
     max-height: min(288px, 42vh);
     max-width: min(440px, 90vw);
     overflow: auto;
@@ -98,12 +98,35 @@
     border-color: var(--ct-border);
     border-radius: 12px;
   }
-  #panel-mail .field select option {
+  :is(#panel-mail .field, #panel-gpt) select option {
     min-height: 34px;
     padding: 6px 10px;
     border-radius: 8px;
     line-height: 1.45;
     font-weight: 500;
   }
-  #panel-mail .field select option + option { margin-block-start: 2px; }
+  :is(#panel-mail .field, #panel-gpt) select option + option { margin-block-start: 2px; }
+  #panel-gpt select { cursor: pointer; gap: 10px; }
+  #panel-gpt :is(.gp-toolbar,.gp-form) select:is(:open,:focus-visible) {
+    border-color: var(--ct-primary);
+    box-shadow: 0 0 0 3px var(--ct-ring);
+    outline: none;
+  }
+  #panel-gpt select::picker(select) {
+    background: var(--ct-canvas);
+    scrollbar-width: thin;
+  }
+  /* 表单的菜单优先向上展开，留出下方的检查结果和提交按钮。 */
+  #panel-gpt .gp-form select::picker(select) {
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    margin-block-end: 29px;
+  }
+  #panel-gpt .gp-payment select option { min-height: 31px; padding-block: 5px; }
+  #panel-gpt select option:checked {
+    color: var(--text-info);
+    background: color-mix(in srgb, var(--ct-primary) 27%, var(--ct-canvas));
+    font-weight: 600;
+  }
+  #panel-gpt select option::checkmark { border-color: #83b9ff; }
 }

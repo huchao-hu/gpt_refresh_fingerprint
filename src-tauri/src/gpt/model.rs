@@ -11,17 +11,20 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
+mod clipboard;
 mod form;
-mod status;
-use form::email_key;
-pub(super) use form::Form;
-pub(super) use status::{plan_result, History, Kind, OfficialRejection, Status, TokenCheck};
 mod restrictions;
+mod status;
 mod storage;
-pub(super) use restrictions::Restrictions;
-pub(super) use storage::{PendingTask, SkipReason};
 #[cfg(test)]
 mod storage_tests;
+
+pub(super) use clipboard::{write as write_clipboard, CopySlot};
+use form::email_key;
+pub(super) use form::Form;
+pub(super) use restrictions::Restrictions;
+pub(super) use status::{plan_result, History, Kind, OfficialRejection, Status, TokenCheck};
+pub(super) use storage::{PendingTask, SkipReason};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

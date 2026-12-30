@@ -117,6 +117,7 @@ pub(crate) fn check_transfer(path: &Path) -> R<()> {
 pub(super) struct Runtime {
     tasks: task_control::Tasks,
     restrictions: model::Restrictions,
+    copy: model::CopySlot,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +140,14 @@ enum Request {
     Reveal {
         id: String,
         field: String,
+    },
+    PrepareCopy {
+        id: String,
+        field: String,
+    },
+    FinishCopy {
+        ticket: String,
+        commit: bool,
     },
     Retire {
         id: String,
@@ -205,9 +214,14 @@ pub(super) async fn gpt_command(
     let req = serde_json::from_value::<Request>(request).map_err(|_| "账号请求参数无效")?;
     let app = Arc::clone(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        handle(&app, req, |v| {
-            let _ = window.emit_to("main", "gpt-progress", v);
-        })
+        handle(
+            &app,
+            req,
+            |v| {
+                let _ = window.emit_to("main", "gpt-progress", v);
+            },
+            |text| model::write_clipboard(&window, text),
+        )
     })
     .await
     .map_err(|_| "账号操作中断，请刷新后核对")?
@@ -219,11 +233,17 @@ pub(crate) fn test_request(s: &AppRuntimeState, data: Value) -> R<Value> {
         s,
         serde_json::from_value(data).map_err(|_| "请求无效")?,
         |_| {},
+        |_| Err("测试不写入系统剪贴板".into()),
     )?;
     serde_json::to_value(reply).map_err(|_| "无法序列化测试结果".into())
 }
 
-fn handle(s: &AppRuntimeState, req: Request, emit: impl Fn(Progress<'_>)) -> R<Reply> {
+fn handle(
+    s: &AppRuntimeState,
+    req: Request,
+    emit: impl Fn(Progress<'_>),
+    write_clipboard: impl FnOnce(&str) -> R<()>,
+) -> R<Reply> {
     if let Request::List(query) = req {
         let read_only = s.primary().is_err();
         return s.storage.with_gpt(|path| {
@@ -253,6 +273,22 @@ fn handle(s: &AppRuntimeState, req: Request, emit: impl Fn(Progress<'_>)) -> R<R
             s.gpt.restrictions.ensure_editable(&id)?;
             Database::reveal(path, &id, &field).map(Value::String)
         }),
+        Request::PrepareCopy { id, field } => s.storage.with_gpt(|path| {
+            s.gpt
+                .copy
+                .prepare(path, &s.gpt.restrictions, id, field)
+                .map(Value::String)
+        }),
+        Request::FinishCopy { ticket, commit } => {
+            s.gpt
+                .copy
+                .finish(&s.gpt.restrictions, &ticket, commit, |text| {
+                    // 两次请求之间可能开始迁移。仅复核资料位置，调用主线程前释放目录锁。
+                    s.storage.with_gpt(|_| Ok(()))?;
+                    write_clipboard(text)
+                })?;
+            Ok(Value::Null)
+        }
         Request::Retire { id, retired } => s.storage.with_gpt(|path| {
             s.gpt.restrictions.ensure_editable(&id)?;
             Database::retire(path, &id, retired)

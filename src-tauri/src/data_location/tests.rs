@@ -175,6 +175,61 @@ fn card_order_preferences_survive_migration_and_only_unseen_switches_are_forward
 
 #[test]
 #[cfg(windows)]
+fn gpt_copy_is_single_use_and_separate_from_reveal() {
+    use crate::gpt::test_request as request;
+    let f = fixture();
+    let state = sandbox_runtime(&f, f.open());
+    let a = request(
+        &state,
+        json!({"action":"save","form":{
+            "email":"copy@example.test","password":"fixture-password","mfa":"fixture-key"
+        }}),
+    )
+    .unwrap();
+    let id = &a["id"];
+    let prepare = |field: &str| {
+        request(
+            &state,
+            json!({"action":"prepareCopy","id":id,"field":field}),
+        )
+    };
+    let discard = |ticket: &Value| {
+        request(
+            &state,
+            json!({"action":"finishCopy","ticket":ticket,"commit":false}),
+        )
+    };
+    for field in ["session", "email", "token", ""] {
+        assert!(prepare(field).is_err());
+    }
+    state.singleton_conflict.store(true, Ordering::SeqCst);
+    assert!(prepare("mfa").is_err());
+    state.singleton_conflict.store(false, Ordering::SeqCst);
+    let ticket = prepare("password").unwrap();
+    state.storage.moving.store(true, Ordering::SeqCst);
+    let finish = json!({"action":"finishCopy","ticket":ticket,"commit":true});
+    assert_eq!(request(&state, finish).unwrap_err(), BUSY);
+    state.storage.moving.store(false, Ordering::SeqCst);
+    assert!(discard(&ticket).is_err());
+    for retired in [false, true] {
+        if retired {
+            request(&state, json!({"action":"retire","id":id,"retired":true})).unwrap();
+            assert!(request(&state, json!({"action":"reveal","id":id,"field":"mfa"})).is_err());
+        }
+        let first = prepare("password").unwrap();
+        let next = prepare("mfa").unwrap();
+        assert!(first.is_string() && next.is_string());
+        assert!(!first.to_string().contains("fixture"));
+        assert!(!next.to_string().contains("fixture"));
+        assert_ne!(first, next);
+        assert!(discard(&first).is_err());
+        assert_eq!(discard(&next).unwrap(), Value::Null);
+        assert!(discard(&next).is_err());
+    }
+}
+
+#[test]
+#[cfg(windows)]
 fn gpt_accounts_survive_restart_and_only_the_primary_can_write() {
     use crate::gpt::test_request as gpt;
     let f = fixture();

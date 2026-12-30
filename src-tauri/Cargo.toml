@@ -61,6 +61,7 @@ winreg = { version = "0.56", optional = true }
 windows-future = "0.3.2"
 windows = { version = "0.62.2", features = [
     "ApplicationModel_Core",
+    "ApplicationModel_DataTransfer",
     "Management_Deployment",
     "Win32_Foundation",
     "Win32_System_Com",

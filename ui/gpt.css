@@ -42,10 +42,11 @@
 #panel-gpt [aria-invalid=true] { outline: 1px solid var(--danger); }
 #panel-gpt :is(.gp-toolbar, .gp-search, .gp-switch, .gp-selection, .gp-run, #gp-actions, #gp-pager,
   .gp-secret, .gp-secret > *, .gp-state, .gp-result > span, .gp-dialog header, .gp-dialog footer,
-  .gp-dialog h2, .gp-dialog h3, .gp-slot, .gp-state-line, .gp-login-hint, .gp-profile, .gp-line) {
+  .gp-dialog h2, .gp-dialog h3, .gp-slot, .gp-profile, .gp-line) {
   display: flex; align-items: center; gap: 8px;
 }
 .gp-toolbar { flex-wrap: wrap; }
+.gp-toolbar select { width: 124px; }
 .gp-search {
   flex: 1; min-width: 160px; max-width: 340px; padding: 0 10px;
   border-radius: 8px; border: 1px solid var(--border-strong); color: var(--text-secondary);
@@ -133,6 +134,31 @@
 .gp-secret code { flex: 1; min-width: 0; letter-spacing: 1px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .gp-secret code.gp-muted { font-family: inherit; letter-spacing: 0; color: var(--text-secondary); }
 .gp-secret code.gp-shown { letter-spacing: 0; }
+#panel-gpt .gp-card .gp-icon:is([data-act=email],[data-act=copy]) {
+  position: relative; flex: 0 0 28px; height: 27px; border-radius: 7px;
+  color: #a6ccff; background: #31578f42; border: 1px solid #5c91d029;
+}
+#panel-gpt .gp-card .gp-icon:is([data-act=email],[data-act=copy]):hover:not([data-copied]) {
+  color: #e2f0ff; background: #30507d; border-color: #558bd0;
+}
+#panel-gpt .gp-card button.gp-icon[data-copied] {
+  color: #73f0c7; background: #174138; border-color: #31675a;
+}
+.gp-card [data-copied]::after {
+  content: "已复制"; position: absolute; right: calc(100% + 6px);
+  border-radius: 5px; padding: 0 5px; line-height: 18px; font-size: 11px;
+  color: #89f5cd; background: #153f37; pointer-events: none;
+}
+.gp-secret .gp-icon + [data-copied]::after { right: calc(100% + 33px); }
+.gp-mail-copy { display: flex; flex: 1 0 28px; container: mail-copy / inline-size; }
+.gp-mail [data-copied]::after { display: none; }
+@container mail-copy (min-width: 82px) {
+  .gp-mail [data-copied]::after { display: block; left: calc(100% + 6px); right: auto; }
+}
+.gp-copy-error { color: #fda4af; border-top: 1px solid var(--ct-line); padding: 6px 0; font-size: 12px; }
+@container gpt (max-width: 695px) {
+  .gp-secret .gp-icon + [data-copied]::after { display: none; }
+}
 .gp-results {
   display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); min-width: 0;
   gap: 10px 12px; align-content: start; font-size: 12px;
@@ -284,16 +310,53 @@
 .gp-form { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px 14px; }
 .gp-entry { display: flex; flex-direction: column; gap: 5px; grid-column: span 2; color: var(--text-primary); min-width: 0; }
 .gp-entry.gp-method,.gp-entry.gp-sms { grid-column: span 1; }
-.gp-entry small, .gp-state-line small, .gp-dialog p { color: var(--text-secondary); font-size: 12px; }
+.gp-entry small, .gp-dialog p { color: var(--text-secondary); font-size: 12px; }
 .gp-entry em { font-style: normal; }
-.gp-slot > svg, .gp-login-hint svg { color: var(--text-secondary); }
+.gp-slot > svg { color: var(--text-secondary); }
 #panel-gpt .gp-form .gp-slot.gp-auto { background: var(--ct-nav-active); color: var(--gp-blue); font-size: 12px; border-style: dashed; }
 #panel-gpt .gp-form .gp-slot:has(.ok) { background: var(--success-soft); color: var(--success-text); border-color: var(--success-border); }
 #gp-link { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.gp-state-line, .gp-login-hint { grid-column: 1 / -1; padding: 9px 12px; background: var(--gp-inset); border-radius: 9px; }
-.gp-state-line { border: 1px solid var(--border-subtle); }
-.gp-state-line .gp-state { background: color-mix(in srgb, currentColor 9%, transparent); padding: 2px 8px; border-radius: 5px; font-weight: 600; }
-.gp-login-hint { margin-top: 14px; font-size: 12px; color: var(--text-secondary); }
+#gp-health {
+  display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); min-height: 70px; margin-top: 17px;
+  background: #141f33; border: 1px solid #3a4d6a; border-radius: 11px;
+}
+#gp-health .gp-stat {
+  position: relative; display: grid; grid-template-columns: 34px max-content; gap: 2px 10px;
+  align-content: center; justify-content: center; align-items: center; padding: 8px 2px;
+  font-size: 12px; line-height: 1.35; color: #b4c4d9; text-align: left; --gp-sign: #80baff;
+}
+#gp-health .gp-stat + .gp-stat::before {
+  content: ""; position: absolute; left: 0; height: 33px; border-left: 1px solid #354761;
+}
+#gp-health .gp-stat:nth-child(3) { --gp-sign: #5ce8cf; }
+#gp-health .gp-stat:nth-child(4) { --gp-sign: #c4b5fd; }
+#gp-health .gp-stat i {
+  grid-row: span 2; display: grid; place-items: center; height: 34px; border-radius: 10px;
+  color: var(--gp-sign); background: color-mix(in srgb,currentColor 13%,transparent);
+}
+#gp-health .gp-stat svg { width: 18px; height: 18px; }
+.gp-stat strong { color: var(--text-primary); font-size: 15px; font-weight: 650; }
+.gp-stat.ok strong { color: #5ce8cf; }
+.gp-stat.info strong { color: #94c5ff; }
+.gp-stat.warn strong, #gp-health .gp-stat.warn i { color: var(--gp-warn); }
+.gp-stat.bad strong, #gp-health .gp-stat.bad i { color: #fda4af; }
+#gp-health button.gp-stat {
+  --gp-sign: #5ce8cf; border: 0; border-radius: 10px 0 0 10px;
+  background: linear-gradient(100deg,color-mix(in srgb,var(--gp-sign) 7%,transparent),transparent);
+}
+#gp-health button.gp-stat.warn { --gp-sign: var(--gp-warn); }
+#gp-health button.gp-stat:hover { background: color-mix(in srgb,var(--gp-sign) 10%,transparent); }
+#gp-state-tip {
+  display: none; position-area: top span-right; margin: 0 0 6px; padding: 9px 12px;
+  border-radius: 9px; border: 1px solid var(--border-strong); background: var(--ct-canvas);
+  box-shadow: var(--ct-shadow); color: var(--text-primary); font-size: 12px;
+}
+#gp-state-tip:popover-open { display: block; }
+@media (max-width: 600px) {
+  #gp-health .gp-stat { grid-template-columns: max-content; text-align: center; }
+  #gp-health .gp-stat i { display: none; }
+  .gp-stat strong { font-size: 13px; }
+}
 #gp-error { margin-top: 10px; }
 .gp-summary, .gp-review { background: var(--gp-inset); border-radius: 10px; padding: 12px; }
 .gp-summary { margin-bottom: 15px; overflow-wrap: anywhere; }

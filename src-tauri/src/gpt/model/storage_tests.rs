@@ -23,6 +23,96 @@ fn seed(path: &Path, count: usize) {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn copy_only_the_selected_saved_value_in_each_status() {
+    use super::{CopySlot, Kind, OfficialRejection, Restrictions, Session};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite3");
+    let saved = save(
+        &path,
+        json!({
+            "email":"copy@example.test", "password":" 样例🔑 ", "mfa":" sample-key "
+        }),
+    )
+    .unwrap();
+    let id = saved["id"].as_str().unwrap();
+    let slot = CopySlot::default();
+    let restrictions = Restrictions::default();
+    for status in ["pending", "available", "retired", "officialDisabled"] {
+        Database::change(&path, Some(id), |db| {
+            let a = db.get(id)?;
+            match status {
+                "available" => {
+                    let mut s = Session::default();
+                    s.access.push_str("sample");
+                    s.chat_cookie.push_str("local");
+                    a.authorize(&s)?;
+                    a.checked(Kind::Login, Ok(true), a.revision);
+                }
+                "retired" => a.set_retired(true)?,
+                "officialDisabled" => a.reject_official(OfficialRejection::Deleted, 73),
+                _ => {}
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = page(&path, json!({}));
+        assert_eq!(before["accounts"][0]["status"], status);
+        for (field, expected) in [("password", " 样例🔑 "), ("mfa", "sample-key")] {
+            let ticket = slot
+                .prepare(&path, &restrictions, id.into(), field.into())
+                .unwrap();
+            let mut copied = None;
+            slot.finish(&restrictions, &ticket, true, |text| {
+                copied = Some(text.to_owned());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(copied.as_deref(), Some(expected));
+            assert!(slot
+                .finish(&restrictions, &ticket, true, |_| panic!("重复写入"))
+                .is_err());
+            if matches!(status, "retired" | "officialDisabled") {
+                assert!(Database::reveal(&path, id, field).is_err());
+            }
+        }
+        assert_eq!(page(&path, json!({})), before);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn missing_damaged_cancelled_or_isolated_copy_never_writes() {
+    use super::{CopySlot, Restrictions};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite3");
+    let saved = save(
+        &path,
+        json!({"email":"local@example.test","password":"test"}),
+    )
+    .unwrap();
+    let id = saved["id"].as_str().unwrap();
+    let slot = CopySlot::default();
+    let restrictions = Restrictions::default();
+    let prepare = |field: &str| slot.prepare(&path, &restrictions, id.into(), field.into());
+    let finish =
+        |ticket: &str, commit| slot.finish(&restrictions, ticket, commit, |_| panic!("意外写入"));
+    assert!(prepare("mfa").is_err());
+    let ticket = prepare("password").unwrap();
+    finish(&ticket, false).unwrap();
+    assert!(finish(&ticket, true).is_err());
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE accounts SET mfa='AAAA'", [])
+        .unwrap();
+    assert!(finish(&prepare("mfa").unwrap(), true).is_err());
+    let ticket = prepare("password").unwrap();
+    restrictions.isolate(id);
+    assert!(finish(&ticket, true).is_err());
+    assert!(prepare("password").is_err());
+}
+
 #[test]
 fn official_login_rejection_preserves_secrets_and_checked_values() {
     use super::{Kind, OfficialRejection};
@@ -379,7 +469,7 @@ fn local_actions_project_only_the_requested_secret_and_keep_presence_flags() {
         .to_owned();
     let db = Connection::open(&path).unwrap();
     for field in ["", "password", "mfa"] {
-        let (a, has_password, has_mfa) = Database::local_action(&db, &id, field).unwrap();
+        let (a, has_password, has_mfa) = Database::local_action(&db, &id, field, false).unwrap();
         assert!(has_password && has_mfa);
         assert_eq!(!a.password.is_empty(), field == "password");
         assert_eq!(!a.mfa.is_empty(), field == "mfa");

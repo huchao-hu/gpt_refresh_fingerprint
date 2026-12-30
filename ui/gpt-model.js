@@ -32,6 +32,12 @@
   }
   const loginOnly = a => a?.status === "retired" || a?.status === "officialDisabled";
   const selectable = a => !!a && !a.damaged && !loginOnly(a);
+  // 复制本地资料与账号是否允许检查、编辑无关。隔离和隐私保护始终优先。
+  function canCopy(a, field, state) {
+    if (!a || a.damaged || state.privacy) return false;
+    if (field === "email") return !!a.email;
+    return !state.readOnly && (field === "password" ? !!a.hasPassword : field === "mfa" && !!a.hasMfa);
+  }
   const official = row => row?.reason === "officialDisabled" || row?.reason === "officialUnsaved";
   const blocked = row => official(row) || ["retired","isolated","invalidSession","invalidSessionUnsaved"].includes(row?.reason);
   function officialLabel(code) {
@@ -115,18 +121,23 @@
     const cancelled = !(pending && report.error) && (!!counts.cancelled || (pending > 0 && !!report.cancelled));
     return {counts, pending, cancelled};
   }
-  function latest(a, kind, stage) {
+  // 表单已有列名，短文案与卡片使用同一套结果判断。
+  function latest(a, kind, stage, compact = false) {
     const h = a[kind], token = kind === "token";
-    if (stage === kind) return { text: token ? "Token 检查中" : "试用查询中", tone: "info" };
-    if (!token && h.restricted) return { text: "试用查询受限", tone: "warn" };
-    if (token && !a.hasSession && !h.error && h.value !== false) return { text: "待登录", tone: "warn" };
-    if (h.error) return { text: (token ? "Token 检查" : "试用查询") + (h.cancelled ? "已取消" : "失败"), tone: "warn" };
+    const prefix = compact ? "" : token ? "Token " : "试用";
+    const action = token ? "检查" : "查询";
+    if (stage === kind) return { text: prefix+action+"中", tone: "info" };
+    if (!token && h.restricted) return { text: prefix+"查询受限", tone: "warn" };
+    if (token && !a.hasSession && !h.error && h.value !== false)
+      return { text: compact ? "未检查" : "待登录", tone: compact ? "" : "warn" };
+    if (h.error) return { text: prefix+action+(h.cancelled ? "已取消" : "失败"), tone: "warn" };
     if (token && h.value === true && a.expiresAt && a.expiresAt * 1000 <= Date.now())
-      return a.renewable ? { text: "Token 待续期", tone: "warn" } : { text: "Token 已到期", tone: "bad" };
-    if (!h.checkedAt) return { text: token ? (a.hasSession ? "Token 未检查" : "待登录") : "试用未查", tone: token ? "warn" : "" };
+      return a.renewable ? { text: prefix+"待续期", tone: "warn" } : { text: prefix+"已到期", tone: "bad" };
+    if (!h.checkedAt) return { text: compact ? "未"+action : token ? "Token 未检查" : "试用未查", tone: token && !compact ? "warn" : "" };
     const text = result(kind, h.value);
-    if (!text) return { text: token ? "Token 未确认" : "试用资格未确认", tone: "warn" };
-    return { text, tone: h.value ? "ok" : token ? "bad" : "" };
+    if (!text) return { text: compact ? "未确认" : token ? "Token 未确认" : "试用资格未确认", tone: "warn" };
+    const short = token ? (h.value ? "有效" : "失效") : (h.value ? "有资格" : "无资格");
+    return { text: compact ? short : text, tone: h.value ? "ok" : token ? "bad" : "" };
   }
   function validProxy(s) {
     if (!s) return true;
@@ -194,6 +205,6 @@
       plans.missing && "套餐未获取 "+plans.missing].filter(Boolean).join("　");
   }
   window.GptModel = Object.freeze({ key, labels, associations, picked, reportPage, selectable, loginOnly, official,
-    officialLabel, blocked, canCheck, checkResult, lastIssue, validStamp,
+    officialLabel, blocked, canCheck, canCopy, checkResult, lastIssue, validStamp,
     resultContext, previousFailure, reportState, latest, result, validProxy, reportData, finishReport, compactReport, addResult, planSummary });
 })();

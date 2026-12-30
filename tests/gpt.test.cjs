@@ -28,7 +28,32 @@ function assertBadge(html, tier, name = tier) {
   assert.doesNotMatch(meta,/上次|data-plan-key|gp-state/);
 }
 
-test("官方禁用保留具体原因和发生时间，凭据锁定且只允许重新登录", () => {
+test("四种账号状态均可单独复制已保存的资料，复制与查看、勾选权限分离", () => {
+  for (const status of ["pending","available","retired","officialDisabled"]) {
+    const a = account({status});
+    const html = view.card(a,state());
+    assert.match(html,/data-act="email"[^>]*aria-label="复制邮箱"/);
+    assert.equal((html.match(/data-act="copy"/g) || []).length,2,status);
+    for (const label of ["登录密码","2FA 密钥"]) assert.ok(html.includes('aria-label="复制'+label+'"'));
+    const locked = ["retired","officialDisabled"].includes(status);
+    assert.equal(html.includes('data-act="reveal"'),!locked);
+    assert.equal(html.includes("data-pick="),!locked);
+    assert.doesNotMatch(view.card(a,state({privacy:true})),/data-act="(?:reveal|copy|email)"/);
+    const readOnly = view.card(a,state({readOnly:true}));
+    assert.match(readOnly,/data-act="email"/);
+    assert.doesNotMatch(readOnly,/data-act="(?:reveal|copy)"/);
+    for (const [key,label] of [["hasMfa","2FA 密钥"],["hasPassword","登录密码"]]) {
+      const missing = view.card({...a,[key]:false},state());
+      assert.equal((missing.match(/data-act="copy"/g) || []).length,1);
+      assert.ok(!missing.includes('aria-label="复制'+label+'"'));
+      assert.match(missing,/未设置/);
+      assert.equal(missing.includes("补填"),!locked);
+    }
+  }
+  assert.doesNotMatch(view.card(account({damaged:true}),state()),/data-act="(?:copy|email|reveal)"/);
+});
+
+test("官方禁用保留具体原因和发生时间，复制不会开放查看或检查权限", () => {
   assert.equal(model.labels.officialDisabled,"官方禁用");
   assert.equal(model.labels.retired,"已停用");
   for (const [officialReason,reason] of [["account_deleted","官方已删除账号"],["account_deactivated","官方已禁用账号"]]) {
@@ -43,7 +68,7 @@ test("官方禁用保留具体原因和发生时间，凭据锁定且只允许�
       assert.ok(html.indexOf("登录失败") > html.indexOf(reason));
       for (const stamp of [60,120,600,900]) assert.ok(html.includes(view.time(stamp)));
       assertBadge(html,"PLUS");
-      assert.doesNotMatch(html,/undefined|已手动停用|data-pick|data-act="(?:details|edit|reveal|copy|email|retire)"/);
+      assert.doesNotMatch(html,/undefined|已手动停用|data-pick|data-act="(?:details|edit|reveal|retire)"/);
       if (privacy) assert.doesNotMatch(html,/PRIVATE|工作账号|A@example/);
       assert.match(html,/data-act="login"[^>]*>.*重新登录/);
       for (const kind of ["token","trial"]) {
@@ -390,7 +415,7 @@ test("卡片套餐始终只显示名称，详情另列确认时间", () => {
   assertBadge(view.card(account({planError:"未能读取"}),state()),"","未获取");
 });
 
-test("停用时可看账号摘要，操作只有重新登录，授权与手动停用提示分开", () => {
+test("停用时可以单项复制和重新登录，授权与手动停用提示分开", () => {
   const a=account({status:"retired",hasSession:true,renewable:true,
     token:{value:true,checkedAt:123},trial:{value:false,checkedAt:456}});
   for (const plan of ["FREE","PLUS","PRO 100","ENTERPRISE"]) {
@@ -400,8 +425,8 @@ test("停用时可看账号摘要，操作只有重新登录，授权与手动�
     assert.match(html,/上次 Token 有效/);
     assert.match(html,/上次 无试用资格/);
     assert.match(html,/工作账号/);
-    assert.doesNotMatch(html,/data-pick|data-act="(?:details|edit|reveal|copy|email|retire)"/);
-    assert.deepEqual([...html.matchAll(/<button[^>]*data-act="(\w+)"[^>]*>/g)].filter(([tag])=>!tag.includes("disabled")).map(m=>m[1]),["login"]);
+    assert.doesNotMatch(html,/data-pick|data-act="(?:details|edit|reveal|retire)"/);
+    assert.deepEqual([...html.matchAll(/<button[^>]*data-act="(\w+)"[^>]*>/g)].filter(([tag])=>!tag.includes("disabled")).map(m=>m[1]),["email","copy","copy","login"]);
     for (const kind of ["token","trial"]) {
       assert.equal(model.canCheck(a,kind),false);
       assert.ok(html.includes(`data-act="${kind}" disabled`));
