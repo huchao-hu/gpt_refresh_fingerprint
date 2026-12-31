@@ -133,7 +133,7 @@ fn email_key(email: &str) -> Option<Cow<'_, str>> {
     })
 }
 
-fn expiry_seconds(value: &str) -> Option<i64> {
+pub fn expiry_seconds(value: &str) -> Option<i64> {
     if let Ok(n) = value.trim().parse::<i64>() {
         return Some(if n >= 1_000_000_000_000 { n / 1000 } else { n });
     }

@@ -188,7 +188,7 @@ pub(crate) fn storage_preferences(state: State<'_, Arc<AppRuntimeState>>, values
         return Err("尚未切换数据位置".into());
     }
     check_values(&values)?;
-    let _settings = s.settings_lock.lock().map_err(|_| BUSY)?;
+    let _settings = s.settings_lock.write().map_err(|_| BUSY)?;
     store(&s.paths.settings.join(PREFS), &values)
 }
 #[tauri::command]
@@ -215,7 +215,7 @@ pub(crate) fn storage_image_write(
     };
     let s = &state.storage;
     if s.root.is_some() {
-        let _settings = s.settings_lock.lock().map_err(|_| BUSY)?;
+        let _settings = s.settings_lock.write().map_err(|_| BUSY)?;
         atomic(&image(&s.paths.settings, id)?, bytes)
     } else {
         let mut session = s.session();
@@ -250,7 +250,7 @@ pub(crate) fn storage_background_save(
         return Err("尚未切换数据位置".into());
     }
     let d = &s.paths.settings;
-    let _settings = s.settings_lock.lock().map_err(|_| BUSY)?;
+    let _settings = s.settings_lock.write().map_err(|_| BUSY)?;
     validate_images(d, &metadata)?;
     let old = get(d, BACKGROUND, Value::Null)?;
     let now = skins(&metadata)?;

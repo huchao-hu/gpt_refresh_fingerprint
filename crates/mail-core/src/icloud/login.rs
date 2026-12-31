@@ -1,7 +1,7 @@
 #[cfg(all(test, windows))]
 use super::owner;
 use super::{
-    protocol::{self, Flow, Session, Transport},
+    protocol::{self, Flow, Session, Transport, Validation},
     Owner, CHANGED,
 };
 use crate::{id, now, vault, Mailbox, Result};
@@ -26,6 +26,8 @@ pub(crate) enum Login {
         password: String,
         #[serde(default)]
         china: bool,
+        #[serde(default)]
+        keep_signed_in: bool,
     },
     Verify {
         challenge_id: String,
@@ -40,9 +42,16 @@ pub(crate) enum Outcome {
 pub(super) enum SessionUpdate<'a> {
     Verified(&'a Session),
     Retry,
-    Reauth,
+    Reauth(CheckSource, &'static str),
 }
 use SessionUpdate::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum CheckSource {
+    Renewal,
+    Pull,
+    Creation,
+}
 
 pub(crate) struct Pending {
     account: String,
@@ -71,8 +80,11 @@ impl Mailbox {
         if slot.latest != key {
             return Err(CANCELLED.into());
         }
-        let next = json!({"status":"OTP_REQUIRED","challengeId":pending.challenge,
+        let mut next = json!({"status":"OTP_REQUIRED","challengeId":pending.challenge,
             "retry":pending.attempts>0,"seconds":300u64.saturating_sub(pending.created.elapsed().as_secs())});
+        if pending.session.sms_verification() {
+            next["verificationMethod"] = json!("sms");
+        }
         slot.pending = Some(pending);
         Ok(next)
     }
@@ -102,8 +114,15 @@ impl Mailbox {
             session: Session::default(),
         };
         match login {
-            Login::SignIn { password, china } => {
+            Login::SignIn {
+                password,
+                china,
+                keep_signed_in,
+            } => {
                 flow.session.china = china;
+                if keep_signed_in {
+                    flow.session.start_web_login();
+                }
                 let password = Zeroizing::new(password);
                 if password.is_empty()
                     || password.len() > 1024
@@ -146,14 +165,14 @@ impl Mailbox {
                     slot.pending.take().ok_or(EXPIRED)?
                 };
                 flow.session = pending.session;
-                if !flow.verify(&code)? {
+                if !flow.verify(&code, &target.login)? {
                     pending.session = flow.session;
                     pending.attempts += 1;
                     return self.remember_challenge(key, pending);
                 }
             }
         }
-        if !flow.session_valid()? {
+        if !matches!(flow.validate()?, Validation::Valid) {
             return Err("Apple 账户未能建立有效会话，请重新登录".into());
         }
         flow.session.login_at = now();
@@ -179,7 +198,9 @@ impl Mailbox {
         transport: &dyn Transport,
     ) -> Result<Outcome> {
         let reauth = || Ok(Outcome::Prompt(json!({"status":"REAUTH"})));
-        let Some(mut flow) = self.verified_cloud_flow(target, stopped, transport)? else {
+        let Some(mut flow) =
+            self.verified_cloud_flow(target, stopped, transport, CheckSource::Pull)?
+        else {
             return reauth();
         };
         let result = flow.list(|| {
@@ -193,7 +214,7 @@ impl Mailbox {
                 self.save_rotated_cloud_session(target, &mut flow)?;
                 return Ok(Outcome::List(data));
             }
-            Ok(None) => match self.check_cloud_session(target, &mut flow) {
+            Ok(None) => match self.check_cloud_session(target, &mut flow, CheckSource::Pull) {
                 Ok(false) => return reauth(),
                 Ok(true) => "Apple 未允许读取清单，请稍后重试".into(),
                 Err(error) => error,
@@ -212,6 +233,7 @@ impl Mailbox {
         target: &Owner,
         stopped: &'a dyn Fn() -> bool,
         transport: &'a dyn Transport,
+        source: CheckSource,
     ) -> Result<Option<Flow<'a>>> {
         // 等待同一账户已发出的验证写入轮换凭据，期间不持有数据库锁。网络请求上限为 18 秒。
         {
@@ -230,7 +252,7 @@ impl Mailbox {
             return Err(CANCELLED.into());
         }
         let Some(session) = self.load_cloud_session(target, stopped)? else {
-            self.save_cloud_session(target, Reauth, stopped)?;
+            self.save_cloud_session(target, Reauth(source, "MISSING"), stopped)?;
             return Ok(None);
         };
         let mut flow = Flow {
@@ -238,7 +260,9 @@ impl Mailbox {
             stopped,
             session,
         };
-        Ok(self.check_cloud_session(target, &mut flow)?.then_some(flow))
+        Ok(self
+            .check_cloud_session(target, &mut flow, source)?
+            .then_some(flow))
     }
 
     /// 保留最近成功响应轮换的凭据。后续复核超时或限流时，重启仍能使用这组凭据。
@@ -260,16 +284,21 @@ impl Mailbox {
     }
 
     /// 业务接口的 401 只能触发一次令牌复核，不重试业务请求。手动登录独立验证新凭据。
-    pub(super) fn check_cloud_session(&self, target: &Owner, flow: &mut Flow<'_>) -> Result<bool> {
+    pub(super) fn check_cloud_session(
+        &self,
+        target: &Owner,
+        flow: &mut Flow<'_>,
+        source: CheckSource,
+    ) -> Result<bool> {
         self.save_rotated_cloud_session(target, flow)?;
-        let result = flow.session_valid();
+        let result = flow.validate();
         let update = match result {
-            Ok(true) => Verified(&flow.session),
-            Ok(false) => Reauth,
+            Ok(Validation::Valid) => Verified(&flow.session),
+            Ok(Validation::Reauth(reason)) => Reauth(source, reason),
             Err(_) => Retry,
         };
         self.save_cloud_session(target, update, flow.stopped)?;
-        result
+        result.map(|check| matches!(check, Validation::Valid))
     }
 
     pub(super) fn load_cloud_session(
@@ -371,12 +400,18 @@ impl Mailbox {
                 )?;
                 (next, (!pending && changed > 0).then_some("READY"))
             }
-            Reauth => {
+            Reauth(source, reason) => {
+                // 配合 updated_at 和 verified_at 定位停止续期的原因，不写入授权内容或响应正文。
+                let trigger = match source {
+                    CheckSource::Renewal => "RENEW",
+                    CheckSource::Pull => "PULL",
+                    CheckSource::Creation => "CREATE",
+                };
                 let changed = tx.execute(
-                    "UPDATE mail_auth SET protected_value=X'',status='REAUTH',error_code='',
+                    "UPDATE mail_auth SET protected_value=X'',status='REAUTH',error_code=?3,
                         updated_at=?2,icloud_login_at=0,icloud_renew_at=0
                      WHERE account_id=?1 AND channel='SERVICE' AND status='READY'",
-                    params![account, t],
+                    params![account, t, format!("ICLOUD_{trigger}_{reason}")],
                 )?;
                 (0, (changed > 0).then_some("REAUTH"))
             }
@@ -396,6 +431,9 @@ impl Mailbox {
         Ok(())
     }
 }
+
+#[cfg(all(test, windows))]
+mod web_tests;
 
 #[cfg(all(test, windows))]
 mod tests {
@@ -437,7 +475,16 @@ mod tests {
             ));
             assert_eq!(r.url().scheme(), "https");
             if let Some(bytes) = r.body().and_then(|b| b.as_bytes()) {
-                assert!(!String::from_utf8_lossy(bytes).contains("test-login-password"))
+                assert!(!String::from_utf8_lossy(bytes).contains("test-login-password"));
+                assert!(!String::from_utf8_lossy(bytes).contains("extended_login"));
+                if matches!(path, "/federate" | "/signin/complete") {
+                    assert_eq!(r.url().query(), Some("isRememberMeEnabled=true"));
+                    assert_eq!(
+                        serde_json::from_slice::<Value>(bytes).unwrap()["rememberMe"],
+                        true
+                    );
+                    assert_eq!(r.headers()["x-apple-domain-id"], "11");
+                }
             }
             let mut headers = HeaderMap::new();
             let data = match path {
@@ -488,6 +535,7 @@ mod tests {
         Login::SignIn {
             password: "test-login-password".into(),
             china: true,
+            keep_signed_in: false,
         }
     }
     #[test]
@@ -799,7 +847,7 @@ mod tests {
         };
         assert_eq!(issue["status"], "LIST_ERROR");
         assert!(m
-            .verified_cloud_flow(&target, &|| false, &mock)
+            .verified_cloud_flow(&target, &|| false, &mock, CheckSource::Pull)
             .unwrap()
             .is_some());
         assert_eq!(mock.0.get(), 8);

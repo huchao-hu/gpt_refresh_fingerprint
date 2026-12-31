@@ -6,7 +6,9 @@ window.createGptDialogs = function (core, page, run) {
   const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
   let dialog, draft, editorTimer, emailTimer, saving = false;
-  const sessions = window.createGptSessions(core,page,{show,get draft() { return draft; }});
+  const modal = {show, get draft() { return draft; }};
+  const sessions = window.createGptSessions(core,page,modal);
+  const subscriptions = window.createGptSubscriptions(core,modal);
   function mount() {
     dialog = $(".gp-dialog");
     dialog.addEventListener("cancel", e => {
@@ -16,6 +18,7 @@ window.createGptDialogs = function (core, page, run) {
   }
   function unmount() {
     dismiss(true);
+    subscriptions.close();
     dialog = null;
   }
   function hideEditorSecrets() {
@@ -39,6 +42,7 @@ window.createGptDialogs = function (core, page, run) {
     const a = draft?.id && find(draft.id);
     if (!dialog?.open) return;
     if (draft?.type === "sessions") { sessions.sync(); return; }
+    if (draft?.type === "settings") return;
     if (draft?.type === "connect" && draft.batch) {
       if (draft.ids.some(id => !state.selected.has(id))) dismiss(true);
       return;
@@ -61,19 +65,24 @@ window.createGptDialogs = function (core, page, run) {
   }
   function dismiss(force = false) {
     clearTimeout(emailTimer);
-    if (saving && !force) return;
+    if ((saving || draft?.saving) && !force) return;
     const previous = draft;
     draft = null;
     if (dialog?.open) dialog.close();
     dialog?.replaceChildren();
     clearTimeout(editorTimer);
     if (previous?.type === "sessions") sessions.closed(previous,force);
+    if (previous?.type === "settings") {
+      subscriptions.closeSettings();
+      if (state.active) $(".gs-gear")?.focus();
+    }
   }
   function show(type, title, body, footer, data = {}) {
     dismiss(); conceal();
     draft = { type, ...data };
     dialog.dataset.type = type;
-    const heading = type === "sessions" ? window.GptSessionView.header(draft) :
+    const heading = type === "settings" ? window.GptSubscriptionView.header() :
+      type === "sessions" ? window.GptSessionView.header(draft) :
       `<h2 id="gp-heading">${icon(type === "edit" ? "person" : "user")}${title}</h2>${tool("close","关闭","close")}`;
     dialog.innerHTML = `<form autocomplete="off" novalidate>
       <header>${heading}</header>
@@ -119,7 +128,7 @@ window.createGptDialogs = function (core, page, run) {
     return !!key && (!duplicate || state.privacy);
   }
   const planText = a => a?.plan ? plan(a) + time(a.planAt) + " 确认" :
-    icon("refresh") + (a?.planError ? "未获取，下次校验时重试" : "检查 Token 时自动获取");
+    icon("refresh") + (a?.planError ? "未获取，可校验 Token 或刷新订阅" : "校验 Token 或刷新订阅时获取");
   function secretField(field,has,login = false) {
     return `<div class="gp-entry">
       <label for="gp-${field}">${fields[field]} <small>${has ? "已设置" : login ? "登录前补填" : "可后补"}</small></label>
@@ -295,13 +304,14 @@ window.createGptDialogs = function (core, page, run) {
   }
   function onSubmit(form) {
     if (!draft || saving) return;
+    if (draft.type === "settings") return subscriptions.submit(draft,form);
     if (draft.type === "edit") return saveForm(form);
     if (draft.type === "connect") return submitConnection(form);
   }
   return {
     get draft() { return draft; },
     get open() { return !!dialog?.open; },
-    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit, sessions,
+    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit, sessions, subscriptions,
     sync:syncDialog, mask:hideEditorSecrets,
   };
 };

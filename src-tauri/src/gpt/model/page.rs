@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-const PAGE_SIZE: usize = 20;
+pub(super) const PAGE_SIZE: usize = 20;
 
 // 仅保存最近一次多页搜索的摘要和命中数。翻页始终重新读取当前页的账号。
 #[derive(Default)]
@@ -20,7 +20,11 @@ impl SearchCount {
         filter: Option<&str>,
         count: impl FnOnce() -> rusqlite::Result<usize>,
     ) -> rusqlite::Result<usize> {
-        let Some(key) = search_key(conn, word, filter) else {
+        let Some(key) = super::count_key(
+            conn,
+            super::CountScope::Search,
+            &[filter.unwrap_or_default(), word],
+        ) else {
             return count();
         };
         let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -31,43 +35,6 @@ impl SearchCount {
         *last = Some((key, n));
         Ok(n)
     }
-}
-
-// 仅在读取 account_counts 建立事务快照后调用。短连接之间不能比较 PRAGMA data_version。
-// Windows 下本库使用 DELETE 日志，读锁保护主文件的变更计数；无法核实就正常统计。
-#[cfg(windows)]
-fn search_key(conn: &Connection, word: &str, filter: Option<&str>) -> Option<[u8; 32]> {
-    use sha2::{Digest, Sha256};
-    use std::{io::Read, os::windows::fs::MetadataExt};
-    let path = conn.path()?;
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0; 100];
-    file.read_exact(&mut header).ok()?;
-    // 排除 WAL、未提交到主库的版本和没有有效变更计数的文件头。
-    if header[18..20] != [1, 1] || header[24..28] != header[92..96] || header[24..28] == [0; 4] {
-        return None;
-    }
-    let meta = file.metadata().ok()?;
-    Some(
-        Sha256::new()
-            .chain_update(header)
-            .chain_update(meta.creation_time().to_le_bytes())
-            .chain_update(meta.last_write_time().to_le_bytes())
-            .chain_update(meta.file_size().to_le_bytes())
-            .chain_update(path)
-            .chain_update([0])
-            .chain_update(filter.unwrap_or_default())
-            .chain_update([0])
-            .chain_update(word)
-            .finalize()
-            .into(),
-    )
-}
-
-// POSIX 上关闭另一个文件描述符可能解除本进程的 SQLite 锁。
-#[cfg(not(windows))]
-fn search_key(_: &Connection, _: &str, _: Option<&str>) -> Option<[u8; 32]> {
-    None
 }
 
 // 仅异常时按编号核对受影响的行。所有修正与分页在同一只读快照中完成。
@@ -378,14 +345,16 @@ impl Database {
 
     pub(in crate::gpt::model) fn page_in_scope(
         path: &Path,
-        request: PageQuery,
+        mut request: PageQuery,
         read_only: bool,
         mut pending: Option<&mut Changes>,
         search: Option<&SearchCount>,
     ) -> R<AccountList> {
         let mut result = AccountList {
+            timing: request.timing.take(),
             logout_count: 0,
             read_only,
+            subscriptions: None,
             accounts: Vec::new(),
             total: 0,
             matched: 0,
@@ -405,6 +374,15 @@ impl Database {
         result
             .load(&txn, request, pending, search)
             .map_err(sql_error)?;
+        if let Some(t) = &mut result.timing {
+            t.query = t.lap();
+        }
+        // 附属表不可用时只暂停订阅，不能让账号列表、登录和本地资料同时失效。
+        result.subscriptions = super::subscriptions::page(&txn, &result.accounts)
+            .unwrap_or_else(|error| Some(super::subscriptions::Page::unavailable(&error)));
+        if let Some(t) = &mut result.timing {
+            t.subscriptions = t.lap();
+        }
         Ok(result)
     }
 }

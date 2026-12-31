@@ -463,12 +463,12 @@
 #panel-mail .picked-count { color: #a8d6ff; font-size: 13px; font-variant-numeric: tabular-nums; }
 #panel-mail .btn.remove:enabled:hover { background: #622b3e; color: #ffd0d9; border-color: #cb5770; }
 #panel-mail .btn.remove:disabled { color: #a5b5cb; border-color: var(--ct-border); background: transparent; opacity: .7; }
-#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review) .check input {
+#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review,.cloud-password) .check input {
   appearance: none; background: #122036; border: 1px solid #758ca8; flex: none; width: 15px; height: 15px;
   border-radius: 4px; display: grid; place-items: center;
 }
-#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review) .check input:is(:checked,:indeterminate) { border-color: #529aff; background: #347ce5; }
-#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review) .check input:checked::after {
+#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review,.cloud-password) .check input:is(:checked,:indeterminate) { border-color: #529aff; background: #347ce5; }
+#panel-mail :is(.mail-selection,.mail-envelope,.alias-selection,.alias-entry,.find-row,.cloud-review,.cloud-password) .check input:checked::after {
   content: ""; width: 8px; height: 4px; border-left: 2px solid #fff; border-bottom: 2px solid #fff; transform: translateY(-1px) rotate(-45deg);
 }
 #panel-mail :is(.mail-selection,.alias-selection) .check input:indeterminate::after { content: ""; height: 2px; width: 8px; background: #fff; border: 0; transform: none; }
@@ -526,6 +526,14 @@
 #panel-mail .cloud-regions label small { display: block; color: #a6b8d3; font-size: 12px; }
 #panel-mail .cloud-regions label:has(input:checked) { border-color: #5496ee; background: #1d3453; }
 #panel-mail .cloud-regions label:hover { border-color: #629fee; }
+#panel-mail .cloud-password .check { margin-top: 9px; min-height: 27px; gap: 2px 9px; flex-wrap: wrap; font-size: 13px; color: #deebfa; }
+#panel-mail .cloud-password .check input { margin: 0; width: 16px; height: 16px; border-color: #829bb7; }
+#panel-mail .cloud-password .check:hover input { border-color: #81beff; }
+#panel-mail .cloud-password .check input:checked + span { color: #99ccff; }
+#panel-mail .cloud-password .check small { margin-left: 3px; font-size: 12px; line-height: 1.55; color: #a6b8d3; white-space: normal; }
+@media (pointer: coarse) {
+  #panel-mail .cloud-password .check { min-height: 44px; }
+}
 #panel-mail .cloud-status { text-align: center; display: grid; justify-items: center; gap: 7px; padding: 8px 0; }
 #panel-mail .cloud-status h3 { font-size: 16px; color: var(--text-primary); }
 #panel-mail #mailAppleCode { font-size: 20px; text-align: center; letter-spacing: .65em; text-indent: .65em; font-variant-numeric: tabular-nums; height: 46px; }
@@ -564,6 +572,7 @@
   #panel-mail .cloud-steps { gap: 5px; }
   #panel-mail .cloud-steps span { gap: 4px; }
   #panel-mail .cloud-regions label { padding: 9px 6px; gap: 6px; }
+  #panel-mail .cloud-password .check small { flex-basis: 100%; margin-left: 25px; }
   #panel-mail .cloud-filter button { padding: 6px; }
   #panel-mail .cloud-review .dialog-foot .grow, #panel-mail .mail-selection .txtlink { display: none; }
   #panel-mail .mail-selection .btn.compact { padding-inline: 7px; }

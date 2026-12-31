@@ -2835,7 +2835,10 @@
   }
   function cloudLogin(m) {
     if (!canLogin(m) || !enabled(m) || !writable()) return;
-    const cn = m.region === "CN" || m.region === "CHINA";
+    // 仅从同一账户的验证码页返回时恢复本次选择，关闭弹窗后不再沿用。
+    const previous = ui.modal;
+    const options = previous?.kind === "cloudVerify" && previous.account.id === m.id ? previous.loginOptions : null;
+    const cn = options?.china ?? (m.region === "CN" || m.region === "CHINA");
     const region = (value, title, host, checked) =>
       `<label><input type="radio" name="cloudRegion" id="mailCloud${value}" ${checked ? "checked" : ""}>
         <span>${title}<small>${host}</small></span></label>`;
@@ -2843,15 +2846,20 @@
       m.serviceStatus === "REAUTH" ? "重新登录 iCloud" : "登录 iCloud", "cloud",
       cloudTarget(m) +
       `<div>账户地区<div class="cloud-regions">${region("Global","国际","icloud.com",!cn)}${region("China","中国大陆","icloud.com.cn",cn)}</div></div>` +
+      '<div class="cloud-password">' +
       field("Apple 账户密码", "mailApplePassword", "", 'type="password" maxlength="1024" placeholder="请输入 Apple 账户密码"') +
+      check('<span id="mailCloudKeepLabel">保持登录状态</span><small id="mailCloudKeepHelp">减少重复登录，仍可能需要验证。</small>',
+        "mailCloudKeepSignedIn", options?.keepSignedIn, 'aria-labelledby="mailCloudKeepLabel" aria-describedby="mailCloudKeepHelp"') +
+      '</div>' +
       note("登录只在本机加密保存会话，不保存密码。需要更新地址时，请单独点击「拉取隐私邮箱」。"),
       cancel + btn("登录", "loginIcloud", "shield", "primary"), "medium pull-cloud");
   }
   function cloudVerify(modal, result) {
     modal.kind = "cloudVerify";
     modal.challenge = result.challengeId;
+    const label = result.verificationMethod === "sms" ? "短信中的六位验证码" : "受信任设备上的六位验证码";
     present(modal, "iCloud 双重认证", "shield", cloudTarget(modal.account) +
-      field("受信任设备上的六位验证码", "mailAppleCode", "", 'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"') +
+      field(label, "mailAppleCode", "", 'inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="000000"') +
       note(result.retry ? "验证码无效，请核对后重新输入。" : "验证成功后回到当前邮箱页。密码和验证码不会保存在本机。",
         result.retry ? "warn" : ""),
       btn("上一步", "cloudLogin:" + modal.account.id, "back", "ghost") + btn("验证并登录", "loginIcloud", "ok", "primary"),
@@ -2865,7 +2873,11 @@
       const password = $("mailApplePassword").value;
       if (!password) throw Error("请填写 Apple 账户密码");
       $("mailApplePassword").value = "";
-      login = { mode: "signIn", password, china: $("mailCloudChina").checked };
+      const china = $("mailCloudChina").checked;
+      const keepSignedIn = $("mailCloudKeepSignedIn").checked;
+      modal.loginOptions = { china, keepSignedIn };
+      login = { mode: "signIn", password, china };
+      if (keepSignedIn) login.keepSignedIn = true;
     } else if (modal.kind === "cloudVerify") {
       const code = $("mailAppleCode").value.trim();
       if (!/^\d{6}$/.test(code)) throw Error("请输入六位验证码");

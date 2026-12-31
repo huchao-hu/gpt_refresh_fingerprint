@@ -24,6 +24,8 @@ pub(in crate::gpt) enum SkipReason {
 pub(in crate::gpt) struct PendingTask {
     account: Account,
     kind: Kind,
+    // 仅用于提交时识别在途订阅更新，不作为本次 Token 校验的结果。
+    prior_subscription: Option<(String, u64)>,
 }
 
 pub(in crate::gpt) struct Prepared<T> {
@@ -38,7 +40,7 @@ const CHECK: &str = "SELECT state,has_session,token_value,renewable,expires_at,
     plan,plan_source,plan_error FROM accounts WHERE id=?1";
 const TASK: &str = "SELECT id,email,state,revision,has_session,note,method,sms,payment,
     expires_at,renewable,token_value,session,login_error,token_error,trial_error,official_reason,
-    plan,plan_source,plan_error,
+    plan,plan_source,plan_error,plan_at,
     CASE WHEN ?2 THEN password END AS password, CASE WHEN ?2 THEN mfa END AS mfa
     FROM accounts WHERE id=?1";
 
@@ -115,9 +117,14 @@ impl Database {
         drop(stmt);
         drop(conn);
         match account.task_session() {
-            Ok(Some(session)) if !session.chat_cookie.is_empty() => {
-                Ok(Ok((PendingTask { account, kind }, session)))
-            }
+            Ok(Some(session)) if !session.chat_cookie.is_empty() => Ok(Ok((
+                PendingTask {
+                    account,
+                    kind,
+                    prior_subscription: None,
+                },
+                session,
+            ))),
             _ => Ok(Err(SkipReason::Damaged)),
         }
     }
@@ -152,7 +159,7 @@ impl Database {
         let txn = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sql_error)?;
-        let mut account = {
+        let (mut account, prior_subscription) = {
             let _stage = start(Stage::TaskRead);
             let mut stmt = txn.prepare(TASK).map_err(sql_error)?;
             let mut rows = stmt
@@ -163,7 +170,19 @@ impl Database {
             if let Some(reason) = selection(row, kind).map_err(sql_error)? {
                 return Ok(Err(reason));
             }
-            task_account(row, kind == Kind::Login).map_err(|_| ISOLATED)?
+            let account = task_account(row, kind == Kind::Login).map_err(|_| ISOLATED)?;
+            let prior = if kind != Kind::Login
+                && row.get_ref("plan_source").map_err(sql_error)?.as_str().ok()
+                    == Some("subscription")
+            {
+                Some((
+                    row.get("plan").map_err(sql_error)?,
+                    row.get("plan_at").map_err(sql_error)?,
+                ))
+            } else {
+                None
+            };
+            (account, prior)
         };
         // 校验与使用同一份会话。完整性错误只影响本行，绝不以空会话继续。
         let old = match account.task_session() {
@@ -183,7 +202,11 @@ impl Database {
             commit(txn)?;
         }
         Ok(Ok(Prepared {
-            pending: PendingTask { account, kind },
+            pending: PendingTask {
+                account,
+                kind,
+                prior_subscription,
+            },
             old,
             input,
         }))
@@ -246,12 +269,8 @@ fn task_queries_use_the_id_index_and_limit_their_columns() {
     for name in ["password", "mfa", "session"] {
         assert!(check.column_index(name).is_err());
     }
-    for name in [
-        "login_at",
-        "plan_at",
-        "token_checked_at",
-        "trial_checked_at",
-    ] {
+    assert!(task.column_index("plan_at").is_ok());
+    for name in ["login_at", "token_checked_at", "trial_checked_at"] {
         assert!(task.column_index(name).is_err());
     }
     for id in ["1", "997", "2000", "missing"] {

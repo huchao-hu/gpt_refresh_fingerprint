@@ -13,6 +13,8 @@ pub(super) mod logout;
 mod page;
 #[path = "record.rs"]
 mod record;
+#[path = "subscriptions.rs"]
+pub(in crate::gpt) mod subscriptions;
 #[path = "task.rs"]
 mod task;
 pub(super) use page::SearchCount;
@@ -29,6 +31,74 @@ const SCHEMA: &str = include_str!("schema.sql");
 const SCHEMA_VERSION: i64 = 3;
 // 四种账号状态和隔离行。缺失任何一个计数都不能继续分页。
 const STATE_COUNT: u32 = 5;
+
+// 触发器在同一事务内只为相关变化换版本。短连接间不能比较 PRAGMA data_version。
+enum CountScope {
+    Search,
+    Members,
+}
+
+impl CountScope {
+    fn version(self, conn: &Connection) -> Option<[u8; 16]> {
+        let sql = match self {
+            Self::Search => "SELECT search_key FROM subscription_settings WHERE singleton=1",
+            Self::Members => "SELECT membership_key FROM subscription_settings WHERE singleton=1",
+        };
+        conn.query_row(sql, [], |r| r.get(0)).ok()
+    }
+}
+
+fn count_key(conn: &Connection, scope: CountScope, inputs: &[&str]) -> Option<[u8; 32]> {
+    if !subscriptions::installed(conn).ok()? {
+        return snapshot_key(conn, inputs);
+    }
+    version_key(conn, scope.version(conn)?, inputs)
+}
+
+fn version_key(conn: &Connection, version: [u8; 16], inputs: &[&str]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut key = Sha256::new()
+        .chain_update(version)
+        .chain_update(conn.path()?);
+    for input in inputs {
+        key.update(input.len().to_le_bytes());
+        key.update(input);
+    }
+    Some(key.finalize().into())
+}
+
+// 未启用订阅表时保留对数据库快照的校验。
+// Windows 下本库使用 DELETE 日志，读锁保护主文件的变更计数；无法核实就正常统计。
+#[cfg(windows)]
+fn snapshot_key(conn: &Connection, inputs: &[&str]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::{io::Read, os::windows::fs::MetadataExt};
+    let path = conn.path()?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0; 100];
+    file.read_exact(&mut header).ok()?;
+    if header[18..20] != [1, 1] || header[24..28] != header[92..96] || header[24..28] == [0; 4] {
+        return None;
+    }
+    let meta = file.metadata().ok()?;
+    let mut key = Sha256::new()
+        .chain_update(header)
+        .chain_update(meta.creation_time().to_le_bytes())
+        .chain_update(meta.last_write_time().to_le_bytes())
+        .chain_update(meta.file_size().to_le_bytes())
+        .chain_update(path);
+    for value in inputs {
+        key.update(value.len().to_le_bytes());
+        key.update(value);
+    }
+    Some(key.finalize().into())
+}
+
+// POSIX 上关闭另一个文件描述符可能解除本进程的 SQLite 锁。
+#[cfg(not(windows))]
+fn snapshot_key(_: &Connection, _: &[&str]) -> Option<[u8; 32]> {
+    None
+}
 
 fn sql_error(error: Error) -> String {
     match error.sqlite_error_code() {

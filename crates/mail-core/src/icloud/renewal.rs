@@ -1,7 +1,7 @@
 //! 只维护 Apple 登录。使用现有调度时钟，网络请求既不占用调度线程，也不持有数据库锁。
 use super::{
     account_owner,
-    login::SessionUpdate,
+    login::{CheckSource, SessionUpdate},
     protocol::{self, Flow, Transport},
 };
 use crate::{now, Mailbox, Permit, Result};
@@ -145,10 +145,14 @@ impl Mailbox {
                     session,
                     stopped: &stopped,
                 };
-                self.check_cloud_session(&target, &mut flow)?;
+                self.check_cloud_session(&target, &mut flow, CheckSource::Renewal)?;
                 return Ok(());
             }
-            self.save_cloud_session(&target, SessionUpdate::Reauth, &stopped)
+            self.save_cloud_session(
+                &target,
+                SessionUpdate::Reauth(CheckSource::Renewal, "MISSING"),
+                &stopped,
+            )
         })();
         self.preview.lock().map_err(|_| super::CHANGED)?.renewing = None;
         self.cloud_renewed.notify_all();
@@ -500,6 +504,7 @@ mod tests {
                             read.send(()).unwrap();
                             200
                         }),
+                        CheckSource::Creation,
                     )?;
                     Ok(())
                 })

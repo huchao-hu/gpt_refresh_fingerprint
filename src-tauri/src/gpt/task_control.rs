@@ -9,13 +9,16 @@ struct Slot {
 }
 
 #[derive(Default)]
-pub(super) struct Tasks(Mutex<Slot>);
+pub(super) struct Tasks {
+    slot: Mutex<Slot>,
+    finished: tokio::sync::Notify,
+}
 
 pub(super) struct Running<'a>(&'a Tasks);
 
 impl Tasks {
     fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn start(&self, id: u64) -> R<Running<'_>> {
@@ -26,6 +29,15 @@ impl Tasks {
         slot.cancelled = slot.cancelled.filter(|pending| *pending == id);
         slot.active = Some(id);
         Ok(Running(self))
+    }
+
+    // 仅自动订阅调度器消费，结束信号可在它进入等待前留存一次。
+    pub async fn finished(&self) {
+        self.finished.notified().await;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.slot().active.is_some()
     }
 
     pub fn cancel(&self, id: u64) {
@@ -44,6 +56,7 @@ impl Tasks {
 impl Drop for Running<'_> {
     fn drop(&mut self) {
         *self.0.slot() = Slot::default();
+        self.0.finished.notify_one();
     }
 }
 

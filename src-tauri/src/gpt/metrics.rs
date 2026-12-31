@@ -17,6 +17,17 @@ pub(super) enum Stage {
     SessionList,
     SessionExit,
     SessionRecheck,
+    SubscriptionSelect,
+    SubscriptionSelectWait,
+    SubscriptionWait,
+    SubscriptionWriteWait,
+    SubscriptionPrepare,
+    SubscriptionLookup,
+    SubscriptionCommit,
+    SubscriptionRows,
+    SubscriptionSettings,
+    SubscriptionCounts,
+    SubscriptionProgress,
     LogoutPrepare,
     LogoutRecord,
     LogoutClean,
@@ -104,6 +115,70 @@ pub(super) struct Span {
 fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("AEGIS_GPT_METRICS").as_deref() == Ok("1"))
+}
+
+// 只有显式开启诊断的列表请求才携带这个小对象。跨进程对时用毫秒时间戳，
+// Rust 内部各段用单调时钟计时。整条记录不含查询、账号或错误原文。
+#[derive(serde::Serialize)]
+pub(super) struct ListTiming {
+    id: u64,
+    entered: u64,
+    returned: u64,
+    pub dispatch: u64,
+    pub queue: u64,
+    pub access: u64,
+    pub query: u64,
+    pub subscriptions: u64,
+    pub release: u64,
+    resume: u64,
+    #[serde(skip)]
+    previous: Instant,
+}
+
+impl ListTiming {
+    fn wall() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    pub fn begin(request: &serde_json::Value) -> Option<Box<Self>> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        (enabled() && request.get("action").and_then(|v| v.as_str()) == Some("list")).then(|| {
+            Box::new(Self {
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                entered: Self::wall(),
+                returned: 0,
+                dispatch: 0,
+                queue: 0,
+                access: 0,
+                query: 0,
+                subscriptions: 0,
+                release: 0,
+                resume: 0,
+                previous: Instant::now(),
+            })
+        })
+    }
+
+    pub fn lap(&mut self) -> u64 {
+        let now = Instant::now();
+        let ms = now.duration_since(self.previous).as_millis() as u64;
+        self.previous = now;
+        ms
+    }
+
+    pub fn finish(&mut self) {
+        self.resume = self.lap();
+        self.returned = Self::wall();
+        if self.returned.saturating_sub(self.entered) >= 200 {
+            if let Ok(line) = serde_json::to_string(self) {
+                let _ = writeln!(std::io::stderr().lock(), "gpt_slow_list_ms {line}");
+            }
+        }
+    }
 }
 
 pub(super) fn start(stage: Stage) -> Option<Span> {

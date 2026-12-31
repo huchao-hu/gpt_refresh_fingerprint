@@ -4,6 +4,11 @@
   const M = window.GptModel;
   const paths = {
     add: "M5 12h14M12 5v14",
+    hand: "M8 11V4a1.5 1.5 0 013 0v6-3a1.5 1.5 0 013 0v3-2a1.5 1.5 0 013 0v3-1a1.5 1.5 0 013 0v4a7 7 0 01-12.5 4.3L3.7 13a1.6 1.6 0 012.4-2.1L8 13v-2",
+    down: "M6 9l6 6 6-6",
+    power: "M12 2v10M6 5a9 9 0 1012 0",
+    globe: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M3 12h18M12 3a15 15 0 000 18 15 15 0 000-18",
+    speed: "M3 18a10 10 0 1118 0M6 13H4M7 7l1.5 1.5M12 4v2M12 15l5-6M20 13h-2M13.5 15a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0",
     person: "M16 21v-2a4 4 0 00-4-4H6a4 4 0 00-4 4v2M13 7a4 4 0 11-8 0 4 4 0 018 0M19 8v6m-3-3h6",
     user: "M20 21v-2a5 5 0 00-5-5H9a5 5 0 00-5 5v2M16 7a4 4 0 11-8 0 4 4 0 018 0",
     mail: "M3 5h18v14H3zM3 6l9 7 9-7",
@@ -25,6 +30,9 @@
     more: "M4 12h.25M12 12h.25M20 12h.25",
     gift: "M3 9h18v4H3zM5 13v8h14v-8M12 9v12m0-12C4 10 4 3 8 3q3 0 4 6c8 1 8-6 4-6q-3 0-4 6",
     time: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M12 7v5l4 2",
+    calendar: "M5 5h14a2 2 0 012 2v13H3V7a2 2 0 012-2M7 3v4m10-4v4M3 10h18M8 15l2.5 2.5L16 13",
+    layers: "M12 3l10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
+    gear: "M10 2h4l.6 2.6L17 6l2.6-.7 2 3.5-2 1.9v2.6l2 1.9-2 3.5L17 18l-2.4 1.4L14 22h-4l-.6-2.6L7 18l-2.6.7-2-3.5 2-1.9v-2.6l-2-1.9 2-3.5L7 6l2.4-1.4zM15.5 12a3.5 3.5 0 11-7 0 3.5 3.5 0 017 0",
     login: "M14 3h6v18h-6M3 12h12M9 6l6 6-6 6",
     done: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M7.5 12l3 3 6-6",
     paused: "M22 12a10 10 0 11-20 0 10 10 0 0120 0M9 9v6M15 9v6",
@@ -36,7 +44,9 @@
   };
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-  const icon = name => `<svg viewBox="0 0 24 24" aria-hidden="true" stroke-width="${name === "more" ? 3.7 : 1.7}"><path d="${paths[name]}"/></svg>`;
+  // 固定图标只拼接一次。缓存中不放按钮、账号和用户输入。
+  const icons = Object.create(null);
+  const icon = name => icons[name] ??= `<svg viewBox="0 0 24 24" aria-hidden="true" stroke-width="${name === "more" ? 3.7 : 1.7}"><path d="${paths[name]}"/></svg>`;
   const btn = (cmd, text, glyph = "", css = "", disabled = false, attrs = "") =>
     `<button type="button" class="${css}" data-act="${cmd}" ${disabled ? "disabled" : ""} ${attrs}>${glyph ? icon(glyph) : ""}${esc(text)}</button>`;
   const tool = (cmd, label, glyph, attrs = "") =>
@@ -313,8 +323,9 @@
       <div class="gp-results">
         ${result(a,"token",context)}${result(a,"trial",context)}
         ${accountNotice(a,state,context)}
-        ${planNote ? `<small>${esc(planNote)}</small>` : ""}
+        ${planNote ? `<small class="gp-plan-note">${esc(planNote)}</small>` : ""}
       </div>
+      ${window.GptSubscriptionView.row(a,state)}
       <footer>${actionButtons(a,state)}</footer>
     </article>`;
   }
@@ -322,6 +333,8 @@
   function details(a,s) {
     const missing = s.privacy ? "已隐藏" : "未设置";
     const context = M.resultContext(a,s);
+    const subscription = s.subscriptions?.items?.[a.id];
+    const source = a.planSource === "subscription" ? "订阅刷新" : a.planSource === "token" ? "后台登录会话（Token 校验）" : "";
     return `<div class="gp-profile">${icon("user")}<b>${esc(address(a,s.privacy))}</b>${status(a.status,M.awaitingLogin(a) ? "待登录" : undefined)}</div>
       ${line("关联房卡",linked(s,a.email))}
       ${line("备注",s.privacy ? "已隐藏" : a.note)}
@@ -333,8 +346,9 @@
       ${line("账号套餐",a.plan ? planLabel(a)+" · "+time(a.planAt) : planLabel(a))}
       ${line("最近登录",time(a.loginAt))}${line("Token 到期",time(a.expiresAt))}
       ${line("最近续期",time(a.refreshedAt))}${line("后台续期",a.renewable ? "已授权" : "未授权")}
-      ${line("套餐来源",a.planSource === "token" ? "后台登录会话" : "")}
+      ${line("套餐来源",source)}
       ${line("登录授权",a.hasSession ? "后台登录会话" : "未授权")}</div>
+      ${subscription ? line("订阅时间",window.GptSubscriptionView.detailText(subscription)) : ""}
       <div class="gp-review">${context.activeKind === "login" ? "" : loginNote(a,s)}${result(a,"token",context,true)}
         ${a.planError ? `<small>${esc(safeText(a.planError,s.privacy,"套餐未获取"))}</small>` : ""}</div>
       <div class="gp-review"><b>Plus 一个月试用</b>${result(a,"trial",context,true)}</div>`;

@@ -24,6 +24,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub(super) use subscription::start;
 use tauri::{Emitter, State, WebviewWindow};
 
 type R<T> = Result<T, String>;
@@ -100,6 +101,16 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+fn valid_proxy(proxy: &str) -> bool {
+    reqwest::Url::parse(proxy).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.path() == "/"
+            && url.port() != Some(0)
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
 fn random() -> R<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| "无法创建安全的随机标识")?;
@@ -120,6 +131,15 @@ pub(super) struct Runtime {
     restrictions: model::Restrictions,
     copy: model::CopySlot,
     activity_sessions: activity_sessions::ActivitySessions,
+    subscriptions: subscription::Refreshes,
+    subscription_counts: model::subscriptions::CountsCache,
+}
+
+impl Runtime {
+    pub(super) fn stop_subscriptions(&self) {
+        // 退出标记已设置，唤醒可能仍在等待空位或下次计划的调度器。
+        self.subscriptions.wake();
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,6 +199,32 @@ enum Request {
     SessionFollowups {
         page: usize,
     },
+    SubscriptionSettings,
+    SubscriptionCounts {
+        version: u64,
+    },
+    SubscriptionActivity {
+        ids: Vec<String>,
+    },
+    CancelSubscriptionRefresh {
+        id: String,
+    },
+    SubscriptionProgress {
+        version: u64,
+    },
+    SaveSubscriptionSettings {
+        settings: model::subscriptions::Settings,
+    },
+    SubscriptionRows {
+        ids: Vec<String>,
+    },
+    SetSubscriptionSchedule {
+        id: String,
+        schedule: model::subscriptions::Schedule,
+    },
+    RefreshSubscription {
+        id: String,
+    },
     Run {
         #[serde(rename = "taskId")]
         task_id: u64,
@@ -229,6 +275,7 @@ pub(super) async fn gpt_command(
     state: State<'_, Arc<AppRuntimeState>>,
     request: Value,
 ) -> R<Reply> {
+    let timing = metrics::ListTiming::begin(&request);
     let url = window.url().map_err(|_| "无法确认应用窗口")?;
     if window.label() != "main"
         || !matches!(
@@ -238,20 +285,41 @@ pub(super) async fn gpt_command(
     {
         return Err("请在应用主窗口中管理 GPT 账号".into());
     }
-    let req = serde_json::from_value::<Request>(request).map_err(|_| "账号请求参数无效")?;
+    let mut req = serde_json::from_value::<Request>(request).map_err(|_| "账号请求参数无效")?;
+    if let (Request::List(query), Some(mut timing)) = (&mut req, timing) {
+        timing.dispatch = timing.lap();
+        query.timing = Some(timing);
+    }
     let app = Arc::clone(&state);
-    tauri::async_runtime::spawn_blocking(move || {
-        handle(
+    let mut reply = tauri::async_runtime::spawn_blocking(move || {
+        if let Request::List(query) = &mut req {
+            if let Some(t) = &mut query.timing {
+                t.queue = t.lap();
+            }
+        }
+        let mut result = handle(
             &app,
             req,
             |v| {
                 let _ = window.emit_to("main", "gpt-progress", v);
             },
             |text| model::write_clipboard(&window, text),
-        )
+        );
+        if let Ok(Reply::List(page)) = &mut result {
+            if let Some(t) = &mut page.timing {
+                t.release = t.lap();
+            }
+        }
+        result
     })
     .await
-    .map_err(|_| "账号操作中断，请刷新后核对")?
+    .map_err(|_| "账号操作中断，请刷新后核对")??;
+    if let Reply::List(page) = &mut reply {
+        if let Some(t) = &mut page.timing {
+            t.finish();
+        }
+    }
+    Ok(reply)
 }
 
 #[cfg(all(test, windows))]
@@ -283,9 +351,12 @@ fn handle(
     emit: impl Fn(Progress<'_>),
     write_clipboard: impl FnOnce(&str) -> R<()>,
 ) -> R<Reply> {
-    if let Request::List(query) = req {
+    if let Request::List(mut query) = req {
         let read_only = s.primary().is_err();
-        return s.storage.with_gpt(|path| {
+        return s.storage.with_gpt_snapshot(|path| {
+            if let Some(t) = &mut query.timing {
+                t.access = t.lap();
+            }
             s.gpt
                 .restrictions
                 .page(path, query, read_only)
@@ -371,6 +442,40 @@ fn handle(
             ||{}
         ))),
         Request::SessionFollowups {page} => s.storage.with_gpt(|path|s.gpt.restrictions.followups(path,page)),
+        Request::SubscriptionSettings => {
+            let counts = &s.gpt.subscription_counts;
+            let read = s.storage.with_gpt_snapshot(|path| {
+                counts.read_settings(path, &s.gpt.restrictions.subscription_exclusions())
+            })?;
+            match read {
+                Some(view) => Ok(view),
+                None => s.storage.with_gpt(|path| {
+                    counts.settings(path, &s.gpt.restrictions.subscription_exclusions())
+                }),
+            }
+        }
+        Request::SubscriptionCounts { version } => s.storage.with_gpt_snapshot(|path| {
+            s.gpt.subscription_counts.complete(path, &s.gpt.restrictions.subscription_exclusions(), version)
+        }),
+        Request::SubscriptionActivity { ids } => s.gpt.subscriptions.activity(&ids),
+        Request::CancelSubscriptionRefresh { id } => s.gpt.subscriptions.cancel(&id).map(Value::Bool),
+        Request::SubscriptionProgress { version } => s.gpt.subscriptions.progress(s, version),
+        Request::SaveSubscriptionSettings { settings } => s.storage.with_gpt(|path| {
+            model::subscriptions::save_settings(path, settings).inspect(|_| s.gpt.subscriptions.wake())
+        }),
+        Request::SubscriptionRows { ids } => s.storage.with_gpt_snapshot(|path| {
+            model::subscriptions::visible(path, &ids, &s.gpt.restrictions.subscription_exclusions())
+        }),
+        Request::SetSubscriptionSchedule { id, schedule } => s.storage.with_gpt(|path| {
+            if schedule != model::subscriptions::Schedule::Off {
+                s.gpt.restrictions.ensure_editable(&id)?;
+                if s.gpt.restrictions.awaiting_review(&id, None) {
+                    return Err("请先核对活动会话".into());
+                }
+            }
+            model::subscriptions::set_schedule(path, &id, schedule).inspect(|_| s.gpt.subscriptions.wake())
+        }),
+        Request::RefreshSubscription { id } => s.gpt.subscriptions.enqueue(s, id),
         Request::RetrySessionCleanup { id, operation } => {
             let _task = s.gpt.tasks.start(0)?;
             s.storage.with_gpt(|path| {
@@ -391,16 +496,7 @@ fn handle(
             kind,
             proxy,
         } => {
-            if !proxy.trim().is_empty()
-                && !reqwest::Url::parse(proxy.trim()).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https")
-                        && url.host().is_some()
-                        && url.path() == "/"
-                        && url.port() != Some(0)
-                        && url.query().is_none()
-                        && url.fragment().is_none()
-                })
-            {
+            if !proxy.trim().is_empty() && !valid_proxy(proxy.trim()) {
                 return Err("代理地址格式无效".into());
             }
             let _one = s.gpt.tasks.start(task_id)?;

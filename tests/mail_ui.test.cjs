@@ -62,6 +62,8 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
         dom.get(id).value = value;
       if (markup.includes('id="mailActive"')) dom.get("mailActive").checked = /id="mailActive" checked/.test(markup);
       if (markup.includes('id="mailAliasPickAll"')) dom.get("mailAliasPickAll").checked = /id="mailAliasPickAll" checked/.test(markup);
+      for (const [, id, attrs] of markup.matchAll(/<input [^>]*id="(mailCloudChina|mailCloudGlobal|mailCloudKeepSignedIn)"([^>]*)>/g))
+        dom.get(id).checked = /\bchecked\b/.test(attrs);
       if (markup.includes('id="aliasList"')) dom.get("aliasList").boxes = Array.from(
         markup.matchAll(/data-alias-pick="([^"]+)"/g), ([, aliasPick]) => ({ dataset: { aliasPick } }));
       for (const [, id, options] of markup.matchAll(/<select id="([\w-]+)"[^>]*>(.*?)<\/select>/gs)) {
@@ -3559,11 +3561,14 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   assert.equal(view.el("mailDialog").open,false);
   await view.click("cloudLogin:owner");
   assert.match(view.el("mailDialog").html,/source@icloud.com/);
+  assert.match(view.el("mailDialog").html, /mailApplePassword.*保持登录状态.*减少重复登录，仍可能需要验证。/s);
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, false);
   assert.doesNotMatch(view.el("mailDialog").html,/前往 iCloud|新窗口|cloud-steps|登录并拉取/);
   view.el("mailApplePassword").value="fixture-password";
   view.el("mailCloudChina").checked=true;
   await view.click("loginIcloud");
   assert.match(view.el("mailDialog").html,/验证并登录/);
+  assert.match(view.el("mailDialog").html, /受信任设备上的六位验证码/);
   assert.doesNotMatch(view.el("mailDialog").html,/fixture-password|cloud-steps|验证并拉取/);
   view.el("mailAppleCode").value="123456";
   await view.click("loginIcloud");
@@ -3575,7 +3580,8 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   const logins=view.calls.filter(c=>c.action==="icloudLogin");
   assert.deepEqual(logins.map(r=>r.login.mode),["signIn","verify"]);
   assert.equal(logins[0].requestId,logins[1].requestId);
-  assert.ok(logins[0].login.china && !logins[1].login.password);
+  assert.deepEqual(logins[0].login, { mode: "signIn", password: "fixture-password", china: true });
+  assert.deepEqual(logins[1].login, { mode: "verify", challengeId: "otp-id", code: "123456" });
   await view.click("sync:owner");
   assert.equal(count,1);
   assert.match(view.el("mailDialog").html,/需重新登录/);
@@ -3587,6 +3593,106 @@ test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不�
   assert.match(view.body(),/已登录/);
   assert.equal(count,1);
   assert.ok(!view.calls.some(c=>c.action==="authorize"||c.action==="syncApply"));
+  view.api.close();
+});
+
+test("iCloud 保持登录仅在首次提交时携带，短信重试与上一步保留地区和选择，取消勾选恢复旧请求", async () => {
+  const cloud = { ...account, service: "ICLOUD", region: "CN" };
+  let serial = 0;
+  const view = fixture({
+    randomUUID: () => "login-" + ++serial,
+    data: { accounts: [cloud], aliases: [], capabilities: { sync: true } },
+    handle: {
+      icloudLogin: ({ login }) => login.mode === "signIn" && !login.keepSignedIn
+        ? { status: "LOGGED_IN" }
+        : { status: "OTP_REQUIRED", verificationMethod: "sms", challengeId: "sms-id", retry: login.mode === "verify" },
+      cancelSync: () => null,
+    },
+  });
+  await view.api.open();
+  await view.click("cloudLogin:owner");
+  assert.equal(view.el("mailCloudChina").checked, true);
+  view.el("mailCloudChina").checked = false;
+  view.el("mailCloudGlobal").checked = true;
+  view.el("mailCloudKeepSignedIn").checked = true;
+  view.el("mailApplePassword").value = "fixture";
+  await view.click("loginIcloud");
+  const first = view.calls.at(-1);
+  assert.deepEqual(first.login, { mode: "signIn", password: "fixture", china: false, keepSignedIn: true });
+  assert.match(view.el("mailDialog").html, /短信/);
+  assert.doesNotMatch(view.el("mailDialog").html, /受信任设备|mailCloudKeepSignedIn/);
+  assert.equal(view.el("mailApplePassword").value, "");
+  view.el("mailAppleCode").value = "654321";
+  await view.click("loginIcloud");
+  assert.deepEqual(view.calls.at(-1), {
+    action: "icloudLogin", accountId: cloud.id, requestId: first.requestId,
+    login: { mode: "verify", challengeId: "sms-id", code: "654321" },
+  });
+  assert.match(view.el("mailDialog").html, /短信.*验证码无效/s);
+  assert.equal(view.el("mailAppleCode").value, "");
+  await view.click("cloudLogin:owner");
+  assert.deepEqual(view.calls.at(-1), { action: "cancelSync", requestId: first.requestId });
+  assert.equal(view.el("mailCloudGlobal").checked, true);
+  assert.equal(view.el("mailCloudChina").checked, false);
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, true);
+  assert.equal(view.el("mailApplePassword").value, "");
+  view.el("mailCloudKeepSignedIn").checked = false;
+  view.el("mailApplePassword").value = "new-fixture";
+  await view.click("loginIcloud");
+  const last = view.calls.filter(r => r.action === "icloudLogin").at(-1);
+  assert.notEqual(last.requestId, first.requestId);
+  assert.deepEqual(last.login, { mode: "signIn", password: "new-fixture", china: false });
+  assert.equal(view.el("mailDialog").open, false);
+  view.api.close();
+});
+
+test("iCloud 验证过期保留本次选择，关闭重开或切换账号默认不勾选", async () => {
+  const cloud = { ...account, service: "ICLOUD", region: "GLOBAL" };
+  const other = { ...cloud, id: "another", email: "other@example.test" };
+  const view = fixture({
+    data: { accounts: [cloud, other], aliases: [], capabilities: { sync: true } },
+    handle: {
+      icloudLogin: ({ accountId, login }) => {
+        if (accountId === other.id && login.mode === "verify") return { status: "LOGGED_IN" };
+        if (login.mode === "verify") throw Error("验证已失效");
+        return { status: "OTP_REQUIRED", challengeId: "otp-id" };
+      },
+      cancelSync: () => null,
+    },
+  });
+  await view.api.open();
+  const start = async () => {
+    view.el("mailCloudGlobal").checked = false;
+    view.el("mailCloudChina").checked = true;
+    view.el("mailCloudKeepSignedIn").checked = true;
+    view.el("mailApplePassword").value = "fixture";
+    await view.click("loginIcloud");
+  };
+  await view.click("cloudLogin:owner");
+  await start();
+  assert.match(view.el("mailDialog").html, /受信任设备上的六位验证码/);
+  view.el("mailAppleCode").value = "123456";
+  await view.click("loginIcloud");
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, true);
+  assert.equal(view.el("mailCloudChina").checked, true);
+  assert.equal(view.el("mailApplePassword").value, "");
+  await view.click("close");
+  await view.click("cloudLogin:owner");
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, false);
+  assert.equal(view.el("mailCloudGlobal").checked, true);
+  await start();
+  await view.click("cloudLogin:another");
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, false);
+  assert.equal(view.el("mailCloudGlobal").checked, true);
+  assert.equal(view.el("mailApplePassword").value, "");
+  await start();
+  assert.deepEqual(view.calls.at(-1).login, { mode: "signIn", password: "fixture", china: true, keepSignedIn: true });
+  view.el("mailAppleCode").value = "123456";
+  await view.click("loginIcloud");
+  assert.equal(view.el("mailDialog").open, false);
+  assert.ok(!view.calls.some(r => r.action === "syncPreview"));
+  await view.click("cloudLogin:another");
+  assert.equal(view.el("mailCloudKeepSignedIn").checked, false);
   view.api.close();
 });
 

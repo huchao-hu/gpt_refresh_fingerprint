@@ -1,3 +1,7 @@
+/* 连续快速切页时让侧栏和启动按钮直接就位，其余页面、卡片和悬停效果不变。 */
+.gp-quick-tabs .sidebar .nav-item,
+.gp-quick-tabs #btnLaunchCodex { transition-duration: 0s; }
+
 /* 复用房卡柜的主题色及套餐标签。两种视图使用同一套字段和操作。 */
 #panel-gpt {
   --gp-blue: var(--text-info);

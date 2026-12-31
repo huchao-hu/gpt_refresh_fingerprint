@@ -293,7 +293,7 @@ impl Pair<'_> {
                 return state.engine.logger().with_log_locked(|| finish(false));
             }
             if self.source.item.kind == 2 {
-                let _settings = state.storage.settings_lock.lock().map_err(|_| BUSY)?;
+                let _settings = state.storage.settings_lock.write().map_err(|_| BUSY)?;
                 return finish(false);
             }
             return finish(false);

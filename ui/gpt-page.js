@@ -1,7 +1,7 @@
 // 分页、搜索、勾选和本地限制。后端确认之前，进度事件中的限制也必须立即生效。
 window.createGptPage = function (core) {
   "use strict";
-  const {state, find, api, draw, message, pageSize} = core;
+  const {state, find, draw, message, pageSize} = core;
   const M = window.GptModel;
   const searchDelay = 100;
   let readVersion = 0, pendingRead, searchTimer, recheckQueued = false;
@@ -123,19 +123,33 @@ window.createGptPage = function (core) {
       for (const [id,item] of state.selected) if (damagedEmails.has(item.email)) state.selected.delete(id);
     }
     state.logoutCount = data.logoutCount || 0;
+    state.subscriptions = data.subscriptions || null;
     Object.assign(state,{items:accounts,total,matched,damaged:damaged+unreadable,page,pages});
   }
   function clearPage() {
     state.items = [];
+    state.subscriptions = null;
     state.total = state.matched = state.damaged = 0;
     state.pages = 1;
+  }
+  function stopReading() {
+    clearTimeout(pendingRead?.timer);
+    pendingRead = null;
+  }
+  // 仅为等待中的空列表提供手动恢复。旧命令可能仍在执行，不能用它的结果覆盖新页。
+  function retryRead() {
+    if (!pendingRead?.slow || !state.loading || !state.active) return;
+    const {locate, recheck} = pendingRead.request;
+    stopReading();
+    draw();
+    return refresh(locate,recheck);
   }
   // 切换条件时先让旧请求失效。输入法选字时不发查询，连续输入合并为一次读取。
   function changePage({searching = false, pasted = false, locate} = {}) {
     clearTimeout(searchTimer);
     searchTimer = null;
     // 关键词变化时保留在途读取，让最新条件在它结束后接替。清空搜索或切换隐私模式立即失效。
-    if (!searching) pendingRead = null;
+    if (!searching) stopReading();
     readVersion++;
     // 连续键入期间已是空的加载页，保留输入框和提示，避免反复重建。
     if (!searching || !state.loading) {
@@ -171,50 +185,70 @@ window.createGptPage = function (core) {
     if (locate) request.locate = locate;
     // 搜索词可以被替换，手动复核要保留到下一次真正发出请求。
     recheckQueued ||= recheck;
-    if (pendingRead) {
-      pendingRead.request = request;
-      return pendingRead.promise;
+    const current = pendingRead ??= {};
+    current.request = request;
+    if (state.loading && !current.timer) {
+      current.timer = setTimeout(() => {
+        if (pendingRead !== current || !state.loading || !state.active) return;
+        current.slow = true;
+        draw();
+      },1200);
     }
-    const current = {request};
-    pendingRead = current;
-    current.promise = readLatest(current);
+    current.promise ??= readLatest(current);
     return current.promise;
+  }
+  // 仅开启本机诊断时观察绘制，不延迟页面返回，也不让两帧回调持有整页资料。
+  function measurePaint(timing, seq) {
+    const drawn = Date.now();
+    window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+      if (!state.active || seq !== readVersion) return;
+      const end = Date.now();
+      if (end - timing.sent < 200) return;
+      const {id,entered,returned,dispatch,queue,access,query,subscriptions,release,resume,sent,received} = timing;
+      window.console.debug("gpt_slow_list_ms",{
+        id,send:entered-sent,dispatch,queue,access,query,subscriptions,release,resume,
+        receive:received-returned,draw:drawn-received,paint:end-drawn,total:end-sent
+      });
+    }));
   }
   async function readLatest(current) {
     try {
       while (pendingRead === current && !searchTimer) {
         const seq = readVersion;
+        let timing;
         try {
           if (recheckQueued) {
             current.request.recheck = true;
             recheckQueued = false;
           }
-          const data = await api("list",current.request);
+          const data = await core.dialogs.subscriptions.readList(current.request);
           if (seq !== readVersion || pendingRead !== current) continue;
           if (data.readOnly && !state.locked) { resetSelection(); core.dialogs.dismiss(true); }
           state.locked = data.readOnly;
           replacePage(data);
+          timing = data.timing;
           state.error = "";
         } catch (err) {
           if (seq !== readVersion || pendingRead !== current) continue;
           state.error = message(err);
           clearPage();
           resetSelection();
-          if (core.dialogs.draft?.type !== "edit" && !core.dialogs.sessions.hasResult) core.dialogs.dismiss(true);
+          if (!["edit","settings"].includes(core.dialogs.draft?.type) && !core.dialogs.sessions.hasResult) core.dialogs.dismiss(true);
         }
         state.loading = false;
         if (state.report) state.report.syncing = false;
         draw();
         core.dialogs.sync();
+        if (timing) measurePaint(timing,seq);
         break;
       }
     } finally {
-      if (pendingRead === current) pendingRead = null;
+      if (pendingRead === current) stopReading();
     }
   }
   function close() {
     readVersion++;
-    pendingRead = null;
+    stopReading();
     recheckQueued = false;
     clearTimeout(searchTimer);
     searchTimer = null;
@@ -222,7 +256,8 @@ window.createGptPage = function (core) {
     clearPage();
   }
   return {
-    changePage, refresh, search, submitSearch, close, resetSelection, dismissIssue, restrictActions,
+    changePage, refresh, retryRead, search, submitSearch, close, resetSelection, dismissIssue, restrictActions,
+    get slow() { return !!pendingRead?.slow; },
     get version() { return readVersion; },
     get pending() { return !!pendingRead || !!searchTimer; },
   };

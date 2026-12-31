@@ -121,6 +121,18 @@ impl Restrictions {
         self.changes().restored
     }
 
+    // 待核对的退出请求也暂停订阅。仅传递有待办或隔离记录的少量编号。
+    pub fn subscription_exclusions(&self) -> Vec<String> {
+        let changes = self.changes();
+        changes
+            .pending
+            .keys()
+            .chain(changes.logout.keys())
+            .chain(changes.isolated.iter())
+            .cloned()
+            .collect()
+    }
+
     pub fn restore(&self, path: &Path) -> R<()> {
         let mut changes = self.changes();
         if !changes.restored {
@@ -268,6 +280,11 @@ impl Restrictions {
             else {
                 continue;
             };
+            if changes.logout.contains_key(&info.id) || changes.pending.contains_key(&info.id) {
+                page.subscriptions
+                    .get_or_insert_with(Default::default)
+                    .suspend(&info.id);
+            }
             if changes.logout.get(&info.id).is_some_and(|r| r.accepted) {
                 info.status = Status::Pending;
                 info.logout_unsaved = true;

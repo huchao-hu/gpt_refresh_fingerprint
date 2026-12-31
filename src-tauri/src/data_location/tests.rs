@@ -822,9 +822,61 @@ fn large_archive() -> Fixture {
     f
 }
 
-pub(crate) fn with_sandbox_runtime(test: impl FnOnce(&AppRuntimeState)) {
+#[test]
+fn gpt_settings_open_while_a_previous_count_is_reading() {
+    use crate::gpt::test_request;
+    use std::{sync::mpsc, thread};
+    with_sandbox_runtime(|app| {
+        test_request(app, json!({"action":"list"})).unwrap();
+        test_request(app, json!({"action":"subscriptionSettings"})).unwrap();
+        let (send, receive) = mpsc::channel();
+        thread::scope(|workers| {
+            let result = app.storage.with_gpt_snapshot(|_| {
+                workers.spawn(move || {
+                    let settings = test_request(app, json!({"action":"subscriptionSettings"}));
+                    let _ = send.send(settings);
+                });
+                Ok(receive.recv_timeout(Duration::from_secs(3)))
+            });
+            assert_eq!(result.unwrap().unwrap().unwrap()["minutes"], 60);
+        });
+    });
+}
+
+#[test]
+fn gpt_snapshot_reads_can_overlap_but_creation_writes_and_moves_cannot() {
     let f = fixture();
-    let state = sandbox_runtime(&f, f.open());
+    let storage = f.open();
+    let files = &storage.paths.settings;
+    storage
+        .with_gpt_snapshot(|_| {
+            assert!(storage.settings_lock.try_read().is_err());
+            Ok(())
+        })
+        .unwrap();
+    write(files.join(GPT_MARKER), "");
+    write(files.join(GPT_ACCOUNTS), "fixture");
+    storage
+        .with_gpt_snapshot(|path| {
+            assert_eq!(path, files.join(GPT_ACCOUNTS));
+            assert!(storage.settings_lock.try_read().is_ok());
+            assert!(storage.settings_lock.try_write().is_err());
+            assert!(storage.gate.try_write().is_err());
+            Ok(())
+        })
+        .unwrap();
+    storage
+        .with_gpt(|_| {
+            assert!(storage.settings_lock.try_read().is_err());
+            Ok(())
+        })
+        .unwrap();
+    assert!(storage.gate.try_write().is_ok());
+}
+
+pub(crate) fn with_sandbox_runtime(test: impl FnOnce(&Arc<AppRuntimeState>)) {
+    let f = fixture();
+    let state = Arc::new(sandbox_runtime(&f, f.open()));
     test(&state);
 }
 

@@ -373,7 +373,7 @@ pub(crate) struct Storage {
     pub exiting: AtomicBool,
     gate: RwLock<()>,
     record_lock: Mutex<()>,
-    settings_lock: Mutex<()>,
+    settings_lock: RwLock<()>,
     home: Home,
     access: Access,
     root: Option<Location>,
@@ -399,14 +399,32 @@ impl Storage {
         session.gpt_logout = true;
         Ok(LogoutGuard(self))
     }
-    /// 与迁移、清理共用写入边界。网络请求期间不占有存储锁。
-    pub(crate) fn with_gpt<T>(&self, f: impl FnOnce(&Path) -> R<T>) -> R<T> {
-        let _gate = self.enter()?;
-        let _lock = self.settings_lock.lock().map_err(|_| BUSY)?;
+    fn gpt_path(&self) -> R<PathBuf> {
         self.check_location()?;
         let path = self.paths.settings.join(GPT_ACCOUNTS);
         clean_path(&path)?;
-        f(&path)
+        Ok(path)
+    }
+
+    /// 与迁移、清理共用写入边界。网络请求期间不占有存储锁。
+    pub(crate) fn with_gpt<T>(&self, f: impl FnOnce(&Path) -> R<T>) -> R<T> {
+        let _gate = self.enter()?;
+        let _lock = self.settings_lock.write().map_err(|_| BUSY)?;
+        f(&self.gpt_path()?)
+    }
+
+    /// 共享路径和初始化保护。只读快照与订阅的单写入者使用独立 SQLite 连接，
+    /// 结果写入由订阅写锁和事务保护。建库、迁移、修改账号和配置仍需独占。
+    pub(crate) fn with_gpt_snapshot<T>(&self, f: impl FnOnce(&Path) -> R<T>) -> R<T> {
+        let _gate = self.enter()?;
+        let read = self.settings_lock.read().map_err(|_| BUSY)?;
+        let path = self.gpt_path()?;
+        if path.with_file_name(GPT_MARKER).is_file() {
+            return f(&path);
+        }
+        drop(read);
+        let _lock = self.settings_lock.write().map_err(|_| BUSY)?;
+        f(&self.gpt_path()?)
     }
 
     pub(crate) fn take_account_transition(&self) -> Option<AccountTransition> {
@@ -573,7 +591,7 @@ impl Storage {
             exiting: AtomicBool::new(false),
             gate: RwLock::new(()),
             record_lock: Mutex::new(()),
-            settings_lock: Mutex::new(()),
+            settings_lock: RwLock::new(()),
             stop: AtomicBool::new(false),
             measure_stop: AtomicBool::new(false),
             flush: Mutex::new(None),

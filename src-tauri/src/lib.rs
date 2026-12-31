@@ -396,6 +396,7 @@ fn run_checked() -> Result<(), String> {
             updater::setup(app.handle())?;
             plan_sync::start(app.handle());
             mail::start(app.handle(), Arc::clone(&runtime_for_setup));
+            gpt::start(app.handle(), Arc::clone(&runtime_for_setup));
             // 保持原生窗口隐藏，让 WebView2 先完成首屏绘制，避免首次唤起时才初始化图形资源。
             if start_minimized {
                 let handle = app.handle().clone();
@@ -506,6 +507,7 @@ fn run_checked() -> Result<(), String> {
         .run(move |_app_handle, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 runtime_for_exit.shutdown_flag.store(true, Ordering::SeqCst);
+                runtime_for_exit.gpt.stop_subscriptions();
                 runtime_for_exit
                     .mail
                     .pause(std::time::Duration::from_secs(2));

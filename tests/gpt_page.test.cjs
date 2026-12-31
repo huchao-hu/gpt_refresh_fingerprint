@@ -6,13 +6,17 @@ const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const vm = require("node:vm");
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const lanes = (a=0,m=0,aq=0,mq=0,items={},revision=1)=>({
+  automatic:{running:a,queued:aq},manual:{running:m,queued:mq},preparing:0,saving:0,revision,items
+});
 const scripts = Array.from(readFileSync(join(__dirname,"..","ui","index.html"),"utf8")
   .matchAll(/<script src="(gpt(?:-[\w-]+)?\.js)"/g), match => match[1]);
 
 test("桌面页面先装载 GPT 依赖，再启动入口，各模块只装载一次", () => {
   assert.equal(scripts.at(-1),"gpt.js");
   assert.equal(new Set(scripts).size,scripts.length);
-  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-session-view","gpt-sessions","gpt-dialogs"]) {
+  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-session-view","gpt-sessions",
+    "gpt-subscription-menu","gpt-subscription-progress","gpt-subscription-view","gpt-subscription-updates","gpt-subscription-settings","gpt-subscriptions","gpt-dialogs"]) {
     assert.ok(scripts.includes(dep+".js"),dep);
   }
 });
@@ -60,6 +64,7 @@ async function page(size = 41, { listen } = {}) {
   }));
   const queries = [];
   const api = {
+    subscriptionActivity:()=>lanes(0,0,0,0,{},0),
     list({query="",filter=null,page=1,locate}={}) {
       const term = query.trim().toLowerCase();
       const all = rows.filter(a => (!filter || a.status === filter) &&
@@ -116,6 +121,770 @@ async function page(size = 41, { listen } = {}) {
     }
   };
 }
+
+test("重新进入先读当前页，控件模板只复用文本，不复用账号资料或节点", async () => {
+  const p = await page(1);
+  const root = p.node("root"), initial = root.innerHTML;
+  p.gp.close();
+  assert.equal(root.innerHTML,"");
+  p.rows[0].email = "changed@example.test";
+  const order = [], list = p.api.list;
+  p.api.list = args => { order.push("read"); return list(args); };
+  let markup;
+  Object.defineProperty(root,"innerHTML",{set(text) { order.push("shell"); markup = text; }});
+  await p.open();
+  assert.deepEqual(order,["read","shell"]);
+  assert.equal(markup,initial);
+  assert.match(markup,/gp-toolbar/);
+  assert.doesNotMatch(markup,/example\.test|data-id=|unique/);
+  assert.match(p.records,/changed@example\.test/);
+  assert.equal(p.queries.length,2);
+  p.gp.close();
+});
+
+test("列表诊断仅输出慢操作的阶段数字，诊断关闭不额外等待绘制", async () => {
+  const p = await page(1), list = p.api.list, frames = [], logs = [];
+  let ms = 10000;
+  p.sandbox.Date = {now:() => ms};
+  p.sandbox.window.requestAnimationFrame = fn => frames.push(fn);
+  p.sandbox.window.console = {debug:(...args) => logs.push(args)};
+  await p.gp.refresh();
+  assert.equal(frames.length,0);
+  p.api.list = args => ({...list(args),timing:{id:17,entered:ms,returned:ms,access:7}});
+  await p.gp.refresh();
+  frames.shift()();
+  frames.shift()();
+  assert.equal(logs.length,0);
+  await p.gp.refresh();
+  ms += 1500;
+  frames.shift()();
+  frames.shift()();
+  assert.equal(logs.length,1);
+  assert.match(JSON.stringify(logs),/1500/);
+  assert.doesNotMatch(JSON.stringify(logs),/example\.test|unique/);
+  await p.gp.refresh();
+  p.gp.close();
+  ms += 1500;
+  while (frames.length) frames.shift()();
+  assert.equal(logs.length,1);
+});
+
+test("列表慢读允许手动重读一次，旧结果和离页计时器均不能覆盖新页", async () => {
+  const p = await page(2), list = p.api.list, waiting = [], timers = new Set();
+  p.gp.close();
+  p.sandbox.setTimeout = (fn, ms) => {
+    assert.ok(ms >= 500);
+    timers.add(fn);
+    return fn;
+  };
+  p.sandbox.clearTimeout = fn => timers.delete(fn);
+  p.api.list = args => new Promise(resolve => {
+    const snapshot = list(args);
+    waiting.push(() => resolve(snapshot));
+  });
+  await p.open();
+  assert.equal(timers.size,1);
+  const [slow] = timers;
+  slow();
+  assert.equal(waiting.length,1);
+  assert.match(p.records,/重新读取/);
+  p.rows[0].note = "第二次读取";
+  p.click("reload-page");
+  p.click("reload-page");
+  assert.equal(waiting.length,2);
+  waiting[1]();
+  await tick();
+  assert.match(p.records,/第二次读取/);
+  waiting[0]();
+  await tick();
+  assert.match(p.records,/第二次读取/);
+  assert.equal(timers.size,0);
+  p.gp.close();
+  await p.open();
+  const [late] = timers;
+  p.gp.close();
+  assert.equal(timers.size,0);
+  late();
+  waiting[2]();
+  await tick();
+  assert.equal(p.node("root").innerHTML,"");
+});
+
+test("订阅监控 · 剩余任务跨周期去重，保护只暂停对应队列，写入中显示统计时间",async()=>{
+  const p=await page(1);
+  p.api.subscriptionSettings=()=>({enabled:true,concurrency:20,manualConcurrency:5,minutes:60,plans:["PLUS"],planOptions:["PLUS"],version:4,counts:[]});
+  const row=(pending,bytes)=>({pending,bytes,protected:bytes>=8388608});
+  const activity=(rev,automatic,manual)=>({
+    ...lanes(19,5,20,2,{},rev),preparing:1,saving:automatic.pending+manual.pending,
+    outstanding:47+automatic.pending+manual.pending,
+    writes:{limitBytes:8388608,automatic,manual}
+  });
+  const snapshot={
+    at:9010,remaining:500000,unclaimed:499950,
+    activity:activity(4,row(2,8388608),row(1,2048)),
+    capacity:{saved:20,manualSaved:5,pendingWrites:3,estimatedPerHour:null},
+    groups:[60,360].map(minutes=>({minutes,total:250000,confirmed:0,automatic:0,noPaid:0,manualOnly:0,queued:249975,oldestAt:8900,waiting:0}))
+  };
+  const answers=[snapshot,
+    {deferred:true,activity:activity(5,row(1,4096),row(2,8388610))},
+    {deferred:true,activity:activity(6,row(3,8388609),row(2,8388610))},
+    {...snapshot,at:9021,remaining:47,unclaimed:0,groups:[],activity:activity(7,row(0,0),row(0,0))}];
+  p.api.subscriptionProgress=()=>answers.shift();
+  p.click("subscription-settings");
+  await tick();
+  const overview=()=>p.node("#gs-overview").innerHTML.replace(/<[^>]+>/g," ").replace(/\s+/g," ");
+  assert.match(overview(),/剩余任务.*500,000/);
+  assert.match(overview(),/未领取 499,950/);
+  assert.match(overview(),/待写入.*3.*自动 2.*手动 1/);
+  assert.match(overview(),/写入保护.*自动暂停补位/);
+  assert.match(overview(),/8 MiB/);
+  assert.ok(p.node("#gs-details").hidden);
+  p.events.change({target:{id:"gs-window",value:"360"}});
+  assert.match(overview(),/500,000/);
+  for(const status of [/手动暂停补位/,/两组暂停补位/]) {
+    p.click("subscription-retry-progress");
+    await tick();
+    assert.match(overview(),status);
+    assert.match(overview(),/上次统计/);
+    assert.match(overview(),/500,000/);
+  }
+  p.click("subscription-retry-progress");
+  await tick();
+  assert.match(overview(),/剩余任务.*47/);
+  assert.match(overview(),/写入保护.*正常/);
+  assert.doesNotMatch(overview(),/上次统计|暂停补位|500,000/);
+  p.gp.close();
+});
+
+test("订阅监控 · 无当前页事件也能解除保护，排空后复核剩余数并停止快速轮询",async()=>{
+  const p=await page(1),timers=new Map();
+  p.sandbox.setTimeout=(fn,ms)=>{timers.set(fn,ms);return fn;};
+  p.sandbox.clearTimeout=fn=>timers.delete(fn);
+  const run=async ms=>{
+    const fn=[...timers.keys()].find(f=>timers.get(f)===ms);
+    assert.ok(fn,"缺少计时器 "+ms);
+    timers.delete(fn);
+    await fn();
+    await tick();
+  };
+  const info=n=>({pending:n,bytes:n*8388608,protected:!!n});
+  const status=n=>({...lanes(0,0,0,0,{},n ? 1:2),saving:n,outstanding:n,
+    writes:{limitBytes:8388608,automatic:info(n),manual:info(0)}});
+  p.api.subscriptionSettings=()=>({enabled:true,concurrency:4,manualConcurrency:2,minutes:60,plans:[],planOptions:[],version:1,counts:[]});
+  let calls=0;
+  p.api.subscriptionProgress=()=>{
+    const left=calls++ ? 0 : 1;
+    return {at:9021+calls,activity:status(left),remaining:left,unclaimed:0,
+      capacity:{saved:4,manualSaved:2,pendingWrites:left,estimatedPerHour:null},groups:[]};
+  };
+  p.api.subscriptionActivity=({ids})=>{assert.equal(ids.length,0);return status(0);};
+  p.click("subscription-settings");
+  await tick();
+  const text=()=>p.node("#gs-overview").innerHTML.replace(/<[^>]+>/g," ").replace(/\s+/g," ");
+  assert.match(text(),/自动暂停补位/);
+  await run(2000);
+  assert.equal(calls,1);
+  assert.match(text(),/待写入 0.*正常.*上次统计/);
+  await run(600);
+  assert.match(text(),/剩余任务 0/);
+  assert.deepEqual([...timers.values()],[15000]);
+  p.click("close");
+  assert.equal(timers.size,0);
+  p.gp.close();
+});
+
+test("订阅监控 · 首次统计让位于写入时显示已知数据，不把未知数量显示为零",async()=>{
+  const p=await page(1);
+  p.api.subscriptionSettings=()=>({enabled:true,concurrency:20,manualConcurrency:5,minutes:60,plans:[],planOptions:[],version:1,counts:[]});
+  p.api.subscriptionProgress=()=>({deferred:true,activity:{...lanes(2),saving:4,outstanding:6,
+    writes:{limitBytes:8388608,automatic:{pending:4,bytes:16384,protected:false},manual:{pending:0,bytes:0,protected:false}}}});
+  p.click("subscription-settings");
+  await tick();
+  const text=p.node("#gs-overview").innerHTML.replace(/<[^>]+>/g," ");
+  assert.match(text,/剩余任务.*统计中/s);
+  assert.match(text,/已领取 6/);
+  assert.match(text,/待写入.*4/s);
+  assert.doesNotMatch(text,/未领取 0|NaN|undefined/);
+  p.gp.close();
+});
+
+test("订阅并发 · 迟到进度不覆盖输入，切换周期、越界与保存冲突", async()=>{
+  const p=await page(1), pending=[];
+  const ready={at:9000,activity:lanes(1,2,4,7),capacity:{saved:1,manualSaved:3,reason:null,pendingWrites:0,estimatedPerHour:null},
+    groups:[60,360].map((minutes,i)=>({minutes,total:10+i,automatic:5,confirmed:6,noPaid:1,manualOnly:1,queued:1,oldestAt:8900,waiting:1}))};
+  p.api.subscriptionSettings=()=>({enabled:false,concurrency:1,manualConcurrency:3,minutes:60,
+    plans:[],planOptions:["PLUS"],version:5,counts:[]});
+  p.api.subscriptionProgress=({version})=>{
+    assert.equal(version,5);
+    return new Promise(resolve=>pending.push(resolve));
+  };
+  let sent;
+  p.api.saveSubscriptionSettings=({settings})=>{sent={...settings};throw Error("conflict");};
+  const open=async()=>{p.click("subscription-settings");await tick();};
+  p.node("#gs-enabled").checked=false;
+  const field=p.node("#gs-limit");
+  field.id="gs-limit";
+  p.node(".gp-dialog .gp-body").append=()=>{};
+  p.node("#gp-error").scrollIntoView=()=>{};
+  await open();
+  field.value="2";
+  p.events.input({target:field});
+  p.click("close");
+  await open();
+  assert.equal(field.value,"1");
+  field.value="1.5";
+  p.events.input({target:field});
+  assert.equal(p.node(".gp-dialog button[type=submit]").disabled,true);
+  field.value="3";
+  p.events.input({target:field});
+  pending[0](ready);
+  await tick();
+  assert.equal(p.node("#gs-coverage").innerHTML,"");
+  pending[1](ready);
+  await tick();
+  assert.equal(field.value,"3");
+  assert.equal(p.node(".gp-dialog button[type=submit]").disabled,false);
+  assert.match(p.node("#gs-coverage").innerHTML,/60 分钟已确认/);
+  const original=p.node("#gs-running").innerHTML;
+  assert.match(original,/1 \/ 1/);
+  assert.match(original,/自动排队 4/);
+  assert.match(original,/手动排队 7/);
+  p.click("subscription-detail");
+  assert.match(p.node("#gs-details").innerHTML,/仅手动确认/);
+  p.events.change({target:{id:"gs-window",value:"360"}});
+  assert.match(p.node("#gs-coverage").innerHTML,/360 分钟已确认/);
+  assert.equal(p.node("#gs-running").innerHTML,original);
+  field.value="256";
+  const manual=p.node("#gs-manual-limit");
+  manual.id="gs-manual-limit";
+  manual.value="12";
+  p.events.input({target:manual});
+  p.submit();
+  await tick();
+  assert.equal(sent.concurrency,256);
+  assert.equal(sent.manualConcurrency,12);
+  assert.equal(sent.enabled,false);
+  assert.equal(sent.version,5);
+  assert.equal(field.value,"256");
+  assert.equal(manual.value,"12");
+  assert.match(p.node("#gp-error").textContent,/保存失败/);
+  p.click("close");
+  p.gp.close();
+});
+
+test("订阅并发 · 进度不可用不补零，仅改并发不读取账号列表或订阅行",async()=>{
+  const p=await page(1);
+  p.api.subscriptionSettings=()=>({enabled:false,minutes:60,plans:[],planOptions:[],version:3,counts:[],
+    concurrency:2,manualConcurrency:3});
+  p.api.subscriptionProgress=()=>{throw Error("private details");};
+  let changed;
+  p.node("#gs-enabled").checked=false;
+  p.api.saveSubscriptionSettings=({settings})=>{changed=settings;};
+  p.click("subscription-settings");
+  await tick();
+  assert.match(p.node("#gs-running").innerHTML,/进度暂不可用/);
+  assert.doesNotMatch(p.node("#gs-running").innerHTML,/排队 0|private/);
+  assert.match(p.node("#gs-running").innerHTML,/手动排队 —/);
+  assert.equal(p.node("#gs-coverage").innerHTML,"");
+  p.api.subscriptionProgress=()=>({at:12000,activity:lanes(),capacity:{saved:2,manualSaved:3,pendingWrites:0,estimatedPerHour:null,reason:null},groups:[]});
+  p.click("subscription-retry-progress");
+  await tick();
+  assert.match(p.node("#gs-running").innerHTML,/空闲/);
+  p.node("#gs-limit").value="1";
+  p.submit();
+  await tick();
+  assert.equal(changed.concurrency,1);
+  assert.equal(p.calls.filter(cmd=>cmd==="list").length,1);
+  assert.ok(!p.calls.includes("subscriptionRows"));
+  assert.equal(p.node(".gp-dialog").open,false);
+  p.gp.close();
+});
+
+test("订阅并发 · 有写入时保留旧快照，恢复后只重读进度，离开弹窗停止轮询",async()=>{
+  const p=await page(1),timers=new Map();
+  p.sandbox.setTimeout=(fn,ms)=>{timers.set(fn,ms);return fn;};
+  p.sandbox.clearTimeout=fn=>timers.delete(fn);
+  const run=async ms=>{
+    const fn=[...timers.keys()].find(f=>timers.get(f)===ms);
+    assert.ok(fn,"缺少计时器 "+ms);
+    timers.delete(fn);
+    fn();
+    await tick();
+  };
+  p.api.subscriptionSettings=()=>({enabled:true,minutes:60,plans:[],planOptions:[],version:2,counts:[],
+    concurrency:2,manualConcurrency:3});
+  const snapshot=confirmed=>({at:1000,activity:lanes(1),capacity:{saved:2,manualSaved:3,pendingWrites:0,estimatedPerHour:null},
+    groups:[{minutes:60,total:8,confirmed,automatic:confirmed,noPaid:0,manualOnly:0,queued:0,waiting:0}]});
+  const writing={deferred:true,pendingWrites:2,activity:{...lanes(),saving:2}};
+  const answers=[snapshot(2),writing,writing,writing,snapshot(5),writing,snapshot(7),writing];
+  p.api.subscriptionProgress=()=>answers.shift();
+  p.click("subscription-settings");
+  await tick();
+  p.click("subscription-detail");
+  assert.deepEqual([...timers.values()],[10000]);
+  assert.match(p.node("#gs-coverage").innerHTML,/2 \/ 8/);
+  await run(10000);
+  assert.match(p.node("#gs-writing").textContent,/待写入 2/);
+  assert.match(p.node("#gs-coverage").innerHTML,/2 \/ 8/);
+  await run(600);
+  await run(600);
+  assert.match(p.node("#gs-coverage").innerHTML,/2 \/ 8/);
+  assert.deepEqual([...timers.values()],[10000]);
+  await run(10000);
+  assert.match(p.node("#gs-coverage").innerHTML,/5 \/ 8/);
+  await run(10000);
+  await run(600);
+  assert.match(p.node("#gs-coverage").innerHTML,/7 \/ 8/);
+  await run(10000);
+  p.click("close");
+  assert.equal(timers.size,0);
+  assert.equal(answers.length,0);
+  assert.ok(!p.calls.includes("subscriptionRows"));
+  p.gp.close();
+});
+
+test("订阅并发 · 新页返回前大量后台通知只触发一次当前页核对", async()=>{
+  const p=await page(41);
+  let resolveList;
+  const seen=[], rows=[{id:"on-next"},{id:"damaged",damaged:true}];
+  const updates=p.sandbox.window.createGptSubscriptionUpdates({
+    state:{active:true,readOnly:false,items:[]},pageSize:20,find:()=>null,
+    api:(cmd,{ids})=>{
+      if (cmd==="list") return new Promise(resolve=>resolveList=resolve);
+      assert.equal(cmd,"subscriptionRows");
+      seen.push([...ids]);
+      return {items:{"on-next":{confirmedAt:3600}}};
+    }
+  },()=>assert.fail("不能改写旧页"));
+  const incoming=updates.readList({});
+  for (let i=0;i<1000;i++) updates.reload("other-"+i,true);
+  assert.equal(seen.length,0);
+  resolveList({accounts:rows,subscriptions:{items:{}}});
+  assert.equal((await incoming).subscriptions.items["on-next"].confirmedAt,3600);
+  assert.deepEqual(seen,[["on-next"]]);
+  updates.close();
+  p.gp.close();
+});
+
+test("订阅并发 · 同帧后台通知合并，旧页在途时新页仍能收到更新",async()=>{
+  const p=await page(41), list=p.api.list;
+  p.api.list=args=>({...list(args),subscriptions:{minutes:60,items:{}}});
+  await p.gp.refresh();
+  const queue=new Map(),seen=[];
+  let i=0,old;
+  p.sandbox.window.requestAnimationFrame=fn=>{queue.set(++i,fn);return i;};
+  p.sandbox.window.cancelAnimationFrame=i=>queue.delete(i);
+  const frame=async()=>{for (const fn of Array.from(queue.values())) fn();await tick();};
+  p.api.subscriptionRows=({ids})=>{
+    seen.push([...ids]);
+    if (seen.length===1) return new Promise(resolve=>old=resolve);
+    return {minutes:60,items:{a20:{until:1900000000,confirmedAt:1700000000}}};
+  };
+  const complete=(id,operation)=>p.events.progress({payload:{id,running:false,result:{operation,change:"account"}}});
+  complete("a0",1);
+  complete("a39",2);
+  await tick();
+  complete("a40",3);
+  assert.equal(seen.length,0);
+  await frame();
+  assert.deepEqual(seen[0].sort(),["a39","a40"]);
+  p.click("next");
+  await tick();
+  complete("a20",4);
+  await frame();
+  assert.deepEqual(seen[1],["a20"]);
+  old({minutes:60,items:{a40:{until:1}}});
+  await tick();
+  assert.equal(seen.length,2);
+  assert.equal(queue.size,0);
+  p.gp.close();
+});
+
+test("订阅设置先显示配置，迟到的统计只更新当前弹窗并使用最新的勾选", async () => {
+  const p = await page(2), pending = [];
+  p.api.subscriptionSettings = () => ({enabled:true,minutes:60,concurrency:1,manualConcurrency:3,plans:["PLUS"],planOptions:["PLUS"],version:7,counts:null});
+  p.api.subscriptionCounts = ({version}) => {
+    assert.equal(version,7);
+    return new Promise(resolve => pending.push(total => resolve([{plan:"PLUS",total,invalid:0,custom:false}])));
+  };
+  const root = p.node("root"), plan = {dataset:{plan:"PLUS"},nextElementSibling:{}};
+  root.querySelectorAll = selector => selector === ".gs-plans input" || selector === ".gs-plans input:checked" ? [plan] : [];
+  const open = async () => {
+    p.click("subscription-settings");
+    await tick();
+    assert.ok(p.node(".gp-dialog").open);
+    assert.match(p.node("#gs-summary").textContent,/统计/);
+    assert.doesNotMatch(p.node(".gp-dialog").innerHTML,/Plus<span>0<\/span>/);
+  };
+  await open();
+  p.click("close");
+  await open();
+  pending[0](100);
+  await tick();
+  assert.equal(plan.nextElementSibling.textContent,undefined);
+  p.node("#gs-enabled").checked = false;
+  pending[1](24);
+  await tick();
+  assert.equal(String(plan.nextElementSibling.textContent),"24");
+  assert.match(p.node("#gs-summary").innerHTML,/预计刷新 0 个/);
+  assert.match(p.node("#gs-summary").innerHTML,/暂停 24/);
+  p.click("close");
+  p.api.subscriptionSettings = () => ({enabled:true,minutes:60,concurrency:1,manualConcurrency:3,plans:[],planOptions:["PLUS"],counts:[]});
+  p.click("subscription-settings");
+  await tick();
+  assert.match(p.node("#gs-summary").innerHTML,/预计刷新 0 个/);
+  assert.equal(pending.length,2);
+  p.gp.close();
+});
+
+test("订阅套餐同步 · 跨页变动合并统计，旧统计不覆盖草稿，关闭后不再补读", async () => {
+  const p = await page(2), pending = [], timers = new Set();
+  const groups = (plus,pro) => [{plan:"PLUS",total:plus,custom:false,invalid:0},
+    {plan:"PRO",total:pro,custom:false,invalid:0}];
+  const plans = ["PLUS","PRO"].map(plan=>({dataset:{plan},checked:plan==="PLUS",nextElementSibling:{}}));
+  p.node("root").querySelectorAll = selector => selector===".gs-plans input" ? plans :
+    selector===".gs-plans input:checked" ? plans.filter(el=>el.checked) : [];
+  p.api.subscriptionSettings = () => ({enabled:true,minutes:60,concurrency:2,manualConcurrency:3,
+    plans:["PLUS"],planOptions:["PLUS","PRO"],version:7,counts:groups(2,3)});
+  p.api.subscriptionCounts = ({version}) => {
+    assert.equal(version,7);
+    return new Promise(resolve=>pending.push(resolve));
+  };
+  const notify = operation => p.events.progress({payload:{id:"off-page-"+operation,
+    running:false,result:{operation,change:"plan"}}});
+  const fire = () => {
+    assert.equal(timers.size,1);
+    const [next]=timers;
+    timers.delete(next);
+    next();
+  };
+  p.sandbox.setTimeout = (fn,ms) => {
+    if (ms!==500) return setTimeout(fn,ms);
+    timers.add(fn);
+    return fn;
+  };
+  p.sandbox.clearTimeout = id => { if (!timers.delete(id)) clearTimeout(id); };
+  p.click("subscription-settings");
+  await tick();
+  p.node("#gs-enabled").checked = true;
+  p.node("#gs-period").value = "35";
+  plans[0].checked=false;
+  plans[1].checked=true;
+  for(let i=1;i<=60;i++) notify(i);
+  fire();
+  assert.equal(pending.length,1);
+  notify(61);
+  pending.shift()(groups(2,3));
+  await tick();
+  assert.equal(plans[0].nextElementSibling.textContent,undefined);
+  fire();
+  pending.shift()(groups(1,4));
+  await tick();
+  assert.deepEqual(plans.map(el=>String(el.nextElementSibling.textContent)),["1","4"]);
+  assert.match(p.node("#gs-summary").innerHTML,/预计刷新 4 个/);
+  assert.equal(p.node("#gs-period").value,"35");
+  assert.equal(p.calls.filter(action=>action==="subscriptionCounts").length,2);
+  assert.ok(!p.calls.includes("subscriptionRows"));
+  assert.equal(p.queries.length,1);
+  // 保存失败后弹窗仍在，期间发生的套餐变化也必须补读。
+  let rejectSave;
+  p.api.saveSubscriptionSettings = () => new Promise((_,reject)=>{rejectSave=reject;});
+  p.node(".gp-dialog .gp-body").append = () => {};
+  p.node("#gp-error").scrollIntoView = () => {};
+  p.submit({});
+  await tick();
+  notify(62);
+  assert.equal(timers.size,0);
+  rejectSave(new Error("save failed"));
+  await tick();
+  fire();
+  pending.shift()(groups(0,5));
+  await tick();
+  assert.match(p.node("#gs-summary").innerHTML,/预计刷新 5 个/);
+  assert.equal(p.node("#gs-period").value,"35");
+  notify(63);
+  p.click("close");
+  notify(64);
+  assert.equal(timers.size,0);
+  p.gp.close();
+});
+
+test("统计失败只重试数字，保存失败后也能看到并使用已返回的统计", async () => {
+  const p = await page(1);
+  let finishCount, failSave;
+  p.api.subscriptionSettings = () => ({enabled:true,minutes:60,concurrency:1,manualConcurrency:3,plans:[],planOptions:["PLUS"],version:2,counts:null});
+  p.api.subscriptionCounts = () => { throw new Error("internal"); };
+  p.click("subscription-settings");
+  await tick();
+  assert.match(p.node("#gs-summary").innerHTML,/重新统计/);
+  p.node("#gs-period").value = "35";
+  p.node("#gs-enabled").checked = true;
+  p.api.subscriptionCounts = () => new Promise(resolve => { finishCount = resolve; });
+  p.api.saveSubscriptionSettings = () => new Promise((_,reject) => { failSave = reject; });
+  p.click("subscription-recount");
+  p.click("subscription-recount");
+  p.node(".gp-dialog .gp-body").append = () => {};
+  p.node("#gp-error").scrollIntoView = () => {};
+  p.submit({});
+  await tick();
+  finishCount([{plan:"PLUS",total:25,invalid:0,custom:true}]);
+  await tick();
+  failSave(new Error("internal"));
+  await tick();
+  assert.equal(p.calls.filter(a => a==="subscriptionSettings").length,1);
+  assert.equal(p.calls.filter(a => a==="subscriptionCounts").length,2);
+  assert.equal(p.node("#gs-period").value,"35");
+  assert.match(p.node("#gs-summary").innerHTML,/预计刷新 25 个/);
+  p.gp.close();
+});
+
+test("快速切换复用一个订阅监听，离页不读数据，停留在其他页会注销", async () => {
+  const p = await page(1), list = p.api.list;
+  p.gp.close();
+  const timers = new Map();
+  p.sandbox.setTimeout = (fn,ms) => { timers.set(fn,ms); return fn; };
+  p.sandbox.clearTimeout = fn => timers.delete(fn);
+  let starts = 0, stops = 0, callback;
+  p.sandbox.window.__TAURI__.event.listen = async (name, fn) => {
+    assert.equal(name,"gpt-subscription");
+    starts++;
+    callback = fn;
+    return () => { stops++; };
+  };
+  p.api.list = args => ({...list(args),subscriptions:{minutes:60,items:{}}});
+  for (let i=0;i<5;i++) {
+    await p.open();
+    assert.equal(timers.size,0);
+    p.gp.close();
+    callback({payload:{id:"a0",result:{change:"page"}}});
+    await tick();
+    assert.equal(p.node("root").innerHTML,"");
+    assert.equal(stops,0);
+    assert.equal(timers.size,1);
+  }
+  assert.equal(starts,1);
+  assert.equal(p.calls.filter(c=>c==="subscriptionRows").length,0);
+  const [[end,ms]] = timers;
+  assert.ok(ms>0 && ms<=2000);
+  end();
+  await tick();
+  assert.equal(stops,1);
+  await p.open();
+  assert.equal(starts,2);
+  p.gp.close();
+});
+
+test("手动刷新订阅期间离开再进入，复用在途请求，完成后只补读当前页的订阅", async () => {
+  const p = await page(1);
+  const a = Object.assign(p.rows[0], {status:"available",hasSession:true,token:{value:true}});
+  let visible, markup="", activity=lanes();
+  const row={contains:()=>false,set outerHTML(html){markup=html;}};
+  p.node("root").querySelectorAll=selector=>selector===".gp-card[data-id]" ?
+    [{dataset:{id:a.id},querySelector:()=>row}] : [];
+  p.api.subscriptionActivity=()=>activity;
+  p.api.refreshSubscription=()=>activity=lanes(0,1,0,0,{[a.id]:{owner:"manual",phase:"querying"}},2);
+  p.api.subscriptionRows = ({ids}) => {
+    visible = Array.from(ids);
+    return {minutes:60,items:{}};
+  };
+  await p.gp.refresh();
+  p.click("subscription-refresh",a.id);
+  await tick();
+  p.gp.close();
+  markup="";
+  await p.open();
+  assert.match(markup,/正在刷新订阅信息/);
+  p.click("subscription-refresh",a.id);
+  assert.equal(p.calls.filter(cmd => cmd === "refreshSubscription").length,1);
+  const count = p.queries.length;
+  activity=lanes(0,0,0,0,{},3);
+  p.events.progress({payload:{id:a.id,running:false,revision:3,result:{operation:1,change:"account"}}});
+  await tick();
+  assert.deepEqual(visible,[a.id]);
+  assert.equal(p.queries.length,count);
+  p.gp.close();
+  await p.open();
+  assert.doesNotMatch(p.card(a.id),/正在刷新订阅信息/);
+  p.gp.close();
+});
+
+test("订阅排队 · 窗口通知中断时按位置恢复并只补读完成账号，不重发查询", async()=>{
+  const p=await page(2);
+  const a=Object.assign(p.rows[0],{status:"available",hasSession:true,token:{value:true}});
+  const timers=new Map(), seen=[];
+  p.sandbox.setTimeout=(fn,ms)=>{timers.set(fn,ms);return fn;};
+  p.sandbox.clearTimeout=fn=>timers.delete(fn);
+  p.sandbox.window.__TAURI__.event.listen=async()=>{throw Error("no event channel");};
+  let markup="", activity=lanes();
+  const row={contains:()=>false,set outerHTML(html){markup=html;}};
+  p.node("root").querySelectorAll=selector=>selector===".gp-card[data-id]" ?
+    [{dataset:{id:a.id},querySelector:()=>row}] : [];
+  p.api.subscriptionActivity=()=>activity;
+  p.api.refreshSubscription=()=>activity=lanes(0,1,0,1,{[a.id]:{owner:"manual",phase:"queued",position:1}},2);
+  p.api.subscriptionRows=({ids})=>{
+    seen.push(Array.from(ids));
+    return {minutes:60,items:{[a.id]:{confirmedAt:1000,until:null,schedule:{mode:"off"}}}};
+  };
+  await p.gp.refresh();
+  const poll=async () => {
+    const timer=Array.from(timers).find(([,ms])=>ms===90 || ms===2000);
+    assert.ok(timer);
+    await timer[0]();
+    await tick();
+  };
+  p.click("subscription-refresh",a.id);
+  await tick();
+  assert.match(markup,/手动排队 · 第 1 位/);
+  activity=lanes(0,1,0,0,{[a.id]:{owner:"manual",phase:"querying"}},3);
+  await poll();
+  assert.match(markup,/正在刷新订阅信息/);
+  activity=lanes(0,0,0,0,{},5);
+  await poll();
+  assert.doesNotMatch(markup,/正在刷新订阅信息|排队/);
+  assert.match(markup,/无付费订阅 · 已确认/);
+  assert.deepEqual(seen,[[a.id]]);
+  assert.equal(p.calls.filter(cmd=>cmd==="refreshSubscription").length,1);
+  p.gp.close();
+});
+
+test("订阅套餐同步 · 卡片和列表局部更新，详情与编辑中保留输入和原到期日", async () => {
+  const p = await page(2), list = p.api.list, at = Math.floor(Date.now()/1000);
+  const a = Object.assign(p.rows[0],{status:"available",hasSession:true,token:{value:true},
+    plan:"PLUS",planAt:at-200,planSource:"token",planError:"旧套餐错误"});
+  p.api.list = args => ({...list(args),subscriptions:{minutes:60,items:{}}});
+  await p.gp.refresh();
+  const initial = p.records, row = {contains:()=>false}, badge = {dataset:{plan:a.plan}};
+  const selectors = {".gs-row":row,".gp-meta .plan-badge":badge,".gp-plan-note":{remove(){removed++;}}};
+  let removed = 0, plan = "PRO";
+  const card = {dataset:{id:a.id},querySelector:selector=>selectors[selector]};
+  p.node("root").querySelectorAll = selector => selector===".gp-card[data-id]" ? [card] : [];
+  const seen = [];
+  p.api.subscriptionRows = ({ids}) => {
+    seen.push(Array.from(ids));
+    return {minutes:60,items:{[a.id]:{schedule:{mode:"follow"},failure:"network",pause:"plan",
+      until:at+43200,confirmedAt:at-100}},plans:{[a.id]:{plan,planAt:at,planSource:"subscription",planError:""}}};
+  };
+  const notify = operation => p.events.progress({payload:{id:a.id,running:false,result:{operation,change:"plan"}}});
+  p.click("details",a.id);
+  assert.match(p.node(".gp-dialog").innerHTML,/后台登录会话（Token 校验）/);
+  notify(1);
+  notify(1);
+  await tick();
+  assert.match(badge.outerHTML,/data-plan="PRO"/);
+  assert.equal(removed,1);
+  for (const label of ["本次未确认","原到期","套餐未勾选"]) assert.ok(row.outerHTML.includes(label),label);
+  const detail=p.node(".gp-body").innerHTML;
+  for (const label of ["PRO","订阅刷新","本次未确认","原到期"]) assert.ok(detail.includes(label),label);
+  assert.doesNotMatch(detail,/旧套餐错误/);
+  p.click("close");
+  p.click("list");
+  p.click("edit",a.id);
+  p.node("#gp-note").value = "正在填写的备注";
+  plan = "TEAM";
+  notify(2);
+  await tick();
+  assert.match(badge.outerHTML,/data-plan="TEAM"/);
+  assert.match(p.node("#gp-plan").innerHTML,/data-plan="TEAM"/);
+  assert.equal(p.node("#gp-note").value,"正在填写的备注");
+  assert.equal(p.records,initial);
+  assert.deepEqual(seen,[[a.id],[a.id]]);
+  assert.equal(p.queries.length,2);
+  assert.ok(p.calls.every(call=>["subscriptionActivity","subscriptionRows","list"].includes(call)));
+  p.gp.close();
+});
+
+test("旧列表晚于订阅刷新返回，保留新日期和新授权限制", async () => {
+  const p = await page(2);
+  const a = Object.assign(p.rows[0],{status:"available",hasSession:true,token:{value:true},
+    plan:"PLUS",planAt:100,planSource:"token"});
+  const list = p.api.list, at = Math.floor(Date.now()/1000);
+  const panel = days => ({minutes:60,items:{[a.id]:{until:at+86400*days,confirmedAt:at}}});
+  p.api.list = args => ({...list(args),subscriptions:panel(7)});
+  await p.gp.refresh();
+  let release;
+  const original = p.api.list;
+  p.api.list = args => new Promise(resolve => {release = () => resolve(original(args));});
+  const loading = p.gp.refresh();
+  await tick();
+  p.api.subscriptionRows = () => ({...panel(15),
+    plans:{[a.id]:{plan:"PRO",planAt:100,planSource:"subscription",planError:""}}});
+  p.events.progress({payload:{id:a.id,running:false,result:{operation:1,change:"plan"}}});
+  await tick();
+  a.status = "retired";
+  release();
+  await loading;
+  await tick();
+  assert.match(p.card(a.id),/订阅剩余 15 天/);
+  assert.match(p.card(a.id),/data-plan="PRO"/);
+  assert.equal(p.calls.filter(action => action === "subscriptionRows").length,1);
+  assert.match(p.card(a.id),/请先确认账号授权/);
+  p.gp.close();
+});
+
+test("手动和自动刷新共享结果，两种通知顺序都只补读一次变更账号", async () => {
+  const p = await page(20), list = p.api.list;
+  const a = Object.assign(p.rows[0],{status:"available",hasSession:true,token:{value:true}});
+  p.api.list = args => ({...list(args),subscriptions:{minutes:60,items:{}}});
+  await p.gp.refresh();
+  const seen = [];
+  p.api.subscriptionRows = ({ids}) => {
+    seen.push(Array.from(ids));
+    return {minutes:60,items:{}};
+  };
+  const notify = (id,result) => p.events.progress({payload:{id,running:false,result,revision:3*result.operation}});
+  for (const operation of [1,2]) {
+    let done;
+    p.api.refreshSubscription = () => new Promise(resolve => {done = resolve;});
+    p.click("subscription-refresh",a.id);
+    await tick();
+    const result = {operation,change:"account"};
+    p.events.progress({payload:{id:a.id,running:true,revision:3*operation-1}});
+    if (operation === 1) notify(a.id,result);
+    done(lanes(0,0,0,1,{[a.id]:{owner:"manual",phase:"queued",position:1}},3*operation-2));
+    await tick();
+    if (operation === 2) notify(a.id,result);
+    notify(a.id,result);
+    await tick();
+    assert.equal(seen.length,operation);
+    assert.deepEqual(seen.at(-1),[a.id]);
+  }
+  notify(a.id,{operation:3,change:"skipped"});
+  notify("offscreen",{operation:4,change:"account"});
+  await tick();
+  assert.equal(seen.length,2);
+  notify(a.id,{operation:5,change:"account"});
+  notify("a1",{operation:6,change:"account"});
+  await tick();
+  assert.deepEqual(seen[2].sort(),["a0","a1"]);
+  notify("offscreen",{operation:7,change:"page"});
+  await tick();
+  assert.equal(seen.length,4);
+  assert.equal(seen[3].length,20);
+  p.gp.close();
+});
+
+test("局部订阅读取晚于翻页或离开返回，不污染新一页", async () => {
+  const p = await page(41), list=p.api.list;
+  p.api.list = args => ({...list(args),subscriptions:{minutes:60,items:{}}});
+  await p.gp.refresh();
+  let done;
+  p.api.subscriptionRows = () => new Promise(resolve => {done = resolve;});
+  const start = id => p.events.progress({payload:{id,running:false,result:{operation:5,change:"account"}}});
+  start("a40");
+  await tick();
+  p.click("next");
+  await tick();
+  done({minutes:60,proxyBlocked:true,items:{}});
+  await tick();
+  assert.doesNotMatch(p.node("#gs-notice").innerHTML,/订阅刷新已暂停/);
+  start("a20");
+  await tick();
+  p.gp.close();
+  done({minutes:60,proxyBlocked:true,items:{}});
+  await p.open();
+  assert.doesNotMatch(p.node("#gs-notice").innerHTML,/订阅刷新已暂停/);
+  p.gp.close();
+});
 
 async function sessionPage() {
   const p = await page(2);
@@ -502,8 +1271,13 @@ test("GPT 重进先按最新隐私设置请求一页，读取期间准备房卡�
 async function idlePage() {
   const p = await page();
   const timers = new Map(), calls = [], inputs = new EventTarget();
+  const frames = [], classes = new Set();
   let now = 0;
   const {sandbox} = p, core = sandbox.window.__TAURI__.core;
+  sandbox.window.requestAnimationFrame = fn => frames.push(fn);
+  sandbox.document.documentElement = {classList:{
+    add:key => classes.add(key), remove:key => classes.delete(key), contains:key => classes.has(key)
+  }};
   const invoke = core.invoke;
   core.invoke = async (name,args) => {
     if (name === "gpt_command") return invoke(name,args);
@@ -522,8 +1296,109 @@ async function idlePage() {
     now += ms;
     for (const [fn,at] of [...timers]) if (at <= now) { timers.delete(fn); fn(); }
   }
-  return {p,calls,inputs,timers,advance};
+  return {p,calls,inputs,timers,advance,classes,frame:() => frames.splice(0).forEach(fn => fn())};
 }
+
+test("快速往返不反复安装全局输入监听，离页等待期间重进会撤销候选计时", async () => {
+  const {p,inputs,timers,advance} = await idlePage();
+  for (let i=0;i<8;i++) {
+    p.gp.close();
+    advance(200);
+    assert.equal(getEventListeners(inputs,"pointermove").length,0);
+    await p.open();
+    assert.equal(timers.size,0);
+  }
+  p.gp.close();
+  advance(1500);
+  assert.equal(getEventListeners(inputs,"pointermove").length,1);
+  await p.open();
+  assert.equal(getEventListeners(inputs,"pointermove").length,0);
+  assert.equal(timers.size,0);
+});
+
+async function switchQuickly(p,advance,count = 5) {
+  for (let i = 0; i < count; i++) {
+    if (i) { advance(240); await p.open(); }
+    p.gp.close();
+  }
+}
+
+test("连续快速切页后只在最后一次离页空闲满 12 秒回收，普通访问仍等一分钟", async () => {
+  const {p,calls,advance,timers} = await idlePage();
+  await switchQuickly(p,advance);
+  advance(11999);
+  assert.deepEqual(calls,[]);
+  advance(1);
+  assert.deepEqual(calls,["release_idle_gpt_view"]);
+  assert.equal(timers.size,0);
+  await p.open();
+  p.gp.close();
+  advance(59999);
+  assert.equal(calls.length,1);
+  advance(1);
+  assert.equal(calls.length,2);
+});
+
+test("快速切页后操作其他页面按普通空闲时间等待，返回 GPT 撤销回收", async () => {
+  const {p,calls,advance,inputs} = await idlePage();
+  await switchQuickly(p,advance);
+  advance(2000);
+  inputs.dispatchEvent(new Event("keydown"));
+  advance(59999);
+  assert.deepEqual(calls,[]);
+  advance(1);
+  assert.equal(calls.length,1);
+  await p.open();
+  await switchQuickly(p,advance);
+  advance(11999);
+  await p.open();
+  advance(65000);
+  assert.equal(calls.length,1);
+  assert.equal(getEventListeners(inputs,"keydown").length,0);
+});
+
+test("少量切页和中途停留不累计为连续快速进出", async () => {
+  const {p,calls,advance} = await idlePage();
+  await switchQuickly(p,advance,4);
+  advance(12001);
+  assert.deepEqual(calls,[]);
+  await p.open();
+  await switchQuickly(p,advance,4);
+  advance(59999);
+  assert.deepEqual(calls,[]);
+  advance(1);
+  assert.deepEqual(calls,["release_idle_gpt_view"]);
+});
+
+test("快速切换仅在进入 GPT 这一帧跳过导航过渡，离页保留原动画", async () => {
+  const {p,advance,frame,classes} = await idlePage();
+  await switchQuickly(p,advance,4);
+  assert.equal(classes.size,0);
+  advance(200);
+  await p.open();
+  p.gp.close();
+  assert.equal(classes.size,0);
+  advance(200);
+  await p.open();
+  assert.ok(classes.has("gp-quick-tabs"));
+  frame();
+  assert.ok(classes.has("gp-quick-tabs"));
+  frame();
+  assert.equal(classes.size,0);
+  p.gp.close();
+  assert.equal(classes.size,0);
+  advance(200);
+  await p.open();
+  assert.ok(classes.has("gp-quick-tabs"));
+  p.gp.close();
+  assert.equal(classes.size,0);
+  frame(); frame();
+  advance(2100);
+  await p.open();
+  assert.equal(classes.size,0);
+  p.gp.close();
+  assert.equal(classes.size,0);
+});
 
 test("GPT 离页后连续空闲一分钟只提示一次，操作期间顺延，重进撤销", async () => {
   const {p,calls,inputs,timers,advance} = await idlePage();
@@ -883,6 +1758,7 @@ test("登录已确认时报告、卡片和详情一致，只刷新列表一次",
   const a = p.rows[0];
   a.token = {checkedAt:100,value:false,error:"上一次失败"};
   await p.gp.refresh();
+  await tick();
   const tasks = [];
   p.api.run = ({kind}) => {
     tasks.push(kind);
@@ -896,7 +1772,8 @@ test("登录已确认时报告、卡片和详情一致，只刷新列表一次",
   p.submit();
   await tick();
   assert.deepEqual(tasks,["login"]);
-  assert.deepEqual(p.calls.slice(before),["run","list"]);
+  // 登录成功后，新列表会读取一次本地订阅队列，不应额外发起订阅刷新。
+  assert.deepEqual(p.calls.slice(before),["run","list","subscriptionActivity"]);
   assert.equal(p.report,"");
   assert.match(p.card(a.id),/登录成功.*Token 有效.*PLUS/);
   assert.match(copy,/自动校验 Token.*套餐/);
@@ -920,6 +1797,8 @@ test("试用查询失败后，卡片和详情仍显示前置校验确认的 Toke
     token:{error:"旧的 Token 错误"},plan:"FREE",planError:"旧套餐错误",
     trial:{value:false,checkedAt:stamp - 3600}});
   await p.gp.refresh();
+  // 先等初始列表的订阅状态查询完成，再记录本次试用检查的调用。
+  await tick();
   p.api.run = ({kind}) => {
     assert.equal(kind,"trial");
     Object.assign(a,{status:"available",
@@ -930,7 +1809,7 @@ test("试用查询失败后，卡片和详情仍显示前置校验确认的 Toke
   };
   const before = p.calls.length;
   p.click("trial",a.id); p.submit(); await tick();
-  assert.deepEqual(p.calls.slice(before),["run","list"]);
+  assert.deepEqual(p.calls.slice(before),["run","list","subscriptionActivity"]);
   p.click("details",a.id);
   const details = p.node(".gp-dialog").innerHTML;
   for (const html of [p.card(a.id),details]) {

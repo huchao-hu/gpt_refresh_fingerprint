@@ -2,6 +2,12 @@
 use super::R;
 use serde_json::Value;
 
+mod query;
+mod runner;
+pub(super) use query::{Failure, Lookup};
+pub(crate) use runner::start;
+pub(super) use runner::Refreshes;
+
 const AMBIGUOUS: &str = "未能唯一确认当前工作区，已保留上次结果";
 const INVALID: &str = "账号资料格式异常";
 
@@ -58,6 +64,13 @@ fn tier(value: &Value) -> Option<&'static str> {
     .find_map(gpt_refresh_core::infra::plan_summary::explicit_plan)
 }
 
+// 权益和订阅明细可能同时提供套餐和账号档位，优先使用明确的订阅套餐。
+fn subscription_tier(value: &Value) -> Option<&'static str> {
+    text(&value["subscription_plan"])
+        .and_then(gpt_refresh_core::infra::plan_summary::explicit_plan)
+        .or_else(|| tier(value))
+}
+
 /// 优先选择已绑定的工作区，不能把同邮箱的另一个团队套餐写入当前账号。
 pub(super) fn plan(data: &Value, email: &str, workspace: &str) -> Option<&'static str> {
     let entry = if data.is_array() || data.get("accounts").is_some() {
@@ -83,9 +96,7 @@ pub(super) fn plan(data: &Value, email: &str, workspace: &str) -> Option<&'stati
     }
     let entitlement = &entry["entitlement"];
     let account_tier = tier(account).or_else(|| tier(entry));
-    let subscription = text(&entitlement["subscription_plan"])
-        .and_then(gpt_refresh_core::infra::plan_summary::explicit_plan)
-        .or_else(|| tier(entitlement));
+    let subscription = subscription_tier(entitlement);
     let expires = entitlement
         .get("expires_at")
         .filter(|v| !v.is_null())

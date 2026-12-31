@@ -7,6 +7,15 @@ use crate::gpt::model::{CommitError, Session};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::path::Path;
 
+// 两条写入路径的第 9 至 15 个参数一致。订阅和 Token 可能在同一秒确认：
+// 比较任务开始时看到的套餐，保留并发写入的新结论，同时正常保存 Token 和试用结果。
+const PLAN_UPDATE: &str = "(plan,plan_at,plan_source,plan_error)=(
+    SELECT coalesce(?9,plan),coalesce(?10,plan_at),coalesce(?11,plan_source),coalesce(?12,plan_error)
+    WHERE ?15 OR plan_source<>'subscription' OR plan_at<?10
+       OR ((plan,plan_at) IS (?13,?14) AND (?10 IS NULL OR plan_at=?10))
+    UNION ALL SELECT plan,plan_at,plan_source,plan_error LIMIT 1
+)";
+
 impl PendingTask {
     pub(in crate::gpt) fn update_activity_authorization(
         &mut self,
@@ -93,7 +102,11 @@ impl PendingTask {
             .map_err(sql_error)?
             .flatten()
             .ok_or(CommitError::Stale)?;
-        let pending = Self { account, kind };
+        let pending = Self {
+            account,
+            kind,
+            prior_subscription: None,
+        };
         if pending.restriction_key().2 != expected {
             return Err(CommitError::Stale);
         }
@@ -127,6 +140,17 @@ impl PendingTask {
         let _stage = start(Stage::Write);
         let row = &self.account;
         let a = &row.info;
+        let has_plan = !a.plan.is_empty();
+        let previous = self.prior_subscription.as_ref();
+        let plan = params![
+            has_plan.then_some(&a.plan),
+            has_plan.then_some(a.plan_at),
+            has_plan.then_some(&a.plan_source),
+            (has_plan || !a.plan_error.is_empty()).then_some(&a.plan_error),
+            previous.map(|(name, _)| name),
+            previous.map(|(_, at)| *at),
+            self.kind == Kind::Login,
+        ];
         if let Some(reason) = a.official_reason {
             // task_account 不载入旧原因。仅本次明确拒绝走这里，清掉对应入口的中断标记。
             // 递增版本让更早的任务失效，即使原会话内容完全相同也不能解除限制。
@@ -138,11 +162,10 @@ impl PendingTask {
             // 仅试用查询前已经确认的资料可作为历史保存。禁用时不写入新会话或试用结论。
             let verified = self.kind == Kind::Trial && a.token.value == Some(true);
             let history = if verified {
-                ",token_value=1,token_checked_at=?8,token_attempted_at=?8,token_error='',token_cancelled=0,
-                 plan=coalesce(?9,plan),plan_at=coalesce(?10,plan_at),plan_source=coalesce(?11,plan_source),
-                 plan_error=?12,refreshed_at=coalesce(?13,refreshed_at)"
+                format!(",token_value=1,token_checked_at=?8,token_attempted_at=?8,token_error='',token_cancelled=0,
+                 {PLAN_UPDATE},refreshed_at=coalesce(?16,refreshed_at)")
             } else {
-                ""
+                String::new()
             };
             let key = params![
                 reason.code(),
@@ -153,19 +176,13 @@ impl PendingTask {
                 row.revision,
                 initial
             ];
-            let has_plan = !a.plan.is_empty();
-            let extra: &[&dyn rusqlite::ToSql] = if verified {
-                params![
-                    a.token.checked_at,
-                    has_plan.then_some(&a.plan),
-                    has_plan.then_some(a.plan_at),
-                    has_plan.then_some(&a.plan_source),
-                    a.plan_error,
-                    (a.refreshed_at != 0).then_some(a.refreshed_at)
-                ]
-            } else {
-                &[]
-            };
+            let checked = params![a.token.checked_at];
+            let refreshed = params![(a.refreshed_at != 0).then_some(a.refreshed_at)];
+            let extra = checked
+                .iter()
+                .chain(plan)
+                .chain(refreshed)
+                .filter(|_| verified);
             return conn
                 .query_row(
                     &format!(
@@ -224,7 +241,6 @@ impl PendingTask {
         }
 
         // 未取得的新值用 NULL 表示，SQL 保留库中最新的确认值。重新登录会重置续期时间。
-        let has_plan = !a.plan.is_empty();
         let refresh = self.kind == Kind::Login || a.refreshed_at != 0;
         let common = params![
             a.status.key(),
@@ -233,14 +249,10 @@ impl PendingTask {
             a.token.cancelled,
             a.token.checked_at,
             a.token.value,
-            has_plan.then_some(&a.plan),
-            has_plan.then_some(a.plan_at),
-            has_plan.then_some(&a.plan_source),
-            (has_plan || !a.plan_error.is_empty()).then_some(&a.plan_error),
             refresh.then_some(a.refreshed_at),
             a.expires_at,
-            a.renewable
         ];
+        let renewable = params![a.renewable];
         let extra: &[&dyn rusqlite::ToSql] = match self.kind {
             Kind::Login => params![a.login_at, a.login_error, a.login_cancelled],
             Kind::Token => &[],
@@ -255,7 +267,13 @@ impl PendingTask {
         let changed = !row.session.is_empty() || (!prior.is_empty() && !row.has_session);
         let secret: &[&dyn rusqlite::ToSql] = if changed { params![row.session] } else { &[] };
         let key = params![a.id, a.email, prior, row.revision, initial];
-        let args = common.iter().chain(extra).chain(secret).chain(key);
+        let args = common
+            .iter()
+            .chain(plan)
+            .chain(renewable)
+            .chain(extra)
+            .chain(secret)
+            .chain(key);
         conn.query_row(
             result_sql(self.kind, changed),
             rusqlite::params_from_iter(args),
@@ -278,8 +296,7 @@ fn result_sql(kind: Kind, changed: bool) -> &'static str {
         ].map(|extra| ["", ", session=?"].map(|secret| format!(
             "UPDATE accounts SET status=?,
             token_attempted_at=?,token_error=?,token_cancelled=?,token_checked_at=?,token_value=?,
-            plan=coalesce(?,plan),plan_at=coalesce(?,plan_at),plan_source=coalesce(?,plan_source),
-            plan_error=coalesce(?,plan_error),refreshed_at=coalesce(?,refreshed_at),expires_at=?,renewable=?
+            refreshed_at=coalesce(?,refreshed_at),expires_at=?,{PLAN_UPDATE},renewable=?
             {extra}{secret}
             WHERE id=? AND email=? AND session=? AND revision=? AND state=? RETURNING state"
         )))

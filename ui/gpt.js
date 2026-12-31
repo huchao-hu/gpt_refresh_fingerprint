@@ -22,7 +22,7 @@
   const tasks = window.createGptTasks(core,page);
   const dialogs = window.createGptDialogs(core,page,tasks.run);
   const {changePage, refresh, search, resetSelection, dismissIssue} = page;
-  const {dismiss, editor, showDetails, connection, matchEmail, error} = dialogs;
+  const {dismiss, editor, showDetails, connection, matchEmail, error, subscriptions} = dialogs;
 
   function conceal() {
     revealVersion++;
@@ -38,26 +38,37 @@
   }
   function maskAll() { conceal(); dialogs.mask(); }
   window.addEventListener("blur", maskAll);
-  document.addEventListener("visibilitychange", () => { if (document.hidden) maskAll(); });
+  document.addEventListener("visibilitychange", () => {
+    subscriptions.progress.visibility();
+    if (document.hidden) maskAll();
+    else subscriptions.tick();
+  });
+  // 只复用固定标记，不保留离页后的控件、账号和输入内容。
+  let shellHTML;
   function shell() {
-    root.innerHTML = `<div class="gp-toolbar">
+    shellHTML ??= `<div class="gp-toolbar">
       <label class="gp-search">${icon("search")}<input type="search" aria-label="搜索账号" placeholder="搜索邮箱或备注"></label>
       <select aria-label="筛选账号状态"><option value="">全部状态</option>
         ${Object.entries(M.labels).map(([v,k]) => `<option value="${v}">${k}</option>`).join("")}
       </select>
       <div class="gp-switch" role="group" aria-label="显示方式">
         ${btn("grid","卡片","grid")}${btn("list","列表","list")}</div>
-      ${btn("add","添加账号","add","gp-primary")}
+      <div class="gs-toolbar">
+        ${btn("add","添加账号","add","gp-primary")}
+        ${btn("subscription-settings","","gear","gs-gear",false,'title="GPT 账号设置" aria-label="GPT 账号设置" aria-haspopup="dialog"')}
+      </div>
     </div>
     <div class="gp-selection">
       <label><input type="checkbox" id="gp-all">全选本页</label><span id="gp-count"></span>
       <div id="gp-actions"></div>
     </div>
     <div id="gp-session-notice" role="status"></div>
+    <div id="gs-notice" role="status"></div>
     <div id="gp-task-notice"></div>
     <div id="gp-report" aria-live="polite"></div>
     <div id="gp-records"></div><div id="gp-pager"></div>
     <dialog class="gp-dialog" aria-labelledby="gp-heading"></dialog>`;
+    root.innerHTML = shellHTML;
     dialogs.mount();
     $(".gp-search input").value = state.query;
     $(".gp-toolbar select").value = state.filter;
@@ -94,6 +105,7 @@
     if ((!composing || state.privacy) && q.value !== state.query) q.value = state.query;
     $(".gp-toolbar select").value = state.filter;
     $(".gp-toolbar [data-act=add]").disabled = state.readOnly || !!state.error || state.loading;
+    subscriptions.sync();
     selection(rows,total);
     dialogs.sessions.banner();
     tasks.batchProgress();
@@ -107,9 +119,12 @@
     const notice = !state.busy && !state.loading && !state.error && moved ? receipt(moved,state) : "";
     if (state.loading || state.error || !rows.length) {
       const empty = !state.total;
+      const slow = state.loading && page.slow;
       const title = state.error ? safeText(state.error,state.privacy,"账号列表读取失败") :
+        slow ? "读取时间较长，可以继续等待或重新读取" :
         state.loading ? "正在读取账号…" : empty ? "还没有 GPT 账号" : "没有匹配的账号";
-      const action = state.error ? btn("refresh","重试","refresh") : state.loading ? "" :
+      const action = state.error ? btn("refresh","重试","refresh") :
+        slow ? btn("reload-page","重新读取","refresh") : state.loading ? "" :
         !empty ? btn("all","清除筛选") : state.readOnly ? "" :
         `<p>只需填写邮箱，登录密码和 2FA 密钥可稍后补填。</p>${btn("add","添加账号","add","gp-primary")}`;
       grid.innerHTML = notice + `<div class="gp-empty">${icon(state.error ? "refresh" : "person")}<h3>${esc(title)}</h3>${action}</div>`;
@@ -142,8 +157,11 @@
     }
     state.privacy = ctx.privacy;
     state.conflict = ctx.readOnly;
-    // 先按最新权限和筛选条件读取当前页，等待返回时再准备房卡关联和加载提示。
-    if (opening) refresh();
+    // 先发起读取，等待桌面端返回时再创建静态控件和房卡关联。
+    if (opening) {
+      refresh();
+      shell();
+    }
     const links = M.associations(ctx.cards);
     if (!opening && !changed && sameLinks(links)) return;
     state.links = links;
@@ -223,6 +241,7 @@
     if (["details","edit","retire","reveal"].includes(cmd) && !M.selectable(a)) return;
     if (Object.hasOwn(actions,cmd) && !a) return;
     if (cmd === "close") { dismiss(); return; }
+    if (cmd.startsWith("subscription-")) return subscriptions.click(cmd,a,b);
     if (cmd === "sessions") return dialogs.sessions.open(a);
     if (cmd === "session-review") return dialogs.sessions.review();
     if (state.sessionBusy && (Object.hasOwn(actions,cmd) || cmd.startsWith("batch-") ||
@@ -230,6 +249,7 @@
     if (cmd.startsWith("session-")) return dialogs.sessions.click(cmd,b);
     if (cmd === "add") { editor(); return; }
     if (cmd === "refresh") { await refresh(null,true); return; }
+    if (cmd === "reload-page") return page.retryRead();
     if (cmd === "locate") {
       const id = state.report?.ids[0];
       if (!id) return;
@@ -311,15 +331,18 @@
     if (e.target.type === "search") { composing = false; search(e.target); }
   });
   root.addEventListener("keydown",e => {
+    if (dialogs.draft?.type === "settings" || e.target.dataset?.schedule) return subscriptions.keydown(e);
     if (e.key === "Enter" && e.target.type === "search" && !composing && !e.isComposing) page.submitSearch();
   });
   root.addEventListener("input",e => {
+    if (dialogs.draft?.type === "settings") return subscriptions.input(e.target);
     if (e.target.id === "gp-email") matchEmail(true);
     if (e.target.id === "gp-proxy") { error(""); e.target.removeAttribute("aria-invalid"); }
     if (e.target.type === "search" && !composing && !e.isComposing) search(e.target,e.inputType);
   });
   root.addEventListener("change",e => {
     const t = e.target;
+    if (dialogs.draft?.type === "settings") return subscriptions.change(t);
     if (t.id === "gp-after") { $("button[type=submit]").textContent = t.checked ? "保存并登录" : "保存账号"; return; }
     if (t.matches(".gp-toolbar select")) { state.filter = t.value; state.page = 1; resetSelection(); changePage(); return; }
     if (state.busy || state.readOnly || !(t.id === "gp-all" || t.dataset.pick)) return;
@@ -330,20 +353,43 @@
     conceal(); selection(state.items,state.matched);
   });
 
-  // 离页后等用户停止操作。快速切页只撤销计时，不给 WebView2 发命令。
-  let cancelIdleRelease;
+  // 快速重进时只跳过进页这一帧的导航过渡。离开仍保持正常动画。
+  const rapidGap = 2000, rapidThreshold = 5;
+  let cancelIdleRelease, restoreTransition, lastLeave = -Infinity, recentLeaves = 0;
+  function skipNavigationTransition() {
+    const classes = document.documentElement.classList;
+    const restore = () => {
+      if (restoreTransition !== restore) return;
+      classes.remove("gp-quick-tabs");
+      restoreTransition = null;
+    };
+    restoreTransition = restore;
+    classes.add("gp-quick-tabs");
+    window.requestAnimationFrame(() => window.requestAnimationFrame(restore));
+  }
+  // 频繁重建卡片后，等切页停止再提前释放。普通访问和在别处继续操作仍等一分钟。
   function scheduleIdleRelease() {
     cancelIdleRelease?.();
-    if (state.busy || state.sessionBusy || document.visibilityState !== "visible") return;
-    const idleMs = 60_000;
+    if (state.busy || state.sessionBusy || document.visibilityState !== "visible") {
+      recentLeaves = 0;
+      return;
+    }
+    const normalIdle = 60_000;
+    let lastUse = performance.now();
+    recentLeaves = lastUse - lastLeave <= rapidGap ? recentLeaves + 1 : 1;
+    lastLeave = lastUse;
+    let idleMs = recentLeaves >= rapidThreshold ? 12_000 : normalIdle;
     const controller = new AbortController();
     const options = { capture:true, passive:true, signal:controller.signal };
-    let lastUse = performance.now();
-    const activity = () => { lastUse = performance.now(); };
-    for (const event of ["pointermove","pointerdown","wheel","keydown","input"]) {
-      document.addEventListener(event,activity,options);
-    }
-    let timer = setTimeout(check,idleMs);
+    const activity = () => { lastUse = performance.now(); idleMs = normalIdle; };
+    // 保留窗口隐藏时的即时取消。在别处停留一秒后才需要观察输入活动。
+    let timer = setTimeout(() => {
+      if (controller.signal.aborted) return;
+      for (const event of ["pointermove","pointerdown","wheel","keydown","input"]) {
+        document.addEventListener(event,activity,options);
+      }
+      check();
+    },1000);
     function cancel() {
       clearTimeout(timer);
       controller.abort();
@@ -369,11 +415,13 @@
   window.GptUI = {
     open(ctx) {
       cancelIdleRelease?.();
+      if (recentLeaves >= rapidThreshold && performance.now() - lastLeave <= rapidGap) skipNavigationTransition();
       state.active = state.loading = true;
       try { state.view = displayStore.getItem("cg_gpt_view_mode") === "list" ? "list" : "grid"; } catch { state.view = "grid"; }
-      shell(); context(ctx,true);
+      context(ctx,true);
     },
     close() {
+      restoreTransition?.();
       state.active = false;
       state.generation++;
       composing = false;

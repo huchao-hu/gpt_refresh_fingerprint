@@ -16,7 +16,7 @@ mod tests;
 const MISMATCH: &str = "ChatGPT 返回的账号与所选邮箱不一致，未保存结果";
 const INVALID: &str = "ChatGPT 返回的账号资料格式异常";
 const ME: &str = "https://chatgpt.com/backend-api/me";
-const CHECK: &str = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
+pub(super) const CHECK: &str = "https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27";
 
 #[derive(Clone, Copy)]
 enum Endpoint {

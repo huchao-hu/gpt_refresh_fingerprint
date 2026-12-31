@@ -12,6 +12,8 @@ use serde_json::{json, Value};
 use std::{io::Read, time::Duration};
 use zeroize::Zeroizing;
 
+mod web;
+
 const PORTAL: &str = "https://account.apple.com";
 const API: &str = "https://appleid.apple.com";
 const ID: &str = "https://idmsa.apple.com";
@@ -145,6 +147,9 @@ pub(super) struct Session {
     auth_id: String,
     frame: String,
     pub china: bool,
+    web: Option<web::Account>,
+    // 仅在登录和本次验证码之间保留，绝不写入 Saved。
+    web_auth: web::SignIn,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -153,9 +158,29 @@ struct Saved {
     scnt: String,
     login: String,
     china: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web: Option<web::Account>,
 }
 
 impl Session {
+    fn attach_cookies(&self, url: &Url, headers: &mut HeaderMap) -> Result<()> {
+        let cookies = self
+            .cookies
+            .get_request_values(url)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        header(headers, COOKIE.as_str(), &cookies)
+    }
+
+    fn receive_cookies(&mut self, url: &Url, reply: &Reply) {
+        for value in reply.headers.get_all(SET_COOKIE) {
+            if let Ok(cookie) = value.to_str() {
+                let _ = self.cookies.parse(cookie, url);
+            }
+        }
+    }
+
     pub fn saved(&self, login: &str) -> Result<Zeroizing<Vec<u8>>> {
         let mut buf = Vec::new();
         cookie_store::serde::json::save_incl_expired_and_nonpersistent(&self.cookies, &mut buf)
@@ -168,6 +193,7 @@ impl Session {
             scnt: self.scnt.clone(),
             login: login.into(),
             china: self.china,
+            web: self.web.clone(),
         };
         Ok(Zeroizing::new(
             serde_json::to_vec(&data).map_err(|_| FORMAT)?,
@@ -178,11 +204,15 @@ impl Session {
         if !data.login.eq_ignore_ascii_case(login) {
             return None;
         }
+        if data.web.as_ref().is_some_and(|web| !web.valid(data.china)) {
+            return None;
+        }
         let cookies = cookie_store::serde::json::load(data.cookies.as_bytes()).ok()?;
         Some(Self {
             cookies,
             scnt: data.scnt,
             china: data.china,
+            web: data.web,
             ..Self::default()
         })
     }
@@ -192,6 +222,26 @@ pub(super) struct Flow<'a> {
     pub session: Session,
     pub transport: &'a dyn Transport,
     pub stopped: &'a dyn Fn() -> bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Validation {
+    Valid,
+    Reauth(&'static str),
+}
+
+// 仅明确拒绝授权时才清除本机记录。异常正文、限流等继续按临时错误处理。
+fn verification_required(data: &Value) -> Option<&'static str> {
+    if data["hsaChallengeRequired"] == true
+        || data["hsa2Required"] == true
+        || data["twoFactorAuthenticationRequired"] == true
+    {
+        Some("CHALLENGE")
+    } else if data["isSessionValid"] == false {
+        Some("INVALID")
+    } else {
+        None
+    }
 }
 
 fn header(h: &mut HeaderMap, k: &'static str, v: &str) -> Result<()> {
@@ -213,6 +263,22 @@ enum Site {
 }
 
 impl Flow<'_> {
+    pub(super) fn uses_icloud_plus(&self) -> bool {
+        self.session.web.is_some()
+    }
+
+    fn send(&self, req: Request, confirming: bool) -> Result<Reply> {
+        if (self.stopped)() {
+            return Err("拉取已取消".into());
+        }
+        let reply = self.transport.send(req)?;
+        // 已经发出的创建确认有明确结果时必须保存，取消只阻止后续请求。
+        if !confirming && (self.stopped)() {
+            return Err("拉取已取消".into());
+        }
+        Ok(reply)
+    }
+
     fn request(
         &mut self,
         site: Site,
@@ -220,8 +286,9 @@ impl Flow<'_> {
         body: Option<Value>,
         api_key: &str,
     ) -> Result<Reply> {
+        let (portal, client, domain) = self.session.login_site();
         let base = match site {
-            Site::Portal | Site::Bootstrap => PORTAL,
+            Site::Portal | Site::Bootstrap => portal,
             Site::Frame | Site::Login => ID,
             Site::Account => API,
         };
@@ -248,18 +315,12 @@ impl Flow<'_> {
             },
         )?;
         if site != Site::Bootstrap {
-            let cookies = s
-                .cookies
-                .get_request_values(&url)
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join("; ");
-            header(h, COOKIE.as_str(), &cookies)?;
+            s.attach_cookies(&url, h)?;
         }
         if matches!(site, Site::Frame | Site::Portal) {
             header(h, "accept", "text/html,application/xhtml+xml,*/*")?;
             if site == Site::Frame {
-                header(h, "referer", "https://account.apple.com/")?;
+                header(h, "referer", &format!("{portal}/"))?;
             }
         } else {
             header(h, "accept", "application/json, text/plain, */*")?;
@@ -268,14 +329,14 @@ impl Flow<'_> {
                 for (k, v) in [
                     ("origin", ID),
                     ("referer", "https://idmsa.apple.com/"),
-                    ("x-apple-widget-key", CLIENT),
-                    ("x-apple-app-id", CLIENT),
-                    ("x-apple-oauth-client-id", CLIENT),
-                    ("x-apple-oauth-redirect-uri", PORTAL),
+                    ("x-apple-widget-key", client),
+                    ("x-apple-app-id", client),
+                    ("x-apple-oauth-client-id", client),
+                    ("x-apple-oauth-redirect-uri", portal),
                     ("x-apple-oauth-response-type", "code"),
                     ("x-apple-oauth-response-mode", "web_message"),
                     ("x-apple-oauth-client-type", "firstPartyAuth"),
-                    ("x-apple-domain-id", "11"),
+                    ("x-apple-domain-id", domain),
                     ("x-apple-locale", if s.china { "zh_CN" } else { "en_US" }),
                     ("x-apple-frame-id", &s.frame),
                     ("x-apple-oauth-state", &s.frame),
@@ -284,6 +345,9 @@ impl Flow<'_> {
                     ("x-apple-auth-attributes", &s.attributes),
                 ] {
                     header(h, k, v)?;
+                }
+                if s.web.is_some() {
+                    header(h, "x-apple-oauth-require-grant-code", "true")?;
                 }
             } else {
                 header(h, "origin", PORTAL)?;
@@ -299,14 +363,8 @@ impl Flow<'_> {
         if let Some(data) = body {
             *req.body_mut() = Some(serde_json::to_vec(&data).map_err(|_| FORMAT)?.into())
         }
-        if (self.stopped)() {
-            return Err("拉取已取消".into());
-        }
-        let reply = self.transport.send(req)?;
-        // 已经发出的创建确认有明确结果时必须保存，取消只阻止后续请求。
-        if path != COMPLETE && (self.stopped)() {
-            return Err("拉取已取消".into());
-        }
+        let reply = self.send(req, path == COMPLETE)?;
+        let s = &mut self.session;
         // 业务接口拒绝请求时可能附带过期 Cookie。复核必须使用最后一次有效的会话。
         if site == Site::Account && path != TOKEN {
             if !(reply.headers.contains_key(SET_COOKIE) || reply.headers.contains_key("scnt"))
@@ -317,11 +375,7 @@ impl Flow<'_> {
             s.rotated = true;
         }
         if site != Site::Bootstrap {
-            for v in reply.headers.get_all(SET_COOKIE) {
-                if let Ok(cookie) = v.to_str() {
-                    let _ = s.cookies.parse(cookie, &url);
-                }
-            }
+            s.receive_cookies(&url, &reply);
         }
         let update = |key: &str, target: &mut String| {
             if let Some(v) = reply
@@ -338,6 +392,10 @@ impl Flow<'_> {
         }
         if site == Site::Login {
             update("scnt", &mut s.auth_scnt);
+            if s.web.is_some() && matches!(reply.status, 200 | 201 | 204 | 409) {
+                update("x-apple-session-token", &mut s.web_auth.token);
+                update("x-apple-id-account-country", &mut s.web_auth.country);
+            }
             if !path.contains("/federate") && !path.ends_with("/signin/init") {
                 update("x-apple-id-session-id", &mut s.auth_id)
             }
@@ -351,10 +409,19 @@ impl Flow<'_> {
     fn initialize(&mut self) -> Result<()> {
         let frame = id();
         self.session.frame = frame.clone();
-        let redirect=format!("{AUTH}/authorize/signin?frame_id={frame}&skVersion=7&iframeId={frame}&client_id={CLIENT}&redirect_uri={PORTAL}&response_type=code&response_mode=web_message&state={frame}&authVersion=8.0.2");
+        let (portal, client, _) = self.session.login_site();
+        let version = if self.uses_icloud_plus() {
+            "latest"
+        } else {
+            "8.0.2"
+        };
+        let redirect=format!("{AUTH}/authorize/signin?frame_id={frame}&skVersion=7&iframeId={frame}&client_id={client}&redirect_uri={portal}&response_type=code&response_mode=web_message&state={frame}&authVersion={version}");
         self.request(Site::Portal, "/", None, "")?.require(200)?;
         self.request(Site::Frame, &redirect, None, "")?
             .require(200)?;
+        if self.uses_icloud_plus() {
+            return Ok(());
+        }
         let init = self.request(Site::Bootstrap, "/bootstrap/portal", None, "")?;
         init.require(200)?;
         if !matches!(
@@ -367,7 +434,7 @@ impl Flow<'_> {
         self.request(Site::Frame, &redirect, None, "")?.require(200)
     }
 
-    /// 返回 true 时仅允许继续本次受信任设备验证，不保存密码。
+    /// 返回 true 时仅允许继续本次双重认证，不保存密码。
     pub fn login(&mut self, login: &str, password: &str) -> Result<bool> {
         self.initialize()?;
         self.request(
@@ -394,16 +461,25 @@ impl Flow<'_> {
             if otp.status != 201 {
                 otp.require(200)?
             }
+            if self.uses_icloud_plus() {
+                self.prepare_web_verification(login, &otp)?;
+            }
             return Ok(true);
         }
         if matches!(complete.status, 401 | 403) {
             return Err("Apple 账户或密码未通过验证".into());
         }
         complete.require(200)?;
+        if self.uses_icloud_plus() {
+            self.web_login(login, false)?;
+        }
         Ok(false)
     }
 
-    pub fn verify(&mut self, code: &str) -> Result<bool> {
+    pub fn verify(&mut self, code: &str, login: &str) -> Result<bool> {
+        if self.uses_icloud_plus() {
+            return self.verify_web(code, login);
+        }
         let reply = self.request(
             Site::Login,
             &format!("{AUTH}/verify/trusteddevice/securitycode"),
@@ -418,28 +494,32 @@ impl Flow<'_> {
     }
 
     // 独立确认登录状态。后续清单接口故障不应丢弃已通过验证的会话。
-    pub fn session_valid(&mut self) -> Result<bool> {
+    pub(super) fn validate(&mut self) -> Result<Validation> {
+        if self.uses_icloud_plus() {
+            return self.validate_web();
+        }
         let response = self.request(Site::Account, TOKEN, None, "")?;
         if response.status == 401 {
-            return Ok(false);
+            return Ok(Validation::Reauth("401"));
         }
         // 单独的 403、409 等不能判定凭据失效。只有明确要求交互验证时才提示重新登录。
         if !matches!(response.status, 200 | 409 | 412) {
             response.require(200)?;
         }
         let token = response.json()?;
-        if token["hsa2Required"] == true
-            || token["hsaChallengeRequired"] == true
-            || token["twoFactorAuthenticationRequired"] == true
-            || token["isSessionValid"] == false
-        {
-            return Ok(false);
+        if let Some(reason) = verification_required(&token) {
+            return Ok(Validation::Reauth(reason));
         }
         response.require(200)?;
         if !token.is_object() || failed(&token) {
             return Err(FORMAT.into());
         }
-        // 按 Apple 空闲时间的三分之二安排下次检查。旧响应省略该字段时使用 20 分钟。
+        self.schedule_next(&token)?;
+        Ok(Validation::Valid)
+    }
+
+    // 按 Apple 空闲时间的三分之二安排下次检查。省略该字段时使用 20 分钟。
+    fn schedule_next(&mut self, token: &Value) -> Result<()> {
         let interval = match token.get("timeOutInterval") {
             Some(n) => {
                 let ms = n
@@ -452,10 +532,13 @@ impl Flow<'_> {
             None => super::MAX_RENEW_MS,
         };
         self.session.renew_at = crate::now().saturating_add(interval);
-        Ok(true)
+        Ok(())
     }
 
     pub(super) fn account_key(&mut self) -> Result<Option<String>> {
+        if self.uses_icloud_plus() {
+            return self.web_mail_root().map(Some);
+        }
         let account = self.request(Site::Account, "/account/manage", None, "")?;
         if account.status == 401 {
             return Ok(None);
@@ -473,6 +556,9 @@ impl Flow<'_> {
     }
 
     pub(super) fn candidate(&mut self, key: &str) -> Result<Reply> {
+        if self.uses_icloud_plus() {
+            return self.web_candidate(key);
+        }
         self.request(
             Site::Account,
             "/account/manage/email/private/add",
@@ -482,6 +568,9 @@ impl Flow<'_> {
     }
 
     pub(super) fn confirm(&mut self, key: &str, email: &str, label: &str) -> Result<Reply> {
+        if self.uses_icloud_plus() {
+            return self.web_confirm(key, email, label);
+        }
         self.request(
             Site::Account,
             COMPLETE,
@@ -499,6 +588,9 @@ impl Flow<'_> {
     }
 
     pub(super) fn list_with_key(&mut self, key: &str) -> Result<Option<Vec<u8>>> {
+        if self.uses_icloud_plus() {
+            return self.web_list(key);
+        }
         let response = self.request(Site::Account, "/account/manage/email/private", None, key)?;
         if response.status == 401 {
             return Ok(None);
