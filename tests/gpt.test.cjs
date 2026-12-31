@@ -716,7 +716,11 @@ test("正常订阅展示计划时间，到点只提示等待，暂停、关闭�
   assert.equal(subscription.changedAt(a,item,now,now+3600),true);
   assert.match(row(item,now+3600),/已到计划时间，等待调度/);
   assert.doesNotMatch(row({...item,pause:"global"}),/下次计划|等待调度/);
-  assert.doesNotMatch(row({...item,schedule:{mode:"off"}}),/下次计划|等待调度/);
+  const off = row({...item,schedule:{mode:"off"},failure:"unconfirmed"});
+  assert.match(off,/<span>已关闭<\/span>/);
+  assert.match(off,/暂无确认记录/);
+  assert.match(off,/未能确认订阅日期/);
+  assert.doesNotMatch(off,/自动已关|gs-next|下次计划|等待调度/);
   assert.doesNotMatch(row(item,now,true),/下次计划|等待调度/);
   const select = {title:"已到计划时间，等待调度",setAttribute(k,v) { this[k]=v; }};
   const button = {setAttribute() {}};

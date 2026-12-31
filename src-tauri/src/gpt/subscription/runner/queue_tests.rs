@@ -2,12 +2,13 @@ use super::*;
 use serde_json::json;
 
 fn queue() -> Queue {
-    let mut q = Queue::default();
-    q.limits = Some(Limits {
-        automatic: 20,
-        manual: 5,
-    });
-    q
+    Queue {
+        limits: Some(Limits {
+            automatic: 20,
+            manual: 5,
+        }),
+        ..Queue::default()
+    }
 }
 
 #[test]

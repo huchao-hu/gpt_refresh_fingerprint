@@ -15,15 +15,20 @@ pub(super) fn text(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+// 两条流程共用返回格式，工作区选择规则由各自的调用方决定。
+fn account_rows(body: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    let accounts = body.get("accounts");
+    let keyed = accounts
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(key, row)| (key.as_str(), row));
+    let list = accounts.unwrap_or(body).as_array().into_iter().flatten();
+    keyed.chain(list.map(|row| ("", row)))
+}
+
 pub(super) fn record<'a>(body: &'a Value, workspace: &str) -> R<&'a Value> {
-    // Cockpit 同时兼容按键索引、accounts 数组和顶层数组。已知工作区不能退回其它工作区。
-    let rows: Vec<(&str, &Value)> = match body.get("accounts").unwrap_or(body) {
-        Value::Object(map) if body.get("accounts").is_some() => {
-            map.iter().map(|(k, v)| (k.as_str(), v)).collect()
-        }
-        Value::Array(list) => list.iter().map(|v| ("", v)).collect(),
-        _ => return Err(INVALID.into()),
-    };
+    let rows: Vec<_> = account_rows(body).collect();
     if rows.is_empty() {
         return Err(INVALID.into());
     }

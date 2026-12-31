@@ -240,7 +240,7 @@ fn subscriptions_manual_in_flight_joins_due_plan_and_commits_once() {
         drop(foreground);
         let jobs = &app.gpt.subscriptions;
         jobs.fill(app).unwrap();
-        assert_eq!(jobs.queue().scheduled(), [id.clone()]);
+        assert_eq!(jobs.queue().scheduled(), std::slice::from_ref(&id));
         assert_eq!(
             h.activity(&[])["automatic"],
             json!({"queued":0,"running":0})

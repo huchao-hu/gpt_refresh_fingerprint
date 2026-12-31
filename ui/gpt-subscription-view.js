@@ -109,12 +109,13 @@
     const refreshLabel = queued && refresh ? "立即提交手动刷新" : busy ? activity : damaged ? "订阅记录异常" : denied ? "请先确认账号授权" :
       panel?.proxyBlocked ? "请先重设订阅代理" : "刷新订阅信息";
     const retried = unconfirmed(item) && (item?.retrying || item?.deferred);
-    let next = !auto ? "自动已关" : pauseReason || (panel?.unavailable ? "订阅信息不可用" : "自动已暂停");
-    if (busy) next = "";
-    else if (planned) {
+    let next = "";
+    if (planned) {
       if (item.nextAt<=now) next = "已到期，等待调度";
       else if (retried) next = retry(item.nextAt,now) + (panel.proxySet ? " 使用原代理重试" : " 自动重试");
       else next = (item.automaticAt || item.attemptedAt ? "下次 " : "首次计划 ") + retry(item.nextAt,now);
+    } else if (auto && !busy) {
+      next = pauseReason || (panel?.unavailable ? "订阅信息不可用" : "自动已暂停");
     }
     let message = "";
     if (busy) message = activity;
@@ -139,7 +140,8 @@
         </div>
       </div>
       <div class="gs-meta">
-        <span>${icon("time")}${recent}</span><span class="gs-next${retried || paused ? " gs-warn" : ""}">${esc(next)}</span>
+        <span>${icon("time")}${recent}</span>
+        ${next ? `<span class="gs-next${retried || paused ? " gs-warn" : ""}">${esc(next)}</span>` : ""}
       </div>
       ${message ? `<div class="gs-message" role="status">${esc(message)}
         ${manualQueue && !state.readOnly ? btn("subscription-cancel","取消排队","","gp-link",false,'aria-label="取消手动刷新排队"') : ""}</div>` : ""}

@@ -54,11 +54,7 @@ fn plan_sync_preserves_early_exits_and_identity_checks() {
     let (res, calls) = scripted("mine", Ok(free), no_detail.clone());
     assert_eq!((res.plan, res.expiry), (Some("FREE"), Ok(None)));
     assert!(calls == [Accounts]);
-    let (res, calls) = scripted(
-        "mine",
-        Ok(json!([{"id":"other","plan_type":"pro"}])),
-        no_detail,
-    );
+    let (res, calls) = scripted("mine", Ok(json!([])), no_detail);
     assert_eq!(res, Lookup::failed(Failure::Unconfirmed));
     assert!(calls == [Accounts]);
     let other = json!({"account_id":"other","subscription_plan":"team","active_until":LIVE});
@@ -165,7 +161,7 @@ fn only_unambiguous_own_records_are_accepted() {
     for accounts in [
         wrong,
         json!([{"id":"mine"},{"id":"mine"}]),
-        json!({"accounts":{"default":{"id":"other"}}}),
+        json!({"accounts":{"default":null}}),
     ] {
         assert_eq!(
             lookup(accounts, Ok(json!({"active_until":LIVE}))),
@@ -177,6 +173,196 @@ fn only_unambiguous_own_records_are_accepted() {
         lookup(account("plus", None), Ok(mismatched)),
         (Err(Failure::Unconfirmed), 2)
     );
+}
+
+#[test]
+fn missing_workspace_uses_only_the_known_workspaces_detail() {
+    // 默认记录可能是同一邮箱的另一个团队。它的套餐、日期和 ID 都不能复用。
+    let other = json!({"account":{"account_id":"other","email":"test@example.test",
+        "is_default":true,"plan_type":"team"},"entitlement":{"expires_at":LIVE+999}});
+    for body in [
+        json!({"accounts":{"default":other}}),
+        json!({"accounts":[other]}),
+        json!([{"id":"other","plan_type":"pro"}]),
+        json!({"accounts":{"org-x":{"account":{"plan_type":"free"}}}}),
+    ] {
+        let detail = json!({"account_id":"mine","subscription_plan":"plus","active_until":LIVE});
+        let (res, calls) = scripted("mine", Ok(body.clone()), Ok(detail));
+        assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(LIVE))));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+
+        let (res, calls) = scripted("mine", Ok(body.clone()), Err(Failure::Restricted));
+        assert_eq!(res, Lookup::failed(Failure::Restricted));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+
+        let wrong = json!({"account_id":"other","subscription_plan":"team","active_until":LIVE});
+        let (res, calls) = scripted("mine", Ok(body), Ok(wrong));
+        assert_eq!(res, Lookup::failed(Failure::Unconfirmed));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    }
+}
+
+#[test]
+fn a_default_alias_is_not_a_second_workspace() {
+    let own = json!({
+        "account":{"account_id":"mine","plan_type":"free","is_default":true},
+        "entitlement":{"has_active_subscription":false}
+    });
+    for key in ["mine", "org-personal"] {
+        let body = json!({"accounts":{
+            "default":own, (key):own,
+            "org-team":{"account":{"account_id":"team","plan_type":"team","expires_at":LIVE}}
+        }});
+        let (res, calls) = scripted("mine", Ok(body), Err(Failure::Connection));
+        assert_eq!((res.plan, res.expiry), (Some("FREE"), Ok(None)));
+        assert!(calls == [Endpoint::Accounts]);
+    }
+}
+
+#[test]
+fn account_id_takes_precedence_over_an_unrelated_record_id() {
+    let row = json!({
+        "account":{"account_id":"mine","id":"row-1","plan_type":"plus"},
+        "entitlement":{"expires_at":LIVE}
+    });
+    for body in [
+        json!({"accounts":{"org-1":row}}),
+        json!({"accounts":[null, row]}),
+        json!([row]),
+    ] {
+        let (res, calls) = scripted("mine", Ok(body), Ok(json!({"active_until":LIVE+50})));
+        assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(LIVE + 50))));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    }
+}
+
+#[test]
+fn empty_detail_keeps_the_live_entitlement_from_this_refresh() {
+    for detail in [Value::Null, json!([]), json!({})] {
+        let (res, calls) = scripted("mine", Ok(account("plus", Some(LIVE))), Ok(detail));
+        assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(LIVE))));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    }
+}
+
+#[test]
+fn explicit_free_in_detail_can_confirm_no_subscription() {
+    let (res, calls) = scripted(
+        "mine",
+        Ok(account("unknown", None)),
+        Ok(json!({"account_id":"mine","plan_type":"free","active_until":null})),
+    );
+    assert_eq!((res.plan, res.expiry), (Some("FREE"), Ok(None)));
+    assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+}
+
+#[test]
+fn entitlement_plan_and_expiry_retain_their_meaning() {
+    let free = json!({"accounts":{"mine":{"entitlement":{"subscription_plan":"free"}}}});
+    let (res, calls) = scripted("mine", Ok(free), Err(Failure::Restricted));
+    assert_eq!((res.plan, res.expiry), (Some("FREE"), Ok(None)));
+    assert!(calls == [Endpoint::Accounts]);
+
+    let mut paid = account("free", None);
+    paid["accounts"]["mine"]["entitlement"] =
+        json!({"subscription_plan":"plus","plan_type":"free"});
+    let (res, calls) = scripted("mine", Ok(paid), Ok(json!({"expires_at":LIVE})));
+    assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(LIVE))));
+    assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+
+    // 本次查询明确返回的过去日期可显示已过期，不能把数据库里的旧值当作查询结果。
+    let (res, calls) = scripted("mine", Ok(account("plus", Some(OLD))), Ok(json!({})));
+    assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(OLD))));
+    assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+}
+
+#[test]
+fn conflicting_or_invalid_fields_cannot_confirm_a_downgrade() {
+    for detail in [
+        json!({"plan_type":"free","active_until":"invalid"}),
+        json!({"plan_type":"free","has_paid_subscription":true}),
+        json!({"plan_type":"free","has_active_subscription":true}),
+        json!({"plan_type":"free","email":"other@example.test"}),
+    ] {
+        let (res, calls) = scripted("mine", Ok(account("unknown", None)), Ok(detail));
+        assert_eq!(res, Lookup::failed(Failure::Unconfirmed));
+        assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    }
+    let mut paid = account("plus", None);
+    paid["accounts"]["mine"]["entitlement"]["has_active_subscription"] = json!(true);
+    let (res, _) = scripted("mine", Ok(paid), Ok(json!({"plan_type":"free"})));
+    assert_eq!(
+        (res.plan, res.expiry),
+        (Some("PLUS"), Err(Failure::Unconfirmed))
+    );
+}
+
+#[test]
+fn scalar_workspace_ids_and_expiry_formats_are_checked() {
+    let body = json!({"accounts":{"org":{"account":{"account_id":123,"planType":"plus"},
+        "entitlement":{"expires_at":"invalid"}}}});
+    let (res, calls) = scripted(
+        "123",
+        Ok(body.clone()),
+        Ok(json!({"account_id":123,"active_until":"invalid","expires_at":(LIVE*1000).to_string()})),
+    );
+    assert_eq!((res.plan, res.expiry), (Some("PLUS"), Ok(Some(LIVE))));
+    assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    let (res, _) = scripted(
+        "123",
+        Ok(body),
+        Ok(json!({"account_id":456,"active_until":LIVE})),
+    );
+    assert_eq!(res, Lookup::failed(Failure::Unconfirmed));
+}
+
+#[test]
+#[cfg(windows)]
+fn detail_recovery_replaces_unconfirmed_on_the_same_card() {
+    use crate::gpt::{model::subscriptions as store, tests::login_fixture};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite3");
+    let id = login_fixture(&path, "test@example.test");
+    let at = now() + 1;
+    let refresh = |result, at| {
+        let job = store::JobReader::snapshot(&path)
+            .unwrap()
+            .read(&id, false, at)
+            .unwrap()
+            .unwrap();
+        let saved = store::finish_batch(
+            &path,
+            &[(&job, result)],
+            at,
+            &[],
+            &store::CountsCache::default(),
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(saved[0].is_ok());
+        let page = store::visible(&path, std::slice::from_ref(&id), &[]).unwrap();
+        page["items"][&id].clone()
+    };
+    assert_eq!(
+        refresh(Lookup::failed(Failure::Unconfirmed), at)["failure"],
+        "unconfirmed"
+    );
+    let (res, calls) = scripted(
+        "home",
+        Ok(json!({"accounts":{"default":{"account":{"id":"other","plan_type":"free"}}}})),
+        Ok(json!({"account_id":"home","active_until":at+7200,"subscription_plan":"pro"})),
+    );
+    assert!(calls == [Endpoint::Accounts, Endpoint::Details]);
+    let card = refresh(res, at + 1);
+    assert_eq!(card["failure"], "");
+    assert_eq!(card["confirmedAt"], at + 1);
+    assert_eq!(card["until"], at + 7200);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let updated: bool = db.query_row(
+        "SELECT plan='PRO' AND plan_source='subscription' AND state='available' FROM accounts WHERE id=?",
+        [&id], |r| r.get(0),
+    ).unwrap();
+    assert!(updated);
 }
 
 #[test]
