@@ -5,7 +5,8 @@ window.createGptDialogs = function (core, page, run) {
   const M = window.GptModel;
   const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
-  let dialog, draft, editorTimer, emailTimer, saving = false;
+  let dialog, draft, emailTimer, saving = false;
+  const editorTimers = new Map();
   const modal = {show, get draft() { return draft; }};
   const sessions = window.createGptSessions(core,page,modal);
   const subscriptions = window.createGptSubscriptions(core,modal);
@@ -21,21 +22,24 @@ window.createGptDialogs = function (core, page, run) {
     subscriptions.close();
     dialog = null;
   }
+  function hideEditorSecret(input) {
+    clearTimeout(editorTimers.get(input));
+    editorTimers.delete(input);
+    input.type = "password";
+    const button = input.parentElement.querySelector("button");
+    button.innerHTML = icon("eye");
+    button.setAttribute("aria-label",button.title = "查看"+fields[input.name]);
+  }
   function hideEditorSecrets() {
-    dialog?.querySelectorAll("[data-secret]").forEach(input => {
-      input.type = "password";
-      const button = input.parentElement.querySelector("button");
-      button.innerHTML = icon("eye");
-      button.setAttribute("aria-label", button.title = "查看" + fields[input.name]);
-    });
+    for (const input of editorTimers.keys()) hideEditorSecret(input);
   }
   function peek(b) {
-    const input = b.parentElement.querySelector("input"), show = input.type === "password";
-    hideEditorSecrets();
-    if (show) {
-      input.type = "text"; b.innerHTML = icon("hide"); b.setAttribute("aria-label",b.title = "隐藏"+fields[input.name]);
-      clearTimeout(editorTimer); editorTimer = setTimeout(hideEditorSecrets,8000);
-    }
+    const input = b.parentElement.querySelector("input");
+    if (input.type !== "password") return hideEditorSecret(input);
+    input.type = "text";
+    b.innerHTML = icon("hide");
+    b.setAttribute("aria-label",b.title = "隐藏"+fields[input.name]);
+    editorTimers.set(input,setTimeout(() => hideEditorSecret(input),8000));
   }
   // 检查可在资料窗口打开期间结束。只刷新派生字段，保留正在输入的值和焦点。
   function syncDialog() {
@@ -68,9 +72,9 @@ window.createGptDialogs = function (core, page, run) {
     if ((saving || draft?.saving) && !force) return;
     const previous = draft;
     draft = null;
+    hideEditorSecrets();
     if (dialog?.open) dialog.close();
     dialog?.replaceChildren();
-    clearTimeout(editorTimer);
     if (previous?.type === "sessions") sessions.closed(previous,force);
     if (previous?.type === "settings") {
       subscriptions.closeSettings();

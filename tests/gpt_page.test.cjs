@@ -77,7 +77,7 @@ async function page(size = 41, { listen } = {}) {
     },
     contains: ({email}) => rows.some(a => a.email === email.toLowerCase()),
   };
-  const window = { addEventListener() {}, __TAURI__: {
+  const window = { addEventListener(type, fn) { if (type === "blur") events.blur = fn; }, __TAURI__: {
     event: { async listen(_, fn) { events.progress = fn; await listen; } },
     core: { async invoke(command, {request}) {
       assert.equal(command,"gpt_command");
@@ -672,6 +672,132 @@ test("快速切换复用一个订阅监听，离页不读数据，停留在其�
   await p.open();
   assert.equal(starts,2);
   p.gp.close();
+});
+
+for (const scenario of ["错过开始和完成通知","首次补读失败","补读早于后台提交","存储恢复后错过通知"]) {
+  test("调度核对 · "+scenario+"，只补读本地结果并恢复下次刷新时间", async () => {
+    const p = await page(1);
+    const t = new Date(2026,11,30,16,30,5).getTime()/1000;
+    const list = p.api.list, timers = new Map(), seen = [];
+    const held = scenario === "存储恢复后错过通知";
+    const failed = scenario === "首次补读失败";
+    const early = scenario === "补读早于后台提交";
+    let ms = t*1000, html = "";
+    p.sandbox.Date = class extends Date { static now() { return ms; } };
+    p.sandbox.setTimeout = (fn,delay) => { timers.set(fn,ms+delay); return fn; };
+    p.sandbox.clearTimeout = fn => timers.delete(fn);
+    Object.assign(p.rows[0],{status:"available",hasSession:true,token:{value:true}});
+    const pending = {minutes:60,items:{a0:{schedule:{mode:"follow"},nextAt:t-4}}};
+    const recovered = () => ms >= (t+2)*1000;
+    p.api.list = args => ({...list(args),subscriptions:pending});
+    p.api.subscriptionActivity = () => ({
+      ...lanes(0,0,0,0,{},recovered() && (early || held) ? 11 : 7),
+      recheckAt:held && !recovered() ? {a0:t+2} : undefined
+    });
+    p.api.subscriptionRows = ({ids}) => {
+      seen.push(Array.from(ids));
+      if (!recovered() && failed) throw Error("busy");
+      if (!recovered() && early) return pending;
+      return {minutes:60,items:{a0:{schedule:{mode:"follow"},nextAt:t+3596,confirmedAt:t-2,until:null}}};
+    };
+    const row = {contains:()=>false,set outerHTML(value) { html=value; }};
+    p.node("root").querySelectorAll = s => s===".gp-card[data-id]" ?
+      [{dataset:{id:"a0"},querySelector:()=>row}] : [];
+    await p.gp.refresh();
+    await tick();
+    if (held) p.events.progress({payload:{
+      id:"a0",running:false,revision:7,issue:"storage",result:{operation:1,change:"skipped"}
+    }});
+    // 模拟三分钟，队列没有后续变化时不能重复读取或再次触发远程查询。
+    for (let i=0; i<14; ++i) {
+      const [fn,when] = [...timers].sort((a,b)=>a[1]-b[1])[0] || [];
+      if (!fn || when>(t+181)*1000) break;
+      timers.delete(fn);
+      ms = when;
+      await fn();
+      await tick();
+    }
+    p.gp.close();
+    assert.deepEqual(seen,failed || early ? [["a0"],["a0"]] : [["a0"]]);
+    assert.match(html,/下次刷新/);
+    assert.doesNotMatch(html,/存储恢复后|准备刷新/);
+    assert.equal(p.calls.filter(c=>c==="refreshSubscription").length,0);
+  });
+}
+
+test("调度核对 · 冲突账号的核对时间不受其他账号的并发提示和手动回执影响", async () => {
+  const p = await page(2);
+  const list=p.api.list, timers=new Map(), rendered=new Map();
+  const t = new Date(2026,11,30,16,30,5).getTime()/1000;
+  let ms=t*1000;
+  p.sandbox.Date=class extends Date {static now(){return ms;}};
+  p.sandbox.setTimeout=(fn,delay)=>{timers.set(fn,ms+delay);return fn;};
+  p.sandbox.clearTimeout=fn=>timers.delete(fn);
+  const items={};
+  for (const a of p.rows) {
+    Object.assign(a,{status:"available",hasSession:true,token:{value:true}});
+    items[a.id]={schedule:{mode:"follow"},nextAt:t-1};
+  }
+  p.api.list=args=>({...list(args),subscriptions:{minutes:60,items}});
+  p.api.subscriptionActivity=()=>({...lanes(1,0,0,0,{},3),automaticWait:"capacity",recheckAt:{a0:t+12}});
+  p.node("root").querySelectorAll=s=>s===".gp-card[data-id]"?p.rows.map(a=>({
+    dataset:{id:a.id},querySelector:()=>({contains:()=>false,set outerHTML(html){rendered.set(a.id,html);}})
+  })):[];
+  await p.gp.refresh();
+  await tick();
+  assert.match(rendered.get("a0")||"",/16:30:17 重新核对/);
+  assert.doesNotMatch(rendered.get("a0"),/等待空闲并发/);
+  assert.match(rendered.get("a1"),/等待空闲并发/);
+  assert.ok([...timers.values()].includes((t+12)*1000));
+  assert.equal(p.calls.filter(c=>c==="subscriptionRows"||c==="refreshSubscription").length,0);
+  p.api.refreshSubscription = () => lanes(0,1,0,0,{a1:{owner:"manual",phase:"querying"}},4);
+  p.click("subscription-refresh","a1");
+  await tick();
+  assert.equal(p.calls.filter(c=>c==="refreshSubscription").length,1);
+  // 重新绘制另一张卡片，单个账号的手动回执不能抹掉它的重查状态。
+  p.events.progress({payload:{id:"a0",revision:3,running:false,result:{operation:1,change:"skipped"}}});
+  assert.match(rendered.get("a0"),/16:30:17 重新核对/);
+  p.gp.close();
+});
+
+test("订阅唤醒 · 全页共用最近时间，只查内存状态，离页清理计时器", async () => {
+  const p = await page(2);
+  const timers = new Map(), rendered = new Map(), list = p.api.list;
+  let ms = new Date(2026,11,30,16,30,12,250).getTime();
+  p.sandbox.Date = class extends Date { static now() { return ms; } };
+  p.sandbox.setTimeout = (fn,delay) => { timers.set(fn,delay); return fn; };
+  p.sandbox.clearTimeout = fn => timers.delete(fn);
+  const items = {};
+  for (const [i,a] of p.rows.entries()) {
+    Object.assign(a,{status:"available",hasSession:true,token:{value:true}});
+    items[a.id]={schedule:{mode:"follow"},nextAt:Math.floor(ms/1000)+2+i*10};
+  }
+  p.api.list = args => ({...list(args),subscriptions:{minutes:60,items}});
+  p.node("root").querySelectorAll = selector => selector===".gp-card[data-id]" ? p.rows.map(a=>({
+    dataset:{id:a.id},querySelector:()=>({contains:()=>false,set outerHTML(html){rendered.set(a.id,html);}})
+  })) : [];
+  await p.gp.refresh();
+  await tick();
+  const fire = async (lo,hi) => {
+    const candidates=Array.from(timers).filter(([,delay])=>delay>=lo && delay<=hi);
+    assert.equal(candidates.length,1,JSON.stringify([...timers.values()]));
+    const [[fn,delay]]=candidates;
+    timers.delete(fn);
+    ms+=delay;
+    await fn();
+    await tick();
+  };
+  const start=p.calls.length;
+  p.api.subscriptionActivity=()=>({...lanes(1,0,0,0,{},2),automaticWait:"capacity"});
+  await fire(1750,1780);
+  assert.match(rendered.get("a0"),/准备刷新/);
+  await fire(90,90);
+  assert.match(rendered.get("a0"),/等待空闲并发/);
+  assert.doesNotMatch(rendered.get("a1")||"",/等待空闲并发/);
+  assert.deepEqual(p.calls.slice(start),["subscriptionActivity"]);
+  assert.equal([...timers.values()].filter(ms=>ms>5000).length,1);
+  p.gp.close();
+  assert.ok([...timers.values()].every(delay=>delay===1000 || delay>=60000));
 });
 
 test("手动刷新订阅期间离开再进入，复用在途请求，完成后只补读当前页的订阅", async () => {
@@ -1508,6 +1634,93 @@ test("房卡不可用时同步更新已打开的详情", async () => {
 function editorValues(html) {
   return Array.from(html.matchAll(/<strong>([^<]+)<\/strong>/g),m=>m[1]);
 }
+
+function secretControls(p, id, act = "reveal") {
+  const controls = {};
+  for (const field of ["password","mfa"]) {
+    const code = {textContent:"••••",classList:{add(){},remove(){}}};
+    const input = {name:field,type:"password"};
+    const entry = {dataset:{field},querySelector:s=>s==="code" ? code : s==="input" ? input : button};
+    const button = {
+      dataset:{act},isConnected:true,parentElement:entry,title:field==="mfa" ? "查看2FA 密钥" : "查看登录密码",
+      closest:s=>s==="[data-field]" ? entry : {dataset:{id}},setAttribute(){},
+    };
+    input.parentElement = entry;
+    controls[field] = {code,input,button,click:()=>p.events.click({target:{closest:()=>button}})};
+  }
+  return controls;
+}
+
+test("同一账号密码和 2FA 可以同时查看，各自计时、单独隐藏，查看另一账号时收起原账号", async () => {
+  const p = await page(2), timers = new Set();
+  p.sandbox.setTimeout = (fn,ms) => { assert.equal(ms,8000); timers.add(fn); return fn; };
+  p.sandbox.clearTimeout = fn => timers.delete(fn);
+  const {password,mfa} = secretControls(p,"a0");
+  p.api.reveal = ({field}) => "demo-"+field;
+  password.click(); await tick();
+  const [expire] = timers;
+  mfa.click(); await tick();
+  assert.equal(password.code.textContent,"demo-password");
+  assert.equal(mfa.code.textContent,"demo-mfa");
+  assert.equal(timers.size,2);
+  expire();
+  assert.equal(password.code.textContent,"••••");
+  assert.equal(mfa.code.textContent,"demo-mfa");
+  password.click(); await tick();
+  mfa.click(); await tick();
+  assert.equal(mfa.code.textContent,"••••");
+  assert.equal(password.code.textContent,"demo-password");
+  const other = secretControls(p,"a1");
+  other.mfa.click(); await tick();
+  assert.equal(password.code.textContent,"••••");
+  assert.equal(other.mfa.code.textContent,"demo-mfa");
+  p.events.blur();
+  assert.equal(other.mfa.code.textContent,"••••");
+  assert.equal(timers.size,0);
+  assert.equal(p.calls.filter(x=>x==="reveal").length,4);
+  p.gp.close();
+});
+
+test("两项查看请求逆序完成时互不覆盖，重复点击和离页后忽略迟到的明文", async () => {
+  const p = await page(1), pending = [];
+  const {password,mfa} = secretControls(p,"a0");
+  p.sandbox.setTimeout = () => 1;
+  p.api.reveal = () => new Promise(resolve => pending.push(resolve));
+  password.click(); mfa.click();
+  pending[1]("demo-mfa"); pending[0]("demo-password"); await tick();
+  assert.equal(password.code.textContent,"demo-password");
+  assert.equal(mfa.code.textContent,"demo-mfa");
+  p.events.blur();
+  password.click(); password.click();
+  assert.equal(pending.length,3);
+  pending[2]("old"); await tick();
+  assert.equal(password.code.textContent,"••••");
+  password.click(); mfa.click();
+  p.gp.close();
+  pending[3]("old"); pending[4]("old"); await tick();
+  assert.equal(password.code.textContent,"••••");
+  assert.equal(mfa.code.textContent,"••••");
+});
+
+test("账号表单输入的密码和 2FA 独立显隐，关闭表单清除明文计时器", async () => {
+  const p = await page(1), timers = new Set();
+  p.click("add");
+  const {password,mfa} = secretControls(p,null,"peek");
+  p.node(".gp-dialog").querySelectorAll = s => s==="[data-secret]" ? [password.input,mfa.input] : [];
+  p.sandbox.setTimeout = (fn,ms) => { assert.equal(ms,8000); timers.add(fn); return fn; };
+  p.sandbox.clearTimeout = fn => timers.delete(fn);
+  password.click(); mfa.click();
+  assert.equal(password.input.type,"text");
+  assert.equal(mfa.input.type,"text");
+  assert.equal(timers.size,2);
+  password.click();
+  assert.equal(password.input.type,"password");
+  assert.equal(mfa.input.type,"text");
+  p.click("close");
+  assert.equal(timers.size,0);
+  assert.equal(mfa.input.type,"password");
+  p.gp.close();
+});
 
 test("受限账号单项复制使用一次性请求，切换隐私、只读、离页后丢弃结果", async () => {
   for (const action of ["copy","privacy","readOnly","leave","detach"]) {

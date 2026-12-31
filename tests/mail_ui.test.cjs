@@ -58,6 +58,8 @@ function fixture({ data = {}, handle = {}, randomUUID = () => "test-request-id" 
       this.writes = (this.writes || 0) + 1;
       this.html = markup;
       for (const [, id] of markup.matchAll(/\bid="([\w-]+)"/g)) dom.set(id, new Element(id));
+      const applePassword = markup.match(/<input [^>]*id="mailApplePassword"[^>]*>/);
+      if (applePassword) dom.get("mailApplePassword").type = applePassword[0].match(/type="(\w+)"/)?.[1];
       for (const [, id, value] of markup.matchAll(/<input id="(mailLogin|mailFolder|mailLabel|mailEmail)" value="([^"]*)"/g))
         dom.get(id).value = value;
       if (markup.includes('id="mailActive"')) dom.get("mailActive").checked = /id="mailActive" checked/.test(markup);
@@ -3536,6 +3538,34 @@ test("打码和只读窗口隐藏邮件删除，失败后保持列表且不重�
     }
     view.api.close();
   }
+});
+
+test("iCloud 密码框始终保留查看按钮，反复切换不提交、不清空，失焦后重新遮挡", async () => {
+  const cloud = {...account,service:"ICLOUD",appleLogin:"example@icloud.com",serviceStatus:"REAUTH"};
+  const view = fixture({data:{accounts:[cloud],aliases:[],capabilities:{sync:true}}});
+  await view.api.open();
+  await view.click("masters");
+  await view.click("cloudLogin:owner");
+  const dialog = view.el("mailDialog"), input = view.el("mailApplePassword");
+  assert.match(dialog.html, /<button [^>]*data-mail="toggleApplePassword"[^>]*aria-label="查看密码"/);
+  const button = view.el("mailAppleReveal");
+  assert.equal(input.type,"password");
+  const count = view.calls.length;
+  input.value = "demo-only";
+  view.el("mailError").innerHTML = "原有提示";
+  for (const mode of ["text","password","text"]) {
+    await view.click("toggleApplePassword");
+    assert.equal(input.type,mode);
+    assert.equal(button.title,mode === "text" ? "隐藏密码" : "查看密码");
+    assert.match(button.html,/<svg/);
+    assert.equal(input.value,"demo-only");
+    assert.equal(view.el("mailError").html,"原有提示");
+  }
+  view.appWindow.events.get("blur")();
+  assert.equal(input.type,"password");
+  assert.equal(button.title,"查看密码");
+  assert.equal(view.calls.length,count);
+  view.api.close();
 });
 
 test("iCloud 双重认证只保存会话，手动拉取过期后重新登录不会自动续拉", async () => {

@@ -24,29 +24,32 @@ pub(super) fn prepare_group(
     mut ready: impl FnMut(Prepared) -> bool,
 ) -> R<()> {
     let wait = measure(Stage::SubscriptionWait);
+    let _sql = crate::gpt::metrics::subscription_batch(Stage::SubscriptionPrepare, ids.len());
     let mut remaining = ids;
-    let mut read = |reader: &subscriptions::JobReader| {
-        while let Some((id, tail)) = remaining.split_first() {
-            let item = check(state, id).and_then(|_| reader.read(id, automatic, now()));
-            if reader.needs_confirmation() {
-                return false;
-            }
-            remaining = tail;
-            if !ready(item) {
-                break;
-            }
-        }
-        true
+    let mut read = |reader: &subscriptions::JobReader| -> R<bool> {
+        reader.read_each(
+            remaining,
+            automatic,
+            |id| check(state, id),
+            |item| {
+                if reader.needs_confirmation() {
+                    return false;
+                }
+                remaining = &remaining[1..];
+                ready(item)
+            },
+        )?;
+        Ok(!reader.needs_confirmation())
     };
     let complete = state.storage.with_gpt_snapshot(|path| {
         drop(wait);
         let _prepare = measure(Stage::SubscriptionPrepare);
-        Ok(read(&subscriptions::JobReader::snapshot(path)?))
+        read(&subscriptions::JobReader::snapshot(path)?)
     })?;
     if !complete {
         // 首次发现代理无法解密时，只核对尚未发出的编号，避免重复派发。
         state.storage.with_gpt(|path| {
-            read(&subscriptions::JobReader::confirm_proxy(path)?);
+            read(&subscriptions::JobReader::confirm_proxy(path)?)?;
             Ok(())
         })?;
     }
@@ -68,6 +71,7 @@ pub(super) async fn run_group(
     driver: impl Driver,
     ids: Vec<String>,
     lane: Lane,
+    epoch: u64,
 ) {
     // 每个编号至多交付一次，通道容量等于实际分组大小，不挂起持有读锁的线程。
     let (send, mut receive) = tokio::sync::mpsc::channel(ids.len());
@@ -84,7 +88,7 @@ pub(super) async fn run_group(
     });
     let mut remaining = ids.into_iter();
     let start = |id, job| {
-        tokio::task::spawn_local(run(state.clone(), driver.clone(), id, lane, job));
+        tokio::task::spawn_local(run(state.clone(), driver.clone(), id, lane, epoch, job));
     };
     let stream = async {
         while let Some(job) = receive.recv().await {
@@ -120,7 +124,7 @@ async fn execute(
     id: &str,
     lane: Lane,
     prepared: Prepared,
-) -> R<Option<Change>> {
+) -> R<Option<writer::Saved>> {
     let scheduler = &state.gpt.subscriptions;
     // 数据库读取期间也可能开始前台任务。只归还编号，不持有已解密的会话等待。
     if lane == Lane::Automatic && state.gpt.tasks.busy() {
@@ -129,7 +133,12 @@ async fn execute(
         return Ok(None);
     }
     let Some(mut job) = prepared? else {
-        return Ok(Some(Change::Skipped));
+        // 领取后时钟可能回拨，或该账号已改为未来执行。释放编号后重查队首，
+        // 避免把这次无需请求误判为以后也没有计划。
+        return Ok(Some(writer::Saved {
+            change: Change::Skipped,
+            next_at: Some(0),
+        }));
     };
     let result = if job.session.is_some() {
         check(state, id)?;
@@ -160,40 +169,53 @@ async fn run(
     driver: impl Driver,
     id: String,
     lane: Lane,
+    epoch: u64,
     job: Prepared,
 ) {
     use futures_util::FutureExt;
     let scheduler = &state.gpt.subscriptions;
-    let filtered = matches!(&job, Ok(Some(job)) if job.filtered_follower());
+    let (filtered, due) = match &job {
+        Ok(Some(job)) => (job.filtered_follower(), job.due_at()),
+        _ => (false, None),
+    };
     let saved = std::panic::AssertUnwindSafe(execute(&state, &driver, &id, lane, job))
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(INTERRUPTED.into()));
-    if matches!(saved, Ok(None)) {
-        return;
-    }
-    let (manual, revision) = {
+    let (saved, next) = match saved {
+        Ok(None) => return,
+        Ok(Some(saved)) => (Ok(saved.change), saved.next_at),
+        Err(error) => (Err(error), None),
+    };
+    let (manual, revision, earlier) = {
         let mut queue = scheduler.queue();
-        (queue.finish(&id), queue.revision())
+        // 即使旧结果已提交，在通知到达前也可能切换了计划。释放去重编号后仍须重查。
+        let earlier = if epoch != queue.schedule_epoch || (filtered && saved == Ok(Change::Plan)) {
+            queue.advance_scan(Some(0))
+        } else if let Err(error) = &saved {
+            queue.recheck_later(&id, due, now(), recovery_delay(error))
+        } else {
+            queue.advance_scan(next)
+        };
+        let manual = queue.finish(&id);
+        (manual, queue.revision(), earlier)
     };
     let operation = scheduler.sequence.fetch_add(1, Ordering::Relaxed) + 1;
     let issue = match &saved {
         Err(e) if e == subscriptions::MISSING => Some("missing"),
         Err(e) if e == subscriptions::NO_AUTH => Some("authorization"),
-        Err(e) if subscriptions::storage_error(e) => Some("storage"),
-        Err(_) | Ok(Some(Change::Skipped)) if manual => Some("skipped"),
+        Err(e) if subscriptions::storage_error(e) || e == subscriptions::DATABASE_BUSY => {
+            Some("storage")
+        }
+        Err(_) | Ok(Change::Skipped) if manual => Some("skipped"),
         _ => None,
     };
-    let change = saved.unwrap_or(None);
+    let change = saved.unwrap_or(Change::Skipped);
     driver.emit(json!({
         "id":id,"running":false,"revision":revision,"manual":manual,"issue":issue,
-        "result":{"operation":operation,"change":change.unwrap_or(Change::Skipped)}
+        "result":{"operation":operation,"change":change}
     }));
-    // 释放同账号的去重标记后再核对原计划。未到期的账号不会因套餐变化而提前刷新。
-    if filtered && change == Some(Change::Plan) {
-        scheduler.plan_changed.notify_one();
-    }
-    if manual && lane == Lane::Automatic {
+    if (manual && lane == Lane::Automatic) || (earlier && lane == Lane::Manual) {
         scheduler.notify_both();
     } else {
         scheduler.notify(lane);

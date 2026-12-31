@@ -4,6 +4,8 @@
   const receiptTasks = window.MailReceive;
   const iconPaths = {
     lock: '<rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 1 1 10 0v3m-5 5v3"/>',
+    eye: '<path d="M2 12q10-16 20 0-10 16-20 0"/><circle cx="12" cy="12" r="3"/>',
+    hide: '<path d="M3 3l18 18M9 5q7-2 13 7l-3 4M5 8l-3 4q6 9 13 7"/>',
     trash: '<path d="M3 6h18M9 6V4c0-1 .5-1.5 1.5-1.5h3C14.5 2.5 15 3 15 4v2m-9.5 0 1.1 13a2 2 0 0 0 2 2h6.8a2 2 0 0 0 2-2l1.1-13M10 10v7m4-7v7"/>',
     pull: '<path d="M6.7 17.5A4.9 4.9 0 0 1 6 8a6.4 6.4 0 0 1 12.3 1.1 4.4 4.4 0 0 1 .1 8.4M12 11v10m-3.3-3.3L12 21l3.3-3.3"/>',
     letter: '<rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m3.5 6 7.4 5.2q1.1.8 2.2 0L20.5 6"/>',
@@ -557,6 +559,7 @@
     panel().addEventListener("compositionend", finishSearchComposition);
     panel().addEventListener("change", change);
     panel().addEventListener("keydown", keydown);
+    window.addEventListener("blur", hideCloudPassword);
     dialog().addEventListener("cancel", e => {
       e.preventDefault();
       if (!ui.modal?.busy || ui.modal.pendingPull) requestClose().catch(fail);
@@ -662,6 +665,7 @@
     panel().removeEventListener("compositionend", finishSearchComposition);
     panel().removeEventListener("change", change);
     panel().removeEventListener("keydown", keydown);
+    window.removeEventListener("blur", hideCloudPassword);
     panel().replaceChildren();
     // An outstanding native file dialog or request may keep the session alive.
     ui.data = ui.read = ui.list = ui.visible = ui.panes = ui.masterRender = null;
@@ -2833,6 +2837,16 @@
       btn(cloudLoginLabel(m), "cloudLogin:" + m.id, "shield", ready ? "secondary compact" : "primary compact", blocked)
     }${btn("拉取隐私邮箱", "sync:" + m.id, "pull", "primary compact", blocked || !ready || !canPull(m))}</div>`;
   }
+  function setCloudPasswordVisible(visible) {
+    const input = $("mailApplePassword"), button = $("mailAppleReveal");
+    input.type = visible ? "text" : "password";
+    button.innerHTML = ico(visible ? "hide" : "eye");
+    button.setAttribute("aria-label", button.title = visible ? "隐藏密码" : "查看密码");
+  }
+  function hideCloudPassword() {
+    if (ui?.modal?.kind === "cloudLogin" && $("mailApplePassword").type === "text")
+      setCloudPasswordVisible(false);
+  }
   function cloudLogin(m) {
     if (!canLogin(m) || !enabled(m) || !writable()) return;
     // 仅从同一账户的验证码页返回时恢复本次选择，关闭弹窗后不再沿用。
@@ -2846,8 +2860,14 @@
       m.serviceStatus === "REAUTH" ? "重新登录 iCloud" : "登录 iCloud", "cloud",
       cloudTarget(m) +
       `<div>账户地区<div class="cloud-regions">${region("Global","国际","icloud.com",!cn)}${region("China","中国大陆","icloud.com.cn",cn)}</div></div>` +
-      '<div class="cloud-password">' +
-      field("Apple 账户密码", "mailApplePassword", "", 'type="password" maxlength="1024" placeholder="请输入 Apple 账户密码"') +
+      `<div class="cloud-password">
+        <div class="field"><label for="mailApplePassword">Apple 账户密码</label>
+          <div class="cloud-password-input">
+            <input id="mailApplePassword" type="password" autocomplete="off" spellcheck="false" maxlength="1024" placeholder="请输入 Apple 账户密码">
+            <button type="button" id="mailAppleReveal" class="icon-btn" data-mail="toggleApplePassword"
+              aria-controls="mailApplePassword" aria-label="查看密码" title="查看密码">${ico("eye")}</button>
+          </div>
+        </div>` +
       check('<span id="mailCloudKeepLabel">保持登录状态</span><small id="mailCloudKeepHelp">减少重复登录，仍可能需要验证。</small>',
         "mailCloudKeepSignedIn", options?.keepSignedIn, 'aria-labelledby="mailCloudKeepLabel" aria-describedby="mailCloudKeepHelp"') +
       '</div>' +
@@ -2873,6 +2893,7 @@
       const password = $("mailApplePassword").value;
       if (!password) throw Error("请填写 Apple 账户密码");
       $("mailApplePassword").value = "";
+      hideCloudPassword();
       const china = $("mailCloudChina").checked;
       const keepSignedIn = $("mailCloudKeepSignedIn").checked;
       modal.loginOptions = { china, keepSignedIn };
@@ -3960,6 +3981,14 @@
       ].includes(action)
     ) {
       maskDialog();
+      return;
+    }
+    // 切换显隐只更新当前输入框，保留登录提示和键盘焦点。
+    if (action === "toggleApplePassword") {
+      if (ui.modal?.kind !== "cloudLogin") return;
+      const input = $("mailApplePassword");
+      setCloudPasswordVisible(input.type === "password");
+      if (e.detail) input.focus({ preventScroll: true });
       return;
     }
     // 只读翻页仅禁用被点击的按钮，保留关闭弹窗与返回任务列表的操作。

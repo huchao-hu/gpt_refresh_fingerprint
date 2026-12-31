@@ -66,6 +66,108 @@ thread_local! {
 
 pub(super) struct TaskMeter(Option<Totals>);
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct BatchTotals {
+    pub sql: usize,
+    pub writes: usize,
+    pub commits: usize,
+    pub savepoints: usize,
+}
+
+thread_local! {
+    static SUBSCRIPTION_SQL: Cell<Option<BatchTotals>> = const { Cell::new(None) };
+}
+
+// 只统计语句类别，不保存 SQL、绑定值或账号资料。
+pub(super) fn monitor_sql(conn: &mut rusqlite::Connection) {
+    if (cfg!(test) || enabled()) && SUBSCRIPTION_SQL.get().is_some() {
+        conn.profile(Some(|sql, _| {
+            let Some(mut n) = SUBSCRIPTION_SQL.get() else {
+                return;
+            };
+            let sql = sql.trim_start();
+            n.sql += 1;
+            if sql.starts_with("INSERT ")
+                || sql.starts_with("UPDATE ")
+                || (sql.starts_with("WITH ")
+                    && (sql.contains("UPDATE subscriptions")
+                        || sql.contains("UPDATE accounts")
+                        || sql.contains("INSERT INTO subscriptions")))
+            {
+                n.writes += 1;
+            }
+            n.savepoints += usize::from(sql.starts_with("SAVEPOINT "));
+            SUBSCRIPTION_SQL.set(Some(n));
+        }));
+    }
+}
+
+pub(super) struct BatchMeter {
+    previous: Option<BatchTotals>,
+    sample: Option<(Stage, usize, Instant)>,
+}
+
+impl BatchMeter {
+    pub fn set_rows(&mut self, rows: usize) {
+        if let Some((_, count, _)) = self.sample.as_mut() {
+            *count = rows;
+        }
+    }
+
+    fn start(sample: Option<(Stage, usize, Instant)>) -> Self {
+        Self {
+            previous: SUBSCRIPTION_SQL.replace(Some(BatchTotals::default())),
+            sample,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn begin() -> Self {
+        Self::start(None)
+    }
+
+    #[cfg(test)]
+    pub fn totals(&self) -> BatchTotals {
+        SUBSCRIPTION_SQL.get().unwrap()
+    }
+}
+
+// 只在显式启用诊断的读写线程中安装 SQLite 计数器，普通运行不注册回调。
+pub(super) fn subscription_batch(stage: Stage, rows: usize) -> Option<BatchMeter> {
+    (enabled() && SUBSCRIPTION_SQL.get().is_none())
+        .then(|| BatchMeter::start(Some((stage, rows, Instant::now()))))
+}
+
+impl Drop for BatchMeter {
+    fn drop(&mut self) {
+        let totals = SUBSCRIPTION_SQL.replace(self.previous);
+        let (Some((stage, rows, start)), Some(n)) = (self.sample, totals) else {
+            return;
+        };
+        let micros = start.elapsed().as_micros();
+        // 分开累计读组与写批次，记录的是当前批次接收的行数，包含随后被判定为过期的行。
+        static SIZES: std::sync::Mutex<[(u64, u64); 2]> = std::sync::Mutex::new([(0, 0); 2]);
+        let avg = {
+            let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            let (batches, sum) =
+                &mut sizes[usize::from(matches!(stage, Stage::SubscriptionCommit))];
+            *batches += 1;
+            *sum += rows as u64;
+            *sum as f64 / *batches as f64
+        };
+        let _= writeln!(std::io::stderr().lock(),
+            "gpt_sql stage={stage:?} rows={rows} avg_rows={avg:.2} sql={} writes={} savepoints={} commits={} elapsed_us={micros}",
+            n.sql,n.writes,n.savepoints,n.commits);
+    }
+}
+
+pub(super) fn batch_committed() {
+    if let Some(mut n) = SUBSCRIPTION_SQL.get() {
+        n.commits += 1;
+        SUBSCRIPTION_SQL.set(Some(n));
+    }
+}
+
 impl TaskMeter {
     pub fn begin() -> Option<Self> {
         (enabled() || cfg!(test)).then(|| Self(ACTIVE.replace(Some(Totals::default()))))

@@ -537,7 +537,7 @@ fn increment_result_write_preempts_summary_and_failure_blocks_new_work() {
         assert_eq!(paused["capacity"]["pendingWrites"], 0);
         assert_eq!(paused["groups"][0]["confirmed"], 0);
         assert_eq!(paused["groups"][0]["queued"], 1);
-        assert!(!jobs.fill(app).unwrap());
+        assert!(jobs.fill(app).unwrap().is_none());
         db.execute("DROP TRIGGER fail_sub", []).unwrap();
         assert_eq!(candidate(app).unwrap().as_ref(), Some(&id));
         let job = worker::prepare(app, &id, true).unwrap().unwrap();

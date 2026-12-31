@@ -47,6 +47,7 @@ struct Candidates {
     slots: usize,
     skip: String,
     first: std::collections::BTreeSet<Candidate>,
+    next_at: Option<u64>,
 }
 
 impl Candidates {
@@ -169,18 +170,82 @@ impl<'db> Queue<'db> {
             .map_err(sql_error)
     }
 
+    fn head(&mut self, key: i64, start: u64, end: u64) -> R<Option<u64>> {
+        if start > end {
+            return Ok(None);
+        }
+        self.head
+            .query_row(params![key, start, end], |r| r.get(0))
+            .optional()
+            .map_err(sql_error)
+    }
+
+    // 同一个索引队首兼顾领取和定时。空队列一次查完，有积压时不查未来计划。
     fn collect(&mut self, key: i64, lower: u64, seconds: u64, batch: &mut Candidates) -> R<()> {
-        let Some(upper) = batch.upper().checked_sub(seconds) else {
+        let horizon = if batch.first.len() == batch.slots {
+            batch.upper()
+        } else {
+            batch.next_at.unwrap_or(i64::MAX as u64).saturating_sub(1)
+        };
+        let Some(end) = horizon.checked_sub(seconds) else {
             return Ok(());
         };
-        if lower > upper {
+        let Some(mut first) = self.head(key, lower, end)? else {
             return Ok(());
+        };
+        if first + seconds <= batch.at {
+            let upper = batch.upper() - seconds;
+            self.collect_due(key, first, upper, seconds, batch)?;
+            if batch.first.len() == batch.slots {
+                return Ok(());
+            }
+            let Some(future) = self.head(key, upper + 1, end)? else {
+                return Ok(());
+            };
+            first = future;
         }
-        let mut time = self
-            .head
-            .query_row(params![key, lower, upper], |r| r.get::<_, u64>(0))
-            .optional()
-            .map_err(sql_error)?;
+
+        // 同一时刻可能有大量授权已失效的账号，直接按授权时间跳到有效区间。
+        let at = first + seconds;
+        if self
+            .bucket
+            .exists(params![key, first, at, &batch.skip, 1])
+            .map_err(sql_error)?
+        {
+            batch.next_at = Some(at);
+        } else if first < end {
+            let (clock, filter) = (self.clock, self.filter);
+            let sql = format!(
+                "SELECT {clock} + ?4 FROM subscriptions WHERE {filter} AND {ACTIVE}
+                 AND {clock} BETWEEN ?2 AND ?3 AND authorized_until>{clock}+?4
+                 AND (?5='[]' OR account_id NOT IN (SELECT value FROM json_each(?5)))
+                 ORDER BY {clock} LIMIT 1"
+            );
+            if let Some(next) = self
+                .db
+                .prepare_cached(&sql)
+                .map_err(sql_error)?
+                .query_row(params![key, first + 1, end, seconds, &batch.skip], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(sql_error)?
+            {
+                batch.next_at = Some(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_due(
+        &mut self,
+        key: i64,
+        first: u64,
+        upper: u64,
+        seconds: u64,
+        batch: &mut Candidates,
+    ) -> R<()> {
+        let mut time = Some(first);
         while let Some(t) = time {
             // 同一时间点用授权日期直接跳过已失效的前缀，常见的整批到期只需一次范围读取。
             let rows = self
@@ -308,10 +373,17 @@ fn custom(db: &Connection, config: &Config, batch: &mut Candidates) -> R<()> {
                     .map_err(sql_error)?;
                 batch.collect(rows, 0)?;
             }
-            return Ok(());
+            // 延后窗口只覆盖已到期记录。未来的自定义计划仍由同一个时间索引查找。
+            return Queue::new(db, true)?.collect(0, at + 1, 0, batch);
         }
     }
     Queue::new(db, true)?.collect(0, lower, 0, batch)
+}
+
+#[derive(Default)]
+pub(in crate::gpt) struct Selection {
+    pub ids: Vec<String>,
+    pub next_at: Option<u64>,
 }
 
 fn candidates(
@@ -320,12 +392,13 @@ fn candidates(
     at: u64,
     excluded: &[String],
     slots: usize,
-) -> R<Vec<String>> {
+) -> R<Selection> {
     let mut batch = Candidates {
         at,
         slots,
         skip: serde_json::to_string(excluded).map_err(|_| STALE)?,
         first: Default::default(),
+        next_at: config.backoff.next_retry(at, config),
     };
     custom(db, config, &mut batch)?;
     if config.enabled && config.plans != 0 {
@@ -346,40 +419,166 @@ fn candidates(
         for id in exceptions {
             if let Stored::Valid(entry) = Stored::read(&mut stmt, id)? {
                 let authorized = entry.authorized_until;
-                if let Some(next) = entry.item(config, id, at).next_at.filter(|&t| t <= at) {
-                    batch.push((next, authorized, id.to_owned()));
+                if let Some(next) = entry.item(config, id, at).next_at {
+                    if next <= at {
+                        batch.push((next, authorized, id.to_owned()));
+                    } else if batch.next_at.is_none_or(|earliest| next < earliest) {
+                        batch.next_at = Some(next);
+                    }
                 }
             }
         }
     }
-    Ok(batch.first.into_iter().map(|(_, _, id)| id).collect())
+    let next_at = if batch.first.len() == slots {
+        // 本批已满，有空位时继续领取，避免在有积压时额外查询未来计划。
+        Some(at)
+    } else {
+        batch.next_at
+    };
+    Ok(Selection {
+        ids: batch.first.into_iter().map(|(_, _, id)| id).collect(),
+        next_at,
+    })
 }
 
 // 按队列实际需求领取编号。当前窗口之外的到期账号仍保留在索引中。
-pub(in crate::gpt) fn select(
+pub(in crate::gpt) fn scan(
     path: &Path,
     at: u64,
     excluded: Vec<String>,
     slots: usize,
-) -> R<Vec<String>> {
+) -> R<Selection> {
     if slots == 0 {
-        return Ok(Vec::new());
+        return Ok(Selection::default());
     }
     let Some(mut db) = open(path, OpenMode::Page { read_only: true })? else {
-        return Ok(Vec::new());
+        return Ok(Selection::default());
     };
     let txn = db.transaction().map_err(sql_error)?;
     if !installed(&txn)? {
-        return Ok(Vec::new());
+        return Ok(Selection::default());
     }
     let config = Config::load(&txn)?;
     if config.blocked {
-        return Ok(Vec::new());
+        return Ok(Selection::default());
     }
     candidates(&txn, &config, at, &excluded, slots)
 }
 
 #[cfg(test)]
+pub(super) fn select(path: &Path, at: u64, excluded: Vec<String>, slots: usize) -> R<Vec<String>> {
+    Ok(scan(path, at, excluded, slots)?.ids)
+}
+
+#[cfg(test)]
 pub(in crate::gpt) fn due(path: &Path, at: u64, excluded: &[String]) -> R<Option<String>> {
     Ok(select(path, at, excluded.to_vec(), 1)?.pop())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_follows_the_earliest_eligible_plan_and_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("plans.sqlite3"), OpenMode::CreateIfMissing)
+            .unwrap()
+            .unwrap();
+        init(&db).unwrap();
+        let at = 1_800_000_000_u64;
+        db.execute("UPDATE subscription_settings SET minutes=1,plans=4", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO subscriptions(account_id,period,tier,plan_at,retry_from,authorized_until,failure) VALUES
+             ('off',0,4,0,0,?1+300,''),
+             ('filtered',-1,1,?1-59,0,?1+300,''),
+             ('expires',-1,4,?1-59,0,?1+1,''),
+             ('invalid',1,4,?1-59,0,?1+300,'authorization'),
+             ('busy',1,4,?1-58,0,?1+300,''),
+             ('follow',-1,4,?1-57,0,?1+300,''),
+             ('retry',1,1,?1-90,?1-56,?1+300,'network'),
+             ('custom',2,1,?1-115,0,?1+300,'')",
+            [at],
+        ).unwrap();
+        let mut config = Config::load(&db).unwrap();
+        let skip = ["busy".to_owned()];
+        let read = |config: &Config, t| candidates(&db, config, t, &skip, 4).unwrap();
+        let before = read(&config, at);
+        assert!(before.ids.is_empty());
+        assert_eq!(before.next_at, Some(at + 3));
+        let ready = read(&config, at + 3);
+        assert_eq!(ready.ids, ["follow"]);
+        assert_eq!(ready.next_at, Some(at + 4));
+        config.enabled = false;
+        assert_eq!(read(&config, at).next_at, Some(at + 4));
+        assert_eq!(read(&config, at + 4).next_at, Some(at + 5));
+        assert_eq!(read(&config, at + 5).ids, ["retry", "custom"]);
+        assert_eq!(read(&config, at + 5).next_at, None);
+    }
+
+    #[test]
+    fn deadline_rechecks_proxy_exceptions_before_the_group_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("retry.sqlite3"), OpenMode::CreateIfMissing)
+            .unwrap()
+            .unwrap();
+        init(&db).unwrap();
+        let at = 1_800_000_000_u64;
+        db.execute(
+            "UPDATE subscription_settings SET minutes=1,plans=4,proxy='synthetic'",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO subscriptions(account_id,period,tier,plan_at,authorized_until) VALUES
+             ('held',-1,4,?1-100,?1+3600),('except',-1,4,?1-100,?1+3600)",
+            [at],
+        )
+        .unwrap();
+        backoff::Backoff::record(&db, Config::load(&db).unwrap(), at, &["except".into()]).unwrap();
+        let mut config = Config::load(&db).unwrap();
+        config.minutes = 2;
+        let scan = |t| candidates(&db, &config, t, &[], 8).unwrap();
+        assert_eq!(scan(at).next_at, Some(at + 20));
+        assert_eq!(scan(at + 20).ids, ["except"]);
+        assert_eq!(scan(at + 20).next_at, Some(at + 120));
+        assert_eq!(scan(at + 120).ids, ["except", "held"]);
+    }
+
+    #[test]
+    fn deadline_skips_a_large_expiring_bucket_by_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(&dir.path().join("queue.sqlite3"), OpenMode::CreateIfMissing)
+            .unwrap()
+            .unwrap();
+        init(&db).unwrap();
+        let at = 1_800_000_000_u64;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<20000)
+             INSERT INTO subscriptions(account_id,period,tier,authorized_until,plan_at)
+             SELECT printf('id%07d',i),CASE WHEN i<=10000 THEN -1 ELSE 60 END,4,
+                 CASE WHEN i%10000=0 THEN ?1+7200 ELSE ?1+2 END,?1-3597 FROM n",
+            [at],
+        )
+        .unwrap();
+        let config = Config::load(&db).unwrap();
+        // 如逐条枚举在刷新前就会失效的授权，SQLite 会越过这个指令预算。
+        let steps = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = steps.clone();
+        db.progress_handler(
+            1000,
+            Some(move || {
+                count.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+                false
+            }),
+        );
+        for skip in [vec![], vec!["id0020000".into()], vec!["id0010000".into()]] {
+            let page = candidates(&db, &config, at, &skip, 10).unwrap();
+            assert!(page.ids.is_empty());
+            assert_eq!(page.next_at, Some(at + 3));
+        }
+        let steps = steps.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(steps < 10_000, "查找未来队首用了至少 {steps} 条指令");
+    }
 }

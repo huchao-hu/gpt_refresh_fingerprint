@@ -663,7 +663,7 @@ test("订阅并发 · 待查询、明确免费和未确认保留上次结果，�
   const failed=html({...follow,attemptedAt:now,confirmedAt:now-60,until:now-1,failure:"network"});
   for (const phrase of ["本次未确认","原到期","最近确认","下次","保留上次结果"]) assert.ok(failed.includes(phrase));
   assert.doesNotMatch(failed,/已过期|自动重试/);
-  assert.match(html({...follow,nextAt:now}),/等待调度/);
+  assert.match(html({...follow,nextAt:now}),/准备刷新/);
   assert.match(html({...follow,nextAt:now,pause:"authorization"}),/授权不可用/);
   assert.doesNotMatch(html({...follow,nextAt:now,pause:"authorization"}),/排队中/);
   const expiring=html({...follow,nextAt:null,pause:"expiry"});
@@ -671,7 +671,7 @@ test("订阅并发 · 待查询、明确免费和未确认保留上次结果，�
   assert.doesNotMatch(expiring,/排队中|自动重试/);
   const recovered=html({...follow,retrying:true,until:null,confirmedAt:now,attemptedAt:now});
   assert.match(recovered,/无付费订阅 · 已确认/);
-  assert.match(recovered,/下次 /);
+  assert.match(recovered,/下次刷新 /);
   assert.doesNotMatch(recovered,/自动重试/);
 });
 
@@ -704,25 +704,27 @@ test("关闭全局或取消套餐只影响跟随，失效、暂停和刷新数�
   assert.deepEqual(check(true,[],true),{total:0,follow:0,custom:0,invalid:2,paused:29});
 });
 
-test("正常订阅展示计划时间，到点只提示等待，暂停、关闭和手动刷新不虚报进度", () => {
+test("订阅唤醒 · 精确到秒，到点准备，暂停、关闭和手动刷新不虚报进度", () => {
   const now = new Date(2026,11,30,16,30).getTime()/1000;
   const a = account({status:"available",token:{value:true},hasSession:true,expiresAt:now+7200});
   const item = {schedule:{mode:"follow"},nextAt:now+3600,until:now+86400*8};
   const row = (data,at=now,busy=false) => subscription.row(a,state({
     subscriptionBusy:new Map(busy ? [["a",{owner:"manual",phase:"querying"}]] : []),subscriptions:{minutes:60,items:{a:data}}
   }),at);
-  assert.match(row(item),/下次计划 2026-12-30 17:30/);
+  assert.match(row(item),/下次刷新 2026-12-30 17:30:00/);
+  assert.match(row({...item,nextAt:now+3617}),/下次刷新 17:30:17/);
   assert.equal(subscription.changedAt(a,item,now,now+30),false);
   assert.equal(subscription.changedAt(a,item,now,now+3600),true);
-  assert.match(row(item,now+3600),/已到计划时间，等待调度/);
-  assert.doesNotMatch(row({...item,pause:"global"}),/下次计划|等待调度/);
+  assert.match(row(item,now+3600),/准备刷新/);
+  assert.doesNotMatch(row(item,now+3600),/已到期|等待调度|等待空闲并发/);
+  assert.doesNotMatch(row({...item,pause:"global"}),/下次刷新|准备刷新/);
   const off = row({...item,schedule:{mode:"off"},failure:"unconfirmed"});
   assert.match(off,/<span>已关闭<\/span>/);
   assert.match(off,/暂无确认记录/);
   assert.match(off,/未能确认订阅日期/);
-  assert.doesNotMatch(off,/自动已关|gs-next|下次计划|等待调度/);
-  assert.doesNotMatch(row(item,now,true),/下次计划|等待调度/);
-  const select = {title:"已到计划时间，等待调度",setAttribute(k,v) { this[k]=v; }};
+  assert.doesNotMatch(off,/自动已关|gs-next|下次刷新|准备刷新/);
+  assert.doesNotMatch(row(item,now,true),/下次刷新|准备刷新/);
+  const select = {title:"准备刷新",setAttribute(k,v) { this[k]=v; }};
   const button = {setAttribute() {}};
   subscription.showBusy({
     setAttribute() {},
@@ -730,8 +732,29 @@ test("正常订阅展示计划时间，到点只提示等待，暂停、关闭�
       return selector === ".gs-schedule" ? select : selector === ".gs-message" ? {} : button;
     }
   });
-  assert.doesNotMatch(select.title,/等待调度/);
+  assert.doesNotMatch(select.title,/准备刷新/);
   assert.match(select["aria-label"],/正在刷新/);
+});
+
+test("订阅唤醒 · 按实际阻塞原因和任务阶段显示，手动排队独立", () => {
+  const now=1800000000, a=account({status:"available",token:{value:true},hasSession:true});
+  const render=(wait,phase,owner="automatic",delta=0)=>subscription.row(a,state({
+    subscriptionWait:wait,
+    subscriptionBusy:new Map(phase?[["a",{owner,phase,position:2}]]:[]),
+    subscriptions:{minutes:60,items:{a:{schedule:{mode:"custom",minutes:1},nextAt:now+delta}}}
+  }),now);
+  for (const [wait,label] of [["capacity","等待空闲并发"],["writes","等待写入完成"],
+      ["foreground","等待前台任务结束"],["storage","等待存储恢复"]]) {
+    assert.ok(render(wait).includes(label));
+    assert.ok(render(wait,"queued").includes(label));
+    assert.ok(!render(wait,null,"automatic",10).includes(label));
+    assert.ok(!render(wait,"queued","manual").includes(label));
+  }
+  assert.match(render("capacity","queued","manual"),/手动排队 · 第 2 位/);
+  assert.match(render("capacity","preparing"),/准备刷新/);
+  assert.match(render("capacity","querying"),/正在刷新/);
+  assert.match(render("capacity","saving"),/正在保存结果/);
+  assert.doesNotMatch(render("writes","saving"),/等待空闲并发|等待写入完成/);
 });
 
 test("订阅排队 · 仅手动等待可取消，切换只读后保留正确的队列和位置", () => {
@@ -771,14 +794,14 @@ test("订阅日期独立于 Token，过期与未确认分开，跨天跨年重�
     const html = row({...item,until});
     assert.match(html,/未确认/);
     assert.match(html,/2026-12-30 \d\d:\d\d/);
-    assert.match(html,/17:30 使用原代理重试/);
+    assert.match(html,/17:30:00 使用原代理重试/);
     assert.doesNotMatch(html,/已过期|剩余/);
   }
   assert.doesNotMatch(row({...item,pause:"plan"}),/17:30/);
   const waiting = row({...item,failure:"",deferred:true,until:now-600});
   assert.match(waiting,/未确认/);
   assert.match(waiting,/代理连接失败，本轮暂停/);
-  assert.match(waiting,/17:30 使用原代理重试/);
+  assert.match(waiting,/17:30:00 使用原代理重试/);
   assert.doesNotMatch(waiting,/已过期|订阅刷新失败/);
   assert.match(row({...item,pause:"global"}),/跟随已暂停/);
   assert.doesNotMatch(row({...item,schedule:{mode:"off"}}),/17:30/);

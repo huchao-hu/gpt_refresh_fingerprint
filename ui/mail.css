@@ -526,6 +526,12 @@
 #panel-mail .cloud-regions label small { display: block; color: #a6b8d3; font-size: 12px; }
 #panel-mail .cloud-regions label:has(input:checked) { border-color: #5496ee; background: #1d3453; }
 #panel-mail .cloud-regions label:hover { border-color: #629fee; }
+#panel-mail .cloud-password-input { position: relative; }
+#panel-mail #mailApplePassword { padding-right: 43px; }
+#panel-mail #mailApplePassword::-ms-reveal { display: none; }
+#panel-mail #mailAppleReveal { position: absolute; top: 50%; right: 5px; transform: translateY(-50%); padding: 0; }
+#panel-mail .cloud-password-input:focus-within .icon-btn { color: #b5d6ff; }
+#panel-mail #mailAppleReveal:is(:hover, :focus-visible) { background: var(--ct-nav-active); color: var(--text-primary); }
 #panel-mail .cloud-password .check { margin-top: 9px; min-height: 27px; gap: 2px 9px; flex-wrap: wrap; font-size: 13px; color: #deebfa; }
 #panel-mail .cloud-password .check input { margin: 0; width: 16px; height: 16px; border-color: #829bb7; }
 #panel-mail .cloud-password .check:hover input { border-color: #81beff; }

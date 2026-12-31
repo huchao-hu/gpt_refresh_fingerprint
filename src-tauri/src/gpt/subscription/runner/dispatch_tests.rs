@@ -8,10 +8,372 @@ pub(in super::super) struct SelectionGate {
 }
 
 impl SelectionGate {
+    fn install(jobs: &Refreshes) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, reached) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        *jobs.pause_selection.lock().unwrap() = Some(Self { entered, resume });
+        (reached, release)
+    }
+
     pub(in super::super) fn pause(self) {
         let _ = self.entered.send(());
         let _ = self.resume.recv_timeout(Duration::from_secs(4));
     }
+}
+
+#[test]
+fn deadline_starts_adjacent_accounts_without_waiting_for_a_free_slot_event() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        save(app, 5, 1, 0);
+        let ids = ["first", "second"].map(|name| {
+            let id = login_fixture(&path, &format!("{name}@example.test"));
+            follow(app, &id);
+            id
+        });
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let first = now() + 2;
+        for (offset, id) in ids.iter().enumerate() {
+            db.execute(
+                "UPDATE subscriptions SET plan_at=?1 WHERE account_id=?2",
+                rusqlite::params![first + offset as u64 - 3600, id],
+            )
+            .unwrap();
+        }
+        let h = Harness::start(app);
+        // 第一个请求一直占用名额，第二个必须靠自己的到点通知启动。
+        let mut gates = Vec::new();
+        for (offset, name) in ["first", "second"].into_iter().enumerate() {
+            let due = first + offset as u64;
+            let (email, gate) = h
+                .started
+                .recv_timeout(Duration::from_secs(4))
+                .expect("空闲并发下漏掉了下一次计划时间");
+            let started = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            assert_eq!(email, format!("{name}@example.test"));
+            assert_eq!(started.as_secs(), due, "应在到点后的 1 秒内开始");
+            eprintln!(
+                "{name} dispatch delay: {:?}",
+                started - Duration::from_secs(due)
+            );
+            gates.push(gate);
+        }
+        for gate in gates {
+            gate.send(Ok(None)).unwrap();
+        }
+        for _ in 0..2 {
+            assert_eq!(h.done()["result"]["change"], "account");
+        }
+        assert!(h.started.try_recv().is_err());
+    });
+}
+
+#[test]
+fn deadline_rearms_the_only_account_from_its_committed_slot() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "next-slot@example.test");
+        follow(app, &id);
+        let db = rusqlite::Connection::open(path).unwrap();
+        // 上一轮晚到近一小时，保存成功后只差 2 秒就到原计划下一格。
+        let next = now() + 2;
+        db.execute("UPDATE subscriptions SET plan_at=?1", [next - 7200])
+            .unwrap();
+        let h = Harness::start(app);
+        h.next().1.send(Ok(None)).unwrap();
+        h.done();
+        let (_, gate) = h
+            .started
+            .recv_timeout(Duration::from_secs(4))
+            .expect("在途账号提交后没有恢复下一轮定时唤醒");
+        assert_eq!(now(), next);
+        gate.send(Ok(None)).unwrap();
+        h.done();
+        assert!(h.started.try_recv().is_err());
+    });
+}
+
+#[test]
+fn deadline_schedule_changed_in_flight_rechecks_after_releasing_the_ticket() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "reschedule@example.test");
+        follow(app, &id);
+        let h = Harness::start(app);
+        let (_, old) = h.next();
+        let jobs = &app.gpt.subscriptions;
+        let (reached, resume) = SelectionGate::install(jobs);
+        test_request(
+            app,
+            json!({
+                "action":"setSubscriptionSchedule","id":id,
+                "schedule":{"mode":"custom","minutes":1}
+            }),
+        )
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        // SQL 挑选新计划时旧请求仍在去重表中，不得重复发起。
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+        old.send(Ok(None)).unwrap();
+        assert_eq!(h.done()["result"]["change"], "skipped");
+        let (_, new) = h
+            .started
+            .recv_timeout(Duration::from_millis(1200))
+            .expect("旧请求结束后丢失了新计划");
+        new.send(Ok(None)).unwrap();
+        assert_eq!(h.done()["result"]["change"], "account");
+        assert!(h.started.try_recv().is_err());
+    });
+}
+
+#[test]
+fn deadline_idle_notifications_and_manual_refresh_do_not_rescan() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "idle@example.test");
+        follow(app, &id);
+        let h = Harness::start(app);
+        h.next().1.send(Ok(None)).unwrap();
+        h.done();
+
+        let jobs = &app.gpt.subscriptions;
+        let (reached, resume) = SelectionGate::install(jobs);
+        for _ in 0..32 {
+            jobs.notify_both();
+        }
+        h.refresh(&id);
+        h.next().1.send(Ok(None)).unwrap();
+        h.done();
+        assert!(matches!(
+            reached.recv_timeout(Duration::from_millis(150)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        // 真正改变计划时，即使原先要等一小时，也必须立即重算一次。
+        test_request(
+            app,
+            json!({
+                "action":"setSubscriptionSchedule","id":id,
+                "schedule":{"mode":"custom","minutes":1}
+            }),
+        )
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        let (_, gate) = h.started.recv_timeout(Duration::from_secs(2)).unwrap();
+        gate.send(Ok(None)).unwrap();
+        h.done();
+        assert!(h.started.try_recv().is_err());
+    });
+}
+
+#[test]
+fn deadline_stale_result_without_schedule_change_does_not_spin() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        save(app, 5, 1, 0);
+        let id = login_fixture(&path, "clock@example.test");
+        let other = login_fixture(&path, "neighbor@example.test");
+        follow(app, &id);
+        follow(app, &other);
+        // 系统时间回拨，不能覆盖较新的套餐，也不能因写入被拒而连续发起请求。
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE accounts SET plan_at=?1 WHERE id=?2",
+            rusqlite::params![now() + 3600, id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE subscriptions SET plan_at=?1 WHERE account_id=?2",
+            rusqlite::params![now() + 2 - 3600, other],
+        )
+        .unwrap();
+        let h = Harness::start(app);
+        let (name, gate) = h.next();
+        assert_eq!(name, "clock@example.test");
+        gate.send(Lookup {
+            plan: Some("PLUS"),
+            expiry: Ok(None),
+        })
+        .unwrap();
+        assert_eq!(h.done()["result"]["change"], "skipped");
+        let status = h.activity(&[id.clone(), other.clone()]);
+        assert!(status["recheckAt"][&id].as_u64().unwrap() > now());
+        assert!(status["recheckAt"][&other].is_null());
+        // 另一个账号到点会触发真实选号，不得把冲突账号一起提前选中。
+        let (name, gate) = h.started.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(name, "neighbor@example.test");
+        gate.send(Ok(None)).unwrap();
+        assert_eq!(h.done()["result"]["change"], "account");
+        assert!(h.started.recv_timeout(Duration::from_millis(200)).is_err());
+    });
+}
+
+#[test]
+fn deadline_schedule_edited_after_commit_outlives_the_old_result() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "plan-window@example.test");
+        follow(app, &id);
+        let h = Harness::start(app);
+        let (_, gate) = h.next();
+        let jobs = &app.gpt.subscriptions;
+        // 暂停在事务已提交、写入结果尚未通知查询任务的窗口内。
+        let delay = jobs.rate.lock().unwrap();
+        gate.send(Ok(None)).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let start = Clock::now();
+        loop {
+            let confirmed: u64 = db
+                .query_row(
+                    "SELECT confirmed_at FROM subscriptions WHERE account_id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if confirmed > 0 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        let (reached, resume) = SelectionGate::install(jobs);
+        test_request(
+            app,
+            json!({
+                "action":"setSubscriptionSchedule","id":id,
+                "schedule":{"mode":"custom","minutes":1}
+            }),
+        )
+        .unwrap();
+        reached.recv_timeout(Duration::from_secs(2)).unwrap();
+        resume.send(()).unwrap();
+        assert!(h.started.recv_timeout(Duration::from_millis(180)).is_err());
+        drop(delay);
+        assert_eq!(h.done()["result"]["change"], "account");
+        let (_, gate) = h
+            .started
+            .recv_timeout(Duration::from_millis(1200))
+            .expect("提交后更改的计划没有唤醒");
+        gate.send(Ok(None)).unwrap();
+        assert_eq!(h.done()["result"]["change"], "account");
+        assert!(h.started.try_recv().is_err());
+    });
+}
+
+#[test]
+fn deadline_manual_save_conflict_across_a_due_time_keeps_the_only_plan() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "manual-gap@example.test");
+        follow(app, &id);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let due = now() + 2;
+        db.execute("UPDATE accounts SET plan_at=?1", [due + 900])
+            .unwrap();
+        db.execute("UPDATE subscriptions SET plan_at=?1", [due - 3600])
+            .unwrap();
+
+        let jobs = &app.gpt.subscriptions;
+        let hold = jobs.writer.try_lock().unwrap();
+        let h = Harness::start(app);
+        h.refresh(&id);
+        let (_, gate) = h.next();
+        assert_eq!(h.activity(&[])["manual"]["running"], 1);
+        gate.send(Lookup {
+            plan: Some("PLUS"),
+            expiry: Ok(None),
+        })
+        .unwrap();
+        // 自动计划到点时手动查询已结束，结果尚未提交，不能重复查询。
+        let wait = Duration::from_secs(due + 1)
+            .saturating_sub(SystemTime::now().duration_since(UNIX_EPOCH).unwrap());
+        assert!(h.started.recv_timeout(wait).is_err());
+        assert_eq!(h.activity(&[])["saving"], 1);
+        drop(hold);
+        assert_eq!(h.done()["result"]["change"], "skipped");
+        let status = h.activity(std::slice::from_ref(&id));
+        assert!(status["recheckAt"][&id].as_u64().unwrap() > now());
+        assert_eq!(
+            subscriptions::scan(&path, now(), vec![], 2).unwrap().ids,
+            [id]
+        );
+    });
+}
+
+fn dispatch_without_lookup(app: &Arc<AppRuntimeState>) -> Value {
+    let (started, network) = mpsc::channel();
+    let (completed, events) = mpsc::channel();
+    let local = tokio::task::LocalSet::new();
+    tauri::async_runtime::block_on(local.run_until(async {
+        dispatch(app, &Probe { started, completed }, Lane::Automatic);
+    }));
+    tauri::async_runtime::block_on(local);
+    assert!(network.try_recv().is_err());
+    events.recv_timeout(Duration::from_secs(1)).unwrap()
+}
+
+#[test]
+fn deadline_clock_rewind_between_selection_and_preparation_keeps_future_wake() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "rewind@example.test");
+        follow(app, &id);
+        let due = now() + 600;
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE subscriptions SET plan_at=?1", [due - 3600])
+            .unwrap();
+        let jobs = &app.gpt.subscriptions;
+        jobs.configure(app).unwrap();
+        // 只模拟领取时的时间靠前，任务准备和重新选号都使用当前系统时间。
+        assert_eq!(jobs.queue().automatic_step(due, 2), AutomaticStep::Scan);
+        let batch = subscriptions::scan(&path, due, vec![], 2).unwrap();
+        assert_eq!(batch.ids, [id.clone()]);
+        assert_eq!(batch.next_at, None);
+        jobs.queue().admit(id, due).unwrap();
+        let event = dispatch_without_lookup(app);
+        assert_eq!(event["result"]["change"], "skipped");
+        assert_eq!(jobs.queue().automatic_step(now(), 2), AutomaticStep::Scan);
+        let next = jobs.fill(app).unwrap();
+        let mut queue = jobs.queue();
+        queue.advance_scan(next);
+        assert_eq!(
+            queue.automatic_step(due - 1, 2),
+            AutomaticStep::Wait(Some(due))
+        );
+        assert_eq!(queue.automatic_step(due, 2), AutomaticStep::Scan);
+    });
+}
+
+#[test]
+fn deadline_locked_reader_rearms_a_claim_even_without_other_tasks() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let id = login_fixture(&path, "reader@example.test");
+        follow(app, &id);
+        let jobs = &app.gpt.subscriptions;
+        jobs.configure(app).unwrap();
+        assert_eq!(
+            jobs.queue().automatic_step(now(), selection_window()),
+            AutomaticStep::Scan
+        );
+        let next = jobs.fill(app).unwrap();
+        jobs.queue().advance_scan(next);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let event = dispatch_without_lookup(app);
+        db.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(event["id"], id);
+        let t = now();
+        let ready = subscriptions::scan(&path, t, vec![], 2).unwrap().ids.len();
+        let step = jobs.queue().automatic_step(t + 2, selection_window());
+
+        assert_eq!(event["issue"], "storage");
+        assert_eq!(ready, 1);
+        assert_eq!(step, AutomaticStep::Scan, "独立的读库错误不能丢失下次唤醒");
+    });
 }
 
 #[test]
@@ -81,10 +443,7 @@ fn dispatch_manual_does_not_wait_for_automatic_selection() {
         let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
         let id = login_fixture(&path, "manual-select@example.test");
         save(app, 1, 1, 0);
-        let (entered, reached) = mpsc::channel();
-        let (release, resume) = mpsc::channel();
-        *app.gpt.subscriptions.pause_selection.lock().unwrap() =
-            Some(SelectionGate { entered, resume });
+        let (reached, release) = SelectionGate::install(&app.gpt.subscriptions);
         let h = Harness::start(app);
         reached.recv_timeout(Duration::from_secs(3)).unwrap();
         let start = Clock::now();
@@ -239,6 +598,63 @@ fn dispatch_recorded_proxy_block_does_not_require_another_exclusive_lock() {
 }
 
 #[test]
+fn adaptive_sql_groups_ready_accounts_without_waiting_or_losing_slots() {
+    for lane in [Lane::Automatic, Lane::Manual] {
+        for (n, lengths) in [(1, vec![1]), (8, vec![8]), (20, vec![7, 7, 6])] {
+            let mut q = Queue::default();
+            q.limits = Some(subscriptions::Limits {
+                automatic: 20,
+                manual: 20,
+            });
+            let ids: Vec<_> = (0..n).map(|n| n.to_string()).collect();
+            for id in &ids {
+                match lane {
+                    Lane::Automatic => q.admit(id.clone(), 1).unwrap(),
+                    Lane::Manual => q.enqueue(id.clone()).unwrap(),
+                }
+            }
+            let groups = q.take_groups(lane, 24);
+            assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), lengths);
+            assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), ids);
+            assert_eq!(activity(&q)["preparing"], n);
+        }
+    }
+}
+
+#[test]
+fn adaptive_sql_reader_preserves_missing_and_out_of_order_rows_without_holding_a_lock() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        let mut ids: Vec<_> = (0..7)
+            .map(|n| login_fixture(&path, &format!("batch-read-{n}@example.test")))
+            .collect();
+        ids.reverse();
+        ids.insert(2, "missing".to_owned());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.busy_timeout(Duration::ZERO).unwrap();
+        db.execute("UPDATE accounts SET expires_at=1 WHERE id=?1", [&ids[5]])
+            .unwrap();
+        let mut seen = Vec::new();
+        worker::prepare_group(app, &ids, false, |row| {
+            if seen.is_empty() {
+                // 第一条交付时不能仍持有本组的 SQLite 游标或读锁。
+                db.execute("UPDATE accounts SET note='updated' WHERE id=?1", [&ids[7]])
+                    .unwrap();
+            }
+            seen.push(row.map(|item| item.unwrap().email().to_owned()));
+            true
+        })
+        .unwrap();
+        assert_eq!(seen.len(), ids.len());
+        assert_eq!(seen[2], Err(subscriptions::MISSING.into()));
+        assert_eq!(seen[5], Err(subscriptions::NO_AUTH.into()));
+        for (i, n) in [(0, 6), (1, 5), (3, 4), (4, 3), (6, 1), (7, 0)] {
+            assert_eq!(seen[i], Ok(format!("batch-read-{n}@example.test")));
+        }
+    });
+}
+
+#[test]
 fn dispatch_groups_use_free_readers_without_a_fixed_account_cap() {
     let mut q = Queue::default();
     q.limits = Some(subscriptions::Limits {
@@ -350,11 +766,13 @@ fn dispatch_foreground_start_after_selection_keeps_the_due_ticket() {
         let (started, network) = mpsc::channel();
         let (completed, events) = mpsc::channel();
         let local = tokio::task::LocalSet::new();
+        let epoch = jobs.queue().schedule_epoch;
         tauri::async_runtime::block_on(local.run_until(worker::run_group(
             app.clone(),
             Probe { started, completed },
             group,
             Lane::Automatic,
+            epoch,
         )));
         tauri::async_runtime::block_on(local);
         assert_eq!(

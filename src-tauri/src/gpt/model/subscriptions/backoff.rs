@@ -75,6 +75,24 @@ impl Backoff {
             .any(|&key| key > 0 && self.lower_bound(key, at, (key as u64).saturating_mul(60)) > 0)
     }
 
+    // 窗口内已到期的记录无法从未来队首看到，窗口结束时必须重新核对。
+    pub fn next_retry(&self, at: u64, config: &Config) -> Option<u64> {
+        self.0
+            .iter()
+            .filter_map(|(&key, window)| {
+                let minutes = if key < 0 {
+                    config.interval(-1, key.unsigned_abs() as u16)?
+                } else {
+                    key as u64
+                };
+                window
+                    .failed_at
+                    .checked_add(minutes.checked_mul(60)?)
+                    .filter(|&t| t > at)
+            })
+            .min()
+    }
+
     pub fn exceptions(&self, at: u64, minutes: u64) -> impl Iterator<Item = &str> {
         self.0
             .iter()

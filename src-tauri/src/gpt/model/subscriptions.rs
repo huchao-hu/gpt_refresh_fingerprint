@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, path::Path};
 mod backoff;
 #[path = "subscriptions/counts.rs"]
 mod counts;
+pub(in crate::gpt) use super::DATABASE_BUSY;
 pub(in crate::gpt) use counts::CountsCache;
 #[path = "subscriptions/entry.rs"]
 mod entry;
@@ -29,11 +30,13 @@ mod schedule;
 #[path = "subscriptions/settings.rs"]
 mod settings;
 #[cfg(test)]
-use refresh::{finish, prepare, read_job};
-pub(in crate::gpt) use refresh::{finish_batch, Change, Job, JobReader};
+pub(in crate::gpt) use refresh::finish_batch;
 #[cfg(test)]
-use schedule::due;
-pub(in crate::gpt) use schedule::select;
+use refresh::{finish, prepare, read_job};
+pub(in crate::gpt) use refresh::{with_writer, Change, Job, JobReader};
+pub(in crate::gpt) use schedule::scan;
+#[cfg(test)]
+use schedule::{due, select};
 use settings::Config;
 pub(in crate::gpt) use settings::{limits, save_settings, Limits, Settings};
 
@@ -75,6 +78,10 @@ pub(in crate::gpt) const BLOCKED: &str = "无法读取订阅代理，请在 GPT 
 pub(in crate::gpt) const MISSING: &str = NOT_FOUND;
 pub(in crate::gpt) const NO_AUTH: &str = "当前授权不可用，请先登录 GPT 或检查 Token";
 pub(in crate::gpt) const ROW_LIMIT: usize = super::page::PAGE_SIZE;
+// 一组仅暂存少量加密资料，调度器据此分配读连接。
+pub(in crate::gpt) const READ_GROUP: usize = 8;
+// 只取已经就绪的结果，单条批量 SQL 最多绑定 64 × 15 个参数。
+pub(in crate::gpt) const WRITE_GROUP: usize = 64;
 const DAMAGED: &str = "此账号订阅记录异常，订阅刷新已暂停";
 const INCOMPLETE: &str = "订阅数据结构不完整，请备份当前账号库后从完整备份恢复";
 
@@ -394,3 +401,7 @@ mod incremental;
 #[cfg(test)]
 #[path = "subscriptions/plan_tests.rs"]
 mod plan_tests;
+
+#[cfg(test)]
+#[path = "subscriptions/batch_tests.rs"]
+mod batch_tests;

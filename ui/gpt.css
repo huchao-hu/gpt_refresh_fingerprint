@@ -330,6 +330,7 @@
 .gp-entry small, .gp-dialog p { color: var(--text-secondary); font-size: 12px; }
 .gp-entry em { font-style: normal; }
 .gp-slot > svg { color: var(--text-secondary); }
+#panel-gpt input[data-secret]::-ms-reveal { display: none; }
 #panel-gpt .gp-form .gp-slot.gp-auto { background: var(--ct-nav-active); color: var(--gp-blue); font-size: 12px; border-style: dashed; }
 #panel-gpt .gp-form .gp-slot:has(.ok) { background: var(--success-soft); color: var(--success-text); border-color: var(--success-border); }
 #gp-link { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -1,7 +1,11 @@
 //! 两个独立的 FIFO 共用账号索引。队列只持有编号和调度状态，到实际执行时才读取会话。
+pub(super) use super::subscriptions::READ_GROUP;
 use super::{spill::Spill, subscriptions::Limits, R};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Duration,
+};
 
 #[cfg(test)]
 #[path = "queue_tests.rs"]
@@ -12,6 +16,12 @@ mod tests;
 pub(super) enum Lane {
     Automatic,
     Manual,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AutomaticStep {
+    Scan,
+    Wait(Option<u64>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -45,7 +55,6 @@ struct Pool {
 
 // 单组待写入结果的软水位，只在存储持续落后时暂停新增准备，已发出的查询继续完成。
 const WRITE_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-pub(super) const READ_GROUP: usize = 8;
 const MANUAL_WINDOW: usize = 128;
 
 impl Pool {
@@ -72,6 +81,12 @@ pub(super) struct Queue {
     spill_revision: u64,
     spill_error: bool,
     pub limits: Option<Limits>,
+    // 合并一个批次内各结果的最早唤醒时间，不为每个账号保留定时器。
+    next_scan: Option<u64>,
+    // 仅保留尚在恢复期的异常编号。其他账号先到点时也不能提前重领它们。
+    rechecks: HashMap<String, u64>,
+    // 只在需要重新核对计划时递增，普通任务进度不会使在途账号反复重查。
+    pub(super) schedule_epoch: u64,
     revision: u64,
 }
 
@@ -114,6 +129,10 @@ impl From<&Pool> for WriteState {
 pub(super) struct Activity<'a> {
     revision: u64,
     automatic: Count,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) automatic_wait: Option<&'static str>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    recheck_at: HashMap<&'a str, u64>,
     manual: Count,
     preparing: usize,
     saving: usize,
@@ -139,6 +158,34 @@ impl From<&Pool> for Count {
 }
 
 impl Queue {
+    pub fn rescan(&mut self) {
+        self.schedule_epoch = self.schedule_epoch.wrapping_add(1);
+        self.next_scan = Some(0);
+    }
+
+    pub fn advance_scan(&mut self, next: Option<u64>) -> bool {
+        if next.is_some_and(|t| self.next_scan.is_none_or(|current| t < current)) {
+            self.next_scan = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn automatic_step(&mut self, at: u64, batch: usize) -> AutomaticStep {
+        match self.next_scan {
+            Some(t) if t <= at => {
+                if self.demand(batch) == 0 {
+                    // 保留到点标记，只等空位或配置变化，避免零延迟循环。
+                    return AutomaticStep::Wait(None);
+                }
+                // 读库期间允许更早的提交时间进入，返回后只取两者的最小值。
+                self.next_scan = None;
+                AutomaticStep::Scan
+            }
+            time => AutomaticStep::Wait(time),
+        }
+    }
+
     fn pool(&mut self, lane: Lane) -> &mut Pool {
         match lane {
             Lane::Automatic => &mut self.automatic,
@@ -171,7 +218,11 @@ impl Queue {
 
     pub fn activity<'a>(&self, ids: &'a [String]) -> R<Activity<'a>> {
         let mut items = HashMap::new();
+        let mut recheck_at = HashMap::new();
         for id in ids {
+            if let Some(&at) = self.rechecks.get(id) {
+                recheck_at.insert(id.as_str(), at);
+            }
             let view = if let Some(t) = self.tickets.get(id) {
                 let position = if t.owner == Lane::Manual && t.phase == Phase::Queued {
                     t.manual_order
@@ -200,7 +251,18 @@ impl Queue {
         manual.queued += self.spill.len();
         Ok(Activity {
             revision: self.revision,
+            recheck_at,
             automatic: (&self.automatic).into(),
+            automatic_wait: if self.automatic.pending_bytes >= WRITE_BUFFER_BYTES {
+                Some("writes")
+            } else if self
+                .limits
+                .is_some_and(|l| self.automatic.running >= l.automatic)
+            {
+                Some("capacity")
+            } else {
+                None
+            },
             manual,
             preparing: self.automatic.preparing + self.manual.preparing,
             saving: self.automatic.saving + self.manual.saving,
@@ -277,6 +339,10 @@ impl Queue {
     }
 
     pub fn admit(&mut self, id: String, at: u64) -> R<()> {
+        // 选号快照建立后，手动与自动合并的任务也可能刚刚失败。
+        if self.rechecks.get(&id).is_some_and(|&until| until > at) {
+            return Ok(());
+        }
         if let Some(ticket) = self.tickets.get_mut(&id) {
             if ticket.phase != Phase::Saving {
                 ticket.automatic_at.get_or_insert(at);
@@ -412,12 +478,41 @@ impl Queue {
             .collect()
     }
 
-    pub fn excluded(&self) -> Vec<String> {
-        self.tickets
+    // 手动保存也会暂时从选号中排除账号。若保存失败，恢复原计划；
+    // 准备阶段还没读到计划时，使用已领取的自动任务时间。
+    pub fn recheck_later(&mut self, id: &str, due: Option<u64>, at: u64, delay: Duration) -> bool {
+        let Some(due) = due.or_else(|| self.tickets.get(id)?.automatic_at) else {
+            return false;
+        };
+        if due > at {
+            return self.advance_scan(Some(due));
+        }
+        let until = at.saturating_add(delay.as_secs());
+        self.rechecks.insert(id.to_owned(), until);
+        self.advance_scan(Some(until))
+    }
+
+    pub fn reset_recheck(&mut self, id: &str) {
+        self.rechecks.remove(id);
+    }
+
+    pub fn excluded(&mut self, at: u64) -> Vec<String> {
+        let mut skip: Vec<_> = self
+            .tickets
             .iter()
             .filter(|(_, t)| t.automatic_at.is_some() || t.phase == Phase::Saving)
             .map(|(id, _)| id.clone())
-            .collect()
+            .collect();
+        if !self.rechecks.is_empty() {
+            self.rechecks.retain(|_, until| *until > at);
+            if self.rechecks.is_empty() {
+                self.rechecks = HashMap::new();
+            } else {
+                self.advance_scan(self.rechecks.values().copied().min());
+                skip.extend(self.rechecks.keys().cloned());
+            }
+        }
+        skip
     }
 
     // 分段领取到期任务，参数再大也不会据此预分配数组或一次启动整库任务。
@@ -441,7 +536,7 @@ impl Queue {
             .min(batch)
     }
 
-    // 小批次分给独立的只读连接。连接只用到资料准备完毕，网络等待不占用读取名额。
+    // 只按已经就绪的编号均分，尾组过小时也不多开连接，不等后续任务。
     pub fn take_groups(&mut self, lane: Lane, readers: usize) -> Vec<Vec<String>> {
         let free = readers.saturating_sub(self.pool(lane).readers);
         if free == 0 {
@@ -451,11 +546,14 @@ impl Queue {
         if ids.is_empty() {
             return Vec::new();
         }
-        let width = ids.len().div_ceil(free);
+        let count = ids.len().div_ceil(READ_GROUP);
+        let width = ids.len() / count;
+        let extra = ids.len() % count;
         let mut iter = ids.into_iter();
-        let mut groups = Vec::with_capacity(iter.len().div_ceil(width));
-        while iter.len() > 0 {
-            groups.push(iter.by_ref().take(width).collect());
+        let mut groups = Vec::with_capacity(count);
+        for i in 0..count {
+            let len = width + usize::from(i < extra);
+            groups.push(iter.by_ref().take(len).collect());
         }
         self.pool(lane).readers += groups.len();
         groups

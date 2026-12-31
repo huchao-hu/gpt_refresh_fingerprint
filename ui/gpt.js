@@ -14,7 +14,8 @@
     error: "", loading: false, conflict: false, locked: false,
     get readOnly() { return this.conflict || this.locked; },
   };
-  let revealVersion = 0, revealed, timer, composing = false;
+  const revealed = new Map();
+  let copyVersion = 0, composing = false;
   const message = err => typeof err === "string" ? err : "操作未完成，请重试";
   const toast = (text, bad = false) => { if (state.active) showToast(text, bad ? "err" : "ok"); };
   const core = {root, $, state, api, find, draw, conceal, message, toast, pageSize, listen: () => tasks.listen(), get dialogs() { return dialogs; }};
@@ -24,17 +25,19 @@
   const {changePage, refresh, search, resetSelection, dismissIssue} = page;
   const {dismiss, editor, showDetails, connection, matchEmail, error, subscriptions} = dialogs;
 
-  function conceal() {
-    revealVersion++;
+  function hideField(field) {
+    const { el, mask, button, timer } = revealed.get(field);
+    revealed.delete(field);
+    if (!el) return; // 正在读取，迟到的结果将被丢弃。
     clearTimeout(timer);
-    if (!revealed) return;
-    const { el, mask, button, label } = revealed;
     el.textContent = mask;
     el.classList.remove("gp-shown");
     button.innerHTML = icon("eye");
-    button.setAttribute("aria-label",label);
-    button.title = label;
-    revealed = null;
+    button.setAttribute("aria-label",button.title = "查看"+fields[field]);
+  }
+  function conceal() {
+    copyVersion++;
+    for (const field of revealed.keys()) hideField(field);
   }
   function maskAll() { conceal(); dialogs.mask(); }
   window.addEventListener("blur", maskAll);
@@ -191,8 +194,8 @@
     const field = button.dataset.act === "email" ? "email" : button.closest("[data-field]")?.dataset.field;
     if (!M.canCopy(a,field,state)) return;
     conceal();
-    const seq = revealVersion, label = field === "email" ? "邮箱" : fields[field];
-    const current = () => seq === revealVersion && state.active && button.isConnected && !document.hidden &&
+    const seq = copyVersion, label = field === "email" ? "邮箱" : fields[field];
+    const current = () => seq === copyVersion && state.active && button.isConnected && !document.hidden &&
       M.canCopy(find(a.id),field,state);
     const card = button.closest(".gp-card");
     resetCopy(button,label);
@@ -220,19 +223,31 @@
   }
   async function revealField(button, a) {
     const entry = button.closest("[data-field]"), field = entry.dataset.field;
-    const same = revealed?.button === button;
-    conceal();
-    if (same || state.privacy || state.readOnly) return;
-    const seq = revealVersion;
-    const text = await api("reveal",{id:a.id,field});
-    if (seq !== revealVersion || !state.active || state.privacy || state.readOnly ||
-        !M.selectable(find(a.id)) || !button.isConnected || document.hidden) return;
+    if (state.privacy || state.readOnly || document.hidden || !Object.hasOwn(fields,field)) return;
+    // 只允许同一账号的两项同时展开。每个字段独立处理异步读取和隐藏倒计时。
+    copyVersion++;
+    for (const [key, item] of revealed) if (item.id !== a.id) hideField(key);
+    if (revealed.has(field)) return hideField(field);
+    const item = {id:a.id, button};
+    revealed.set(field,item);
+    let text;
+    try {
+      text = await api("reveal",{id:a.id,field});
+    } catch (err) {
+      if (revealed.get(field) !== item) return;
+      revealed.delete(field);
+      throw err;
+    }
+    if (revealed.get(field) !== item) return;
+    if (!state.active || state.privacy || state.readOnly || !M.selectable(find(a.id)) ||
+        !button.isConnected || document.hidden) return hideField(field);
     const el = entry.querySelector("code");
-    revealed = { el, mask:el.textContent, button, label:button.title };
+    item.el = el;
+    item.mask = el.textContent;
     el.textContent = text; el.classList.add("gp-shown");
     button.innerHTML = icon("hide");
     button.setAttribute("aria-label",button.title = "隐藏"+fields[field]);
-    timer = setTimeout(conceal,8000);
+    item.timer = setTimeout(() => hideField(field),8000);
   }
   async function click(b) {
     const cmd = b.dataset.act;

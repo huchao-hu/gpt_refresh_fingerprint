@@ -1,8 +1,7 @@
 //! 请求前只解密所选账号的一份会话。请求期间不持有数据库连接、目录锁或写事务。
-use super::super::record;
 use super::*;
 use crate::gpt::{
-    model::{Account, Session, Status},
+    model::Session,
     subscription::{Failure, Lookup},
 };
 use std::sync::LazyLock;
@@ -46,6 +45,10 @@ impl Job {
         self.automatic
     }
 
+    pub fn due_at(&self) -> Option<u64> {
+        self.due
+    }
+
     pub fn filtered_follower(&self) -> bool {
         self.period == -1 && self.interval.is_none()
     }
@@ -72,6 +75,24 @@ impl Job {
     pub fn join_automatic(&mut self, joined_at: u64) {
         self.automatic |= self.due.is_some_and(|due| due <= joined_at);
     }
+
+    // 与提交使用同一秒和计划格。这里只提供唤醒时间，到点仍由调度查询核对资格。
+    pub fn wake_after_commit(&self, result: Lookup, at: u64) -> Option<u64> {
+        if result.expiry == Err(Failure::Authorization) {
+            return None;
+        }
+        if !self.automatic {
+            return self.due;
+        }
+        let seconds = self.interval? * 60;
+        let base = if result.expiry.is_ok() {
+            completed_slot(self.planned, at, seconds)
+        } else {
+            at
+        };
+        let next = base.saturating_add(seconds);
+        (self.account.expires == 0 || next < self.account.expires).then_some(next)
+    }
 }
 
 fn completed_slot(planned: u64, at: u64, seconds: u64) -> u64 {
@@ -89,180 +110,11 @@ pub(in crate::gpt) fn read_job(path: &Path, id: &str, automatic: bool, at: u64) 
     JobReader::snapshot(path)?.read(id, automatic, at)
 }
 
-// 仅在本批次的阻塞读任务中使用。共用配置和 SQL 语句，各账号仍单独核对状态和会话。
-pub(in crate::gpt) struct JobReader {
-    db: Connection,
-    config: Config,
-    installed: bool,
-    writable: bool,
-    proxy: std::cell::OnceCell<R<Option<Zeroizing<String>>>>,
-}
-
-impl JobReader {
-    pub fn snapshot(path: &Path) -> R<Self> {
-        Self::open(path, OpenMode::ReadOnly)
-    }
-
-    pub fn confirm_proxy(path: &Path) -> R<Self> {
-        Self::open(path, OpenMode::UpdateExisting)
-    }
-
-    pub fn needs_confirmation(&self) -> bool {
-        !self.writable && !self.config.blocked && self.proxy.get().is_some_and(Result::is_err)
-    }
-
-    fn open(path: &Path, mode: OpenMode) -> R<Self> {
-        let db = open(path, mode)?.ok_or(NOT_FOUND)?;
-        let installed = installed(&db)?;
-        let config = if installed {
-            Config::load(&db)?
-        } else {
-            Config::default()
-        };
-        Ok(Self {
-            db,
-            config,
-            installed,
-            writable: matches!(mode, OpenMode::UpdateExisting),
-            proxy: Default::default(),
-        })
-    }
-
-    pub fn read(&self, id: &str, automatic: bool, at: u64) -> R<Option<Job>> {
-        let Self { db, config, .. } = self;
-        if automatic && !self.installed {
-            return Ok(None);
-        }
-        // 一个主键查询取得同一快照中的计划和账号。首次手动查询时订阅表可能还没创建。
-        const ACCOUNT: &str = "a.state,a.expires_at,a.email,a.note,a.method,a.sms,a.payment,
-            a.login_error,a.token_error,a.trial_error,a.plan,a.plan_at AS account_plan_at,
-            a.plan_source,a.plan_error,a.official_reason,a.revision AS account_revision,a.session";
-        static SQL: LazyLock<[String; 2]> = LazyLock::new(|| {
-            [
-                format!("SELECT {ACCOUNT} FROM accounts a WHERE a.id=?1"),
-                format!(
-                    "SELECT {},{ACCOUNT} FROM accounts a
-                LEFT JOIN subscriptions s ON s.account_id=a.id WHERE a.id=?1",
-                    entry::COLUMNS
-                ),
-            ]
-        });
-        let mut stmt = db
-            .prepare_cached(&SQL[usize::from(self.installed)])
-            .map_err(sql_error)?;
-        let mut rows = stmt.query([id]).map_err(sql_error)?;
-        let Some(row) = rows.next().map_err(sql_error)? else {
-            return if automatic {
-                Ok(None)
-            } else {
-                Err(NOT_FOUND.into())
-            };
-        };
-        let stored = if self.installed {
-            Stored::from_row(row).map_err(|_| DAMAGED)?
-        } else {
-            Stored::Missing
-        };
-        let (revision, period, tier, planned, due, was_invalid) = match stored {
-            Stored::Damaged => return Err(DAMAGED.into()),
-            Stored::Missing => (None, 0, 0, 0, None, false),
-            Stored::Valid(entry) => {
-                let failed = entry.failure == "authorization" || entry.authorized_until <= at;
-                (
-                    Some(entry.revision),
-                    entry.period,
-                    entry.tier,
-                    entry.plan_at,
-                    entry.item(config, id, at).next_at,
-                    failed,
-                )
-            }
-        };
-        if automatic && due.is_none_or(|next| next > at) {
-            return Ok(None);
-        }
-        let expires = row.get::<_, u64>("expires_at").map_err(sql_error)?;
-        if record::status(row).map_err(sql_error)? != Some(Status::Available)
-            || (expires != 0 && expires <= at)
-        {
-            return Err(NO_AUTH.into());
-        }
-        let readable = record::readable_details(row).map_err(sql_error)?;
-        let mut info = Summary {
-            id: id.to_owned(),
-            email: row.get("email").map_err(sql_error)?,
-            ..Default::default()
-        };
-        if readable {
-            info.plan = row.get("plan").map_err(sql_error)?;
-            info.plan_at = row.get("account_plan_at").map_err(sql_error)?;
-            info.plan_source = row.get("plan_source").map_err(sql_error)?;
-        }
-        let had_plan_error = row
-            .get_ref("plan_error")
-            .map_err(sql_error)?
-            .as_str()
-            .is_ok_and(|error| !error.is_empty());
-        let account = Account {
-            info,
-            revision: row.get("account_revision").map_err(sql_error)?,
-            session: row.get("session").map_err(sql_error)?,
-            ..Default::default()
-        };
-        drop(rows);
-        drop(stmt);
-        let proxy = self
-            .proxy
-            .get_or_init(|| {
-                config.open_proxy().inspect_err(|_| {
-                    if self.writable && !config.blocked {
-                        let _ = config.block_proxy(db);
-                    }
-                })
-            })
-            .clone()?;
-        let session = if readable {
-            account
-                .session()
-                .ok()
-                .flatten()
-                .filter(|session| {
-                    !session.workspace.is_empty()
-                        && !session.access.is_empty()
-                        && (session.expires == 0 || session.expires > at)
-                })
-                .map(Box::new)
-        } else {
-            None
-        };
-        let before = AccountSnapshot {
-            id: account.info.id,
-            email: account.info.email,
-            revision: account.revision,
-            session: account.session,
-            expires,
-            plan: account.info.plan,
-            plan_at: account.info.plan_at,
-            plan_source: account.info.plan_source,
-            had_plan_error,
-        };
-        Ok(Some(Job {
-            account: before,
-            session,
-            proxy,
-            proxy_revision: config.proxy_revision,
-            period,
-            tier,
-            planned,
-            interval: config.interval(period, tier),
-            due,
-            automatic,
-            revision,
-            was_invalid,
-            observed_at: None,
-        }))
-    }
-}
+#[path = "batch.rs"]
+mod batch;
+#[path = "reader.rs"]
+mod reader;
+pub(in crate::gpt) use reader::JobReader;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -294,7 +146,7 @@ pub(super) fn finish(
     .unwrap()
 }
 
-// 同时就绪的结果共用连接、配置和事务。每行独立核对，事务提交前不向调度器报告成功。
+#[cfg(test)]
 pub(in crate::gpt) fn finish_batch(
     path: &Path,
     rows: &[(&Job, Lookup)],
@@ -303,67 +155,88 @@ pub(in crate::gpt) fn finish_batch(
     cache: &CountsCache,
     check: impl Fn(&str) -> R<()>,
 ) -> R<Vec<R<Change>>> {
+    with_writer(path, rows.len(), |writer| {
+        writer.finish(rows, at, excluded, cache, check)
+    })
+}
+
+pub(in crate::gpt) struct SubscriptionWriter<'db> {
+    txn: rusqlite::Transaction<'db>,
+    config: Config,
+    meter: Option<crate::gpt::metrics::BatchMeter>,
+}
+
+// 只在数据库和本轮配置都就绪后确定最终写入集合。事务内不等待网络或新任务。
+pub(in crate::gpt) fn with_writer<T>(
+    path: &Path,
+    initial_rows: usize,
+    write: impl FnOnce(SubscriptionWriter<'_>) -> R<T>,
+) -> R<T> {
+    let meter = crate::gpt::metrics::subscription_batch(Stage::SubscriptionCommit, initial_rows);
     let mut db = open(path, OpenMode::UpdateExisting)?.ok_or(NOT_FOUND)?;
-    let mut txn = db
+    let txn = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     init(&txn)?;
     let config = Config::load(&txn)?;
-    let mut results = Vec::with_capacity(rows.len());
-    for &(job, result) in rows {
-        if let Err(error) = check(&job.account.id) {
-            results.push(Err(error));
-            continue;
+    write(SubscriptionWriter { txn, config, meter })
+}
+
+impl SubscriptionWriter<'_> {
+    // 所有结果共用同一份配置和提交时间。提交成功后才发布套餐统计和完成事件。
+    pub fn finish(
+        self,
+        rows: &[(&Job, Lookup)],
+        at: u64,
+        excluded: &[String],
+        cache: &CountsCache,
+        check: impl Fn(&str) -> R<()>,
+    ) -> R<Vec<R<Change>>> {
+        let Self {
+            mut txn,
+            config,
+            mut meter,
+        } = self;
+        if let Some(meter) = meter.as_mut() {
+            meter.set_rows(rows.len());
         }
-        if rows.len() == 1 {
-            results.push(Ok(apply(&txn, &config, job, result, at)?));
-            continue;
-        }
-        // 若单行触发约束错误，撤销该行的初始化和修改，其他有效结果仍可提交。
-        let item = txn.savepoint().map_err(sql_error)?;
-        let saved = apply(&item, &config, job, result, at);
-        if saved.is_ok() {
-            item.commit().map_err(sql_error)?;
+        let results = batch::save(&mut txn, &config, rows, at, check)?;
+        let outage = results.contains(&Ok(Change::Page));
+        // 明细请求的代理故障也可能带有已确认的新套餐。只对确实提交的账号计算分组变化。
+        let counts = if outage || results.contains(&Ok(Change::Plan)) {
+            let saved = rows
+                .iter()
+                .zip(&results)
+                .filter(|((job, _), status)| status.is_ok() && job.period != 0)
+                .map(|(row, _)| row);
+            if saved.clone().any(|(job, result)| {
+                job.was_invalid || result.expiry == Err(Failure::Authorization)
+            }) {
+                None
+            } else {
+                cache.adjust(
+                    &txn,
+                    &config,
+                    at,
+                    saved.filter_map(|(job, result)| {
+                        let tier = job.result_tier(*result);
+                        (job.tier != tier).then_some((job.period > 0, job.tier, tier))
+                    }),
+                )
+            }
         } else {
-            item.finish().map_err(sql_error)?;
-        }
-        results.push(saved);
-    }
-    let outage = results.contains(&Ok(Change::Page));
-    // 明细请求的代理故障也可能带有已确认的新套餐。只对确实提交的账号计算分组变化。
-    let counts = if outage || results.contains(&Ok(Change::Plan)) {
-        let saved = rows
-            .iter()
-            .zip(&results)
-            .filter(|((job, _), status)| status.is_ok() && job.period != 0)
-            .map(|(row, _)| row);
-        if saved
-            .clone()
-            .any(|(job, result)| job.was_invalid || result.expiry == Err(Failure::Authorization))
-        {
             None
-        } else {
-            cache.adjust(
-                &txn,
-                &config,
-                at,
-                saved.filter_map(|(job, result)| {
-                    let tier = job.result_tier(*result);
-                    (job.tier != tier).then_some((job.period > 0, job.tier, tier))
-                }),
-            )
+        };
+        if outage {
+            backoff::Backoff::record(&txn, config, at, excluded)?;
         }
-    } else {
-        None
-    };
-    if outage {
-        backoff::Backoff::record(&txn, config, at, excluded)?;
+        commit_local(txn)?;
+        crate::gpt::metrics::batch_committed();
+        if let Some(counts) = counts {
+            counts.publish();
+        }
+        Ok(results)
     }
-    commit_local(txn)?;
-    if let Some(counts) = counts {
-        counts.publish();
-    }
-    Ok(results)
 }
 
 // 首次手动查询直接插入完整记录，不能覆盖请求发出期间新建的自动计划。
@@ -444,107 +317,151 @@ static WITH_PLAN: LazyLock<SaveSql> = LazyLock::new(|| SaveSql::new(PlanWrite::U
 static DATE_ONLY: LazyLock<SaveSql> = LazyLock::new(|| SaveSql::new(PlanWrite::Unconfirmed));
 static SAME_CONFIRMATION: LazyLock<SaveSql> = LazyLock::new(|| SaveSql::new(PlanWrite::Unchanged));
 
-// 只有事务提交成功后才对外发布结果。同一事务可复用已准备的语句。
-pub(super) fn apply(
-    db: &Connection,
-    config: &Config,
-    job: &Job,
-    result: Lookup,
+// 单条和批量路径共用同一组计划、会话与套餐校验参数，不复制加密会话。
+struct Write<'a> {
+    job: &'a Job,
     at: u64,
-) -> R<Change> {
-    let before = &job.account;
-    let id = &before.id;
-    let confirmed = job.observed_at.unwrap_or(at);
-    if (before.expires != 0 && before.expires <= at)
-        || (result.plan.is_some() && before.plan_at > confirmed)
-    {
-        return Err(STALE.into());
-    }
-    // 开关及套餐筛选只影响跟随全局的自动任务。更换代理才会作废所有在途请求。
-    if config.blocked || config.proxy_revision != job.proxy_revision {
-        return Err(STALE.into());
-    }
-    let slot = if job.automatic {
-        if config.interval(job.period, job.tier) != job.interval {
-            return Err(STALE.into());
-        }
-        let seconds = job.interval.ok_or(STALE)? * 60;
-        if job.due.is_none_or(|due| at < due) {
-            return Err(STALE.into());
-        }
-        Some(completed_slot(job.planned, at, seconds))
-    } else {
-        None
-    };
-    let tier = job.result_tier(result);
-    let plan_changed = job.period != 0 && tier != job.tier;
-    let write_plan = result.plan.filter(|&plan| {
-        plan != before.plan
-            || confirmed != before.plan_at
-            || (job.revision.is_some() && tier != job.tier)
-            || before.plan_source != "subscription"
-            || before.had_plan_error
-    });
-    // 需要更新套餐时，由下方账号 UPDATE 直接核对会话与套餐快照。
-    // 仅更新日期时，把账号校验并入订阅语句，不单独读取账号。
-    let failure = result.expiry.err().map_or("", Failure::code);
-    let until = result.expiry.ok().flatten();
-    let authorized_until = if before.expires == 0 {
-        253_402_300_799
-    } else {
-        before.expires
-    };
-    let update = job.revision.is_some();
-    let new_tier = if !update && result.plan.is_none() {
-        plan_tier(&before.plan)
-    } else {
-        tier
-    };
-    let values = params![
-        id,
-        at,
-        new_tier,
-        failure,
-        until,
-        slot,
-        job.revision.unwrap_or(authorized_until),
-        before.revision,
-        before.session,
-        before.email,
-        before.expires,
-        before.plan,
-        before.plan_at,
-        before.plan_source
-    ];
-    let sql = match (write_plan, result.plan) {
-        (Some(_), _) => &*WITH_PLAN,
-        (None, None) => &*DATE_ONLY,
-        (None, Some(_)) => &*SAME_CONFIRMATION,
-    };
-    let statement = match (update, slot) {
-        (false, _) => &sql.insert,
-        (true, None) => &sql.manual,
-        (true, Some(_)) => &sql.automatic,
-    };
-    let mut stmt = db.prepare_cached(statement).map_err(sql_error)?;
-    let args = &values[..stmt.parameter_count()];
-    let changed = stmt.execute(args).map_err(sql_error)?;
-    drop(stmt);
-    if changed == 0 {
-        // 同秒、同结果的手动刷新没有任何字段需要改动。仍须区分版本冲突与真正的重复结果。
-        if !update
-            || slot.is_some()
-            || !db
-                .prepare_cached(&sql.unchanged)
-                .map_err(sql_error)?
-                .query_row(args, |row| row.get::<_, bool>(0))
-                .map_err(sql_error)?
+    tier: u16,
+    failure: &'static str,
+    until: Option<u64>,
+    slot: Option<u64>,
+    version: u64,
+    confirmed: u64,
+    has_plan: bool,
+    write_plan: Option<&'static str>,
+    change: Change,
+}
+
+impl<'a> Write<'a> {
+    fn new(config: &Config, job: &'a Job, result: Lookup, at: u64) -> R<Self> {
+        let before = &job.account;
+        let confirmed = job.observed_at.unwrap_or(at);
+        if (before.expires != 0 && before.expires <= at)
+            || (result.plan.is_some() && before.plan_at > confirmed)
         {
             return Err(STALE.into());
         }
+        // 开关及套餐筛选只影响跟随全局的自动任务。更换代理才会作废所有在途请求。
+        if config.blocked || config.proxy_revision != job.proxy_revision {
+            return Err(STALE.into());
+        }
+        let slot = if job.automatic {
+            if config.interval(job.period, job.tier) != job.interval {
+                return Err(STALE.into());
+            }
+            let seconds = job.interval.ok_or(STALE)? * 60;
+            if job.due.is_none_or(|due| at < due) {
+                return Err(STALE.into());
+            }
+            Some(completed_slot(job.planned, at, seconds))
+        } else {
+            None
+        };
+        let tier = job.result_tier(result);
+        let plan_changed = job.period != 0 && tier != job.tier;
+        let write_plan = result.plan.filter(|&plan| {
+            plan != before.plan
+                || confirmed != before.plan_at
+                || (job.revision.is_some() && tier != job.tier)
+                || before.plan_source != "subscription"
+                || before.had_plan_error
+        });
+        let failure = result.expiry.err().map_or("", Failure::code);
+        let until = result.expiry.ok().flatten();
+        // 与 subscriptions.readable 的时间范围保持一致。单行超界不能使整组绑定失败。
+        const LAST_SECOND: u64 = 253_402_300_799;
+        if until.is_some_and(|value| value > LAST_SECOND) {
+            return Err(super::super::INVALID.into());
+        }
+        let authorized_until = if before.expires == 0 {
+            LAST_SECOND
+        } else {
+            before.expires
+        };
+        let update = job.revision.is_some();
+        let new_tier = if !update && result.plan.is_none() {
+            plan_tier(&before.plan)
+        } else {
+            tier
+        };
+
+        let change = if result.expiry == Err(Failure::Proxy) && !config.proxy.is_empty() {
+            Change::Page
+        } else if plan_changed {
+            Change::Plan
+        } else {
+            Change::Account
+        };
+        Ok(Self {
+            job,
+            at,
+            tier: new_tier,
+            failure,
+            until,
+            slot,
+            version: job.revision.unwrap_or(authorized_until),
+            confirmed,
+            has_plan: result.plan.is_some(),
+            write_plan,
+            change,
+        })
     }
-    if let Some(plan) = write_plan {
-        let saved = db
+
+    // 顺序与单行 SQL 的 ?1..14 和批量 SQL 的 input 列一致。
+    fn values(&self) -> [&dyn rusqlite::ToSql; 14] {
+        let b = &self.job.account;
+        [
+            &b.id,
+            &self.at,
+            &self.tier,
+            &self.failure,
+            &self.until,
+            &self.slot,
+            &self.version,
+            &b.revision,
+            &b.session,
+            &b.email,
+            &b.expires,
+            &b.plan,
+            &b.plan_at,
+            &b.plan_source,
+        ]
+    }
+
+    fn one(&self, db: &Connection) -> R<Change> {
+        let before = &self.job.account;
+        let id = &before.id;
+        let update = self.job.revision.is_some();
+        let values = self.values();
+        let sql = match (self.write_plan, self.has_plan) {
+            (Some(_), _) => &*WITH_PLAN,
+            (None, false) => &*DATE_ONLY,
+            (None, true) => &*SAME_CONFIRMATION,
+        };
+        let statement = match (update, self.slot) {
+            (false, _) => &sql.insert,
+            (true, None) => &sql.manual,
+            (true, Some(_)) => &sql.automatic,
+        };
+        let mut stmt = db.prepare_cached(statement).map_err(sql_error)?;
+        let args = &values[..stmt.parameter_count()];
+        let changed = stmt.execute(args).map_err(sql_error)?;
+        drop(stmt);
+        if changed == 0 {
+            // 同秒、同结果的手动刷新没有任何字段需要改动。仍须区分版本冲突与真正的重复结果。
+            if !update
+                || self.slot.is_some()
+                || !db
+                    .prepare_cached(&sql.unchanged)
+                    .map_err(sql_error)?
+                    .query_row(args, |row| row.get::<_, bool>(0))
+                    .map_err(sql_error)?
+            {
+                return Err(STALE.into());
+            }
+        }
+        if let Some(plan) = self.write_plan {
+            let saved = db
             .prepare_cached(
                 "UPDATE accounts SET plan=?1,plan_at=?2,plan_source='subscription',plan_error=''
              WHERE id=?3 AND revision=?4 AND session=?5 AND email=?6 AND state='available'
@@ -553,7 +470,7 @@ pub(super) fn apply(
             .map_err(sql_error)?
             .execute(params![
                 plan,
-                confirmed,
+                self.confirmed,
                 id,
                 before.revision,
                 before.session,
@@ -564,17 +481,21 @@ pub(super) fn apply(
                 before.plan_source
             ])
             .map_err(sql_error)?;
-        if saved != 1 {
-            return Err(STALE.into());
+            if saved != 1 {
+                return Err(STALE.into());
+            }
         }
+
+        Ok(self.change)
     }
-    // 已在事务开头校验代理版本，无需让等待写入的任务保留解密后的代理地址。
-    let outage = result.expiry == Err(Failure::Proxy) && !config.proxy.is_empty();
-    Ok(if outage {
-        Change::Page
-    } else if plan_changed {
-        Change::Plan
-    } else {
-        Change::Account
-    })
+}
+
+pub(super) fn apply(
+    db: &Connection,
+    config: &Config,
+    job: &Job,
+    result: Lookup,
+    at: u64,
+) -> R<Change> {
+    Write::new(config, job, result, at)?.one(db)
 }

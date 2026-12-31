@@ -5,14 +5,14 @@ use crate::gpt::{
     model::subscriptions::{self, Change, Job},
     now, AppRuntimeState, R,
 };
-use queue::{Lane, Queue};
+use queue::{AutomaticStep, Lane, Queue};
 use serde_json::{json, Value};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter};
 use tokio::{sync::Notify, time::Instant};
@@ -23,7 +23,7 @@ mod spill;
 mod worker;
 mod writer;
 
-const IDLE: Duration = Duration::from_secs(30);
+const RECOVERY: Duration = Duration::from_secs(30);
 const INTERRUPTED: &str = "订阅刷新中断，请重试";
 
 // 根据本机并行度限制每组使用的阻塞读线程。每次按实际空位分组，不按设置值预分配内存。
@@ -47,7 +47,6 @@ pub(in crate::gpt) struct Refreshes {
     pause_selection: Mutex<Option<tests::SelectionGate>>,
     sequence: AtomicU64,
     automatic_changed: Notify,
-    plan_changed: Notify,
     manual_changed: Notify,
     pending_writes: Arc<AtomicUsize>,
     // 测试可挂起唯一的写入任务，验证查询补位和分批提交。
@@ -98,11 +97,12 @@ impl Refreshes {
         Ok(cancelled)
     }
 
-    pub fn activity(&self, ids: &[String]) -> R<Value> {
+    pub fn activity(&self, state: &AppRuntimeState, ids: &[String]) -> R<Value> {
         if ids.len() > subscriptions::ROW_LIMIT || ids.iter().any(|id| id.len() > 128) {
             return Err("仅可读取当前页的刷新状态".into());
         }
-        let snapshot = self.queue().activity(ids)?;
+        let mut snapshot = self.queue().activity(ids)?;
+        snapshot.automatic_wait = self.pause(state).or(snapshot.automatic_wait);
         Ok(json!(snapshot))
     }
 
@@ -201,6 +201,14 @@ impl Refreshes {
         self.notify_both();
     }
 
+    pub fn schedule_changed(&self, id: &str) {
+        let mut queue = self.queue();
+        queue.reset_recheck(id);
+        queue.invalidate();
+        drop(queue);
+        self.notify_both();
+    }
+
     fn configure(&self, state: &AppRuntimeState) -> R<()> {
         state.primary()?;
         if self.storage_paused.load(Ordering::Acquire) {
@@ -215,16 +223,18 @@ impl Refreshes {
                 state.gpt.restrictions.restore(path)?;
             }
             let limits = subscriptions::limits(path)?;
-            self.queue().limits = Some(limits);
+            let mut queue = self.queue();
+            queue.limits = Some(limits);
+            queue.rescan();
             self.manual_changed.notify_one();
             Ok(())
         })
     }
 
     // 在同一份只读快照内完成挑选与入队，换配置后不会再塞回旧编号。
-    fn fill(&self, state: &AppRuntimeState) -> R<bool> {
+    fn fill(&self, state: &AppRuntimeState) -> R<Option<u64>> {
         if self.pause(state).is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         #[cfg(test)]
         if let Some(gate) = self.pause_selection.lock().unwrap().take() {
@@ -234,25 +244,24 @@ impl Refreshes {
         state.storage.with_gpt_snapshot(|path| {
             drop(wait);
             let _select = measure(Stage::SubscriptionSelect);
+            let at = now();
             let (mut skip, slots) = {
-                let queue = self.queue();
+                let mut queue = self.queue();
                 let slots = queue.demand(selection_window());
                 if slots == 0 {
-                    return Ok(true);
+                    return Ok(Some(0));
                 }
-                (queue.excluded(), slots)
+                (queue.excluded(at), slots)
             };
             skip.extend(state.gpt.restrictions.subscription_exclusions());
-            let at = now();
-            let selected = subscriptions::select(path, at, skip, slots)?;
-            let more = selected.len() == slots;
+            let selected = subscriptions::scan(path, at, skip, slots)?;
             let mut queue = self.queue();
             if queue.limits.is_some() {
-                for id in selected {
+                for id in selected.ids {
                     queue.admit(id, at)?;
                 }
             }
-            Ok(more)
+            Ok(selected.next_at)
         })
     }
 }
@@ -291,13 +300,21 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn dispatch(state: &Arc<AppRuntimeState>, driver: &impl Driver, lane: Lane) {
-    let groups = state
-        .gpt
-        .subscriptions
-        .queue()
-        .take_groups(lane, read_parallelism());
+    let (groups, epoch) = {
+        let mut queue = state.gpt.subscriptions.queue();
+        (
+            queue.take_groups(lane, read_parallelism()),
+            queue.schedule_epoch,
+        )
+    };
     for ids in groups {
-        tokio::task::spawn_local(worker::run_group(state.clone(), driver.clone(), ids, lane));
+        tokio::task::spawn_local(worker::run_group(
+            state.clone(),
+            driver.clone(),
+            ids,
+            lane,
+            epoch,
+        ));
     }
 }
 
@@ -338,7 +355,7 @@ async fn drive_manual(state: Arc<AppRuntimeState>, driver: impl Driver) {
                 jobs.queue().set_spill_error(result.is_err());
                 if result.is_err() {
                     // 保留排队记录，临时目录恢复后从原位置继续。
-                    let _ = tokio::time::timeout(IDLE, jobs.manual_changed.notified()).await;
+                    let _ = tokio::time::timeout(RECOVERY, jobs.manual_changed.notified()).await;
                     continue;
                 }
             }
@@ -350,16 +367,29 @@ async fn drive_manual(state: Arc<AppRuntimeState>, driver: impl Driver) {
     }
 }
 
-// 空位变化只补位。前台任务结束或原先被筛掉的账号改了套餐，应立即重查到期时间。
+// 普通通知只检查空位和队列的下一次计划。前台任务可能更新授权，结束时重新核对。
 async fn automatic_event(state: &AppRuntimeState) -> bool {
     use futures_util::future::{select, Either};
     use std::pin::pin;
     let finished = pin!(state.gpt.tasks.finished());
-    let plan = pin!(state.gpt.subscriptions.plan_changed.notified());
     let changed = pin!(state.gpt.subscriptions.automatic_changed.notified());
+    matches!(select(finished, changed).await, Either::Left(_))
+}
+
+// 数据库保存 Unix 秒，按当前时间的毫秒部分补足到整秒，避免每次多等近 1 秒。
+// 无计划时只等通知。长时间休眠期间只校准时钟，不打开数据库。
+async fn wait_for_plan(state: &AppRuntimeState, next_at: Option<u64>) -> bool {
+    let Some(at) = next_at else {
+        return automatic_event(state).await;
+    };
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let remaining = Duration::from_secs(at).saturating_sub(elapsed);
+    let delay = remaining.min(Duration::from_secs(60));
     matches!(
-        select(select(finished, plan), changed).await,
-        Either::Left(_)
+        tokio::time::timeout(delay, automatic_event(state)).await,
+        Ok(true)
     )
 }
 
@@ -367,19 +397,19 @@ async fn drive_automatic(state: Arc<AppRuntimeState>, driver: impl Driver) {
     let jobs = &state.gpt.subscriptions;
     // 让出启动预加载时间。保存配置、首次指定账号或手动点击均可立即唤醒。
     let _ = tokio::time::timeout(Duration::from_secs(8), automatic_event(&state)).await;
-    let mut poll = Instant::now();
+    jobs.queue().rescan();
     let mut storage_retry = None;
     loop {
         if state.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
         if state.primary().is_err() {
-            let _ = tokio::time::timeout(IDLE, jobs.automatic_changed.notified()).await;
+            let _ = tokio::time::timeout(RECOVERY, jobs.automatic_changed.notified()).await;
             continue;
         }
         // 写入错误才触发保护期。其他任务的完成通知不能提前启动失败账号。
         if jobs.storage_paused.load(Ordering::Acquire) {
-            let deadline = *storage_retry.get_or_insert_with(|| Instant::now() + IDLE);
+            let deadline = *storage_retry.get_or_insert_with(|| Instant::now() + RECOVERY);
             if Instant::now() < deadline {
                 let _ = tokio::time::timeout_at(deadline, jobs.automatic_changed.notified()).await;
                 continue;
@@ -387,39 +417,46 @@ async fn drive_automatic(state: Arc<AppRuntimeState>, driver: impl Driver) {
             storage_retry = None;
         }
         if jobs.queue().limits.is_none() {
-            if blocking(&state, |s| s.gpt.subscriptions.configure(s))
-                .await
-                .is_err()
-            {
+            if let Err(error) = blocking(&state, |s| s.gpt.subscriptions.configure(s)).await {
                 if !jobs.storage_paused.load(Ordering::Acquire) {
-                    let _ = tokio::time::timeout(IDLE, jobs.automatic_changed.notified()).await;
+                    let _ = tokio::time::timeout(
+                        recovery_delay(&error),
+                        jobs.automatic_changed.notified(),
+                    )
+                    .await;
                 }
                 continue;
             }
-            poll = Instant::now();
         }
 
         if jobs.pause(&state).is_some() {
-            let _ = tokio::time::timeout(IDLE, automatic_event(&state)).await;
-            poll = Instant::now();
+            let _ = tokio::time::timeout(RECOVERY, automatic_event(&state)).await;
+            jobs.queue().rescan();
             continue;
         }
         dispatch(&state, &driver, Lane::Automatic);
-        if Instant::now() >= poll {
-            if jobs.queue().demand(selection_window()) > 0 {
-                let more = blocking(&state, |s| s.gpt.subscriptions.fill(s)).await;
-                if !matches!(more, Ok(true)) {
-                    poll = Instant::now() + IDLE;
-                }
-            } else {
-                automatic_event(&state).await;
+        let step = jobs.queue().automatic_step(now(), selection_window());
+        match step {
+            AutomaticStep::Scan => {
+                let next = blocking(&state, |s| s.gpt.subscriptions.fill(s))
+                    .await
+                    .unwrap_or_else(|error| Some(now() + recovery_delay(&error).as_secs()));
+                jobs.queue().advance_scan(next);
             }
-        } else if matches!(
-            tokio::time::timeout_at(poll, automatic_event(&state)).await,
-            Ok(true)
-        ) {
-            poll = Instant::now();
+            AutomaticStep::Wait(next) => {
+                if wait_for_plan(&state, next).await {
+                    jobs.queue().rescan();
+                }
+            }
         }
+    }
+}
+
+fn recovery_delay(error: &str) -> Duration {
+    if error == subscriptions::DATABASE_BUSY {
+        Duration::from_secs(1)
+    } else {
+        RECOVERY
     }
 }
 

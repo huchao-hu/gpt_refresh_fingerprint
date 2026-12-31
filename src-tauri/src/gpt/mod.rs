@@ -457,7 +457,7 @@ fn handle(
         Request::SubscriptionCounts { version } => s.storage.with_gpt_snapshot(|path| {
             s.gpt.subscription_counts.complete(path, &s.gpt.restrictions.subscription_exclusions(), version)
         }),
-        Request::SubscriptionActivity { ids } => s.gpt.subscriptions.activity(&ids),
+        Request::SubscriptionActivity { ids } => s.gpt.subscriptions.activity(s, &ids),
         Request::CancelSubscriptionRefresh { id } => s.gpt.subscriptions.cancel(&id).map(Value::Bool),
         Request::SubscriptionProgress { version } => s.gpt.subscriptions.progress(s, version),
         Request::SaveSubscriptionSettings { settings } => s.storage.with_gpt(|path| {
@@ -473,7 +473,7 @@ fn handle(
                     return Err("请先核对活动会话".into());
                 }
             }
-            model::subscriptions::set_schedule(path, &id, schedule).inspect(|_| s.gpt.subscriptions.wake())
+            model::subscriptions::set_schedule(path, &id, schedule).inspect(|_| s.gpt.subscriptions.schedule_changed(&id))
         }),
         Request::RefreshSubscription { id } => s.gpt.subscriptions.enqueue(s, id),
         Request::RetrySessionCleanup { id, operation } => {

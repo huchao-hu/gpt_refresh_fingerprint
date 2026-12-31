@@ -22,6 +22,7 @@ use record::{record, write};
 pub(in crate::gpt) use task::{PendingTask, SkipReason};
 
 const INVALID: &str = "GPT 账号库格式异常或版本不受支持，请恢复完整资料库";
+pub(in crate::gpt) const DATABASE_BUSY: &str = "账号库正忙，请稍后重试";
 const MISSING: &str = "已创建的 GPT 账号库缺失，请恢复原数据库后重试";
 const WRITE: &str = "无法保存 GPT 账号资料，请检查目录权限和可用空间";
 const NOT_FOUND: &str = "账号不存在，请刷新";
@@ -102,7 +103,7 @@ fn snapshot_key(_: &Connection, _: &[&str]) -> Option<[u8; 32]> {
 
 fn sql_error(error: Error) -> String {
     match error.sqlite_error_code() {
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => "账号库正忙，请稍后重试",
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => DATABASE_BUSY,
         Some(
             ErrorCode::ReadOnly
             | ErrorCode::DiskFull
@@ -166,8 +167,9 @@ fn connect(path: &Path, mode: OpenMode) -> R<Connection> {
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let mut conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(sql_error)?;
+    crate::gpt::metrics::monitor_sql(&mut conn);
     conn.busy_timeout(Duration::from_secs(2))
         .map_err(sql_error)?;
     // 列表按序扫描窄索引，一次只回表取 20 行。缩小这类短连接的缓存，保留写入和核验的原设置。

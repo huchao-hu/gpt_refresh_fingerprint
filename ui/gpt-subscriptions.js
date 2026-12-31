@@ -5,10 +5,11 @@ window.createGptSubscriptions = function (core, modal) {
   const V = window.GptSubscriptionView;
   const {btn,icon,esc} = window.GptView;
   const submitting = new Set(), busy = new Map(), errors = new Map(), completed = new Map();
+  const reconciled = new Map();
   let tail = Promise.resolve(), revision = 0, statusTimer, statusRead, dirty = false;
   state.subscriptionBusy = busy;
   state.subscriptionErrors = errors;
-  let timer, listener, releaseTimer, currentPage;
+  let timer, timerAt, listener, releaseTimer, currentPage;
   const now = () => Math.floor(Date.now()/1000);
 
   function banner() {
@@ -25,7 +26,9 @@ window.createGptSubscriptions = function (core, modal) {
       const key = card.dataset.id;
       if (changed ? !changed.has(key) : id && key !== id) continue;
       const a = find(key), el = card.querySelector(".gs-row");
-      if (!a || !el || (since && !V.changedAt(a,state.subscriptions?.items[key],since,at))) continue;
+      const recheck = state.subscriptionRechecks?.[key];
+      if (!a || !el || (since && !(recheck>since && recheck<=at) &&
+          !V.changedAt(a,state.subscriptions?.items?.[key],since,at))) continue;
       if (plans?.has(key)) {
         const badge = card.querySelector(".gp-meta .plan-badge");
         if (badge && badge.dataset.plan !== a.plan) badge.outerHTML = window.GptView.plan(a);
@@ -42,11 +45,23 @@ window.createGptSubscriptions = function (core, modal) {
     }
   }
   let lastTick;
+  function deadline(id) {
+    const due = state.subscriptions?.items?.[id]?.nextAt;
+    return due && Math.max(due,state.subscriptionRechecks?.[id] || 0);
+  }
+  function dueOnPage(at) {
+    return state.items.some(a => {
+      const due = deadline(a.id);
+      return due > 0 && due <= at && !busy.has(a.id);
+    });
+  }
   function tick() {
     if (!state.active || document.hidden) return;
-    if (busy.size || modal.draft?.type==="settings") inspectSoon();
+    const at = now();
+    if (busy.size || modal.draft?.type==="settings" || dueOnPage(at)) inspectSoon();
     patch(null,{since:lastTick});
-    lastTick = now();
+    lastTick = at;
+    countdown();
   }
   function countdown() {
     const items = state.subscriptions?.items;
@@ -55,12 +70,20 @@ window.createGptSubscriptions = function (core, modal) {
       timer = null;
       return;
     }
-    if (timer) return;
+    // 本页只设一个计时器。到最近一次计划或整分钟再更新文案，不按秒轮询。
+    const time = Date.now();
+    let next = time + 60010 - time%60000;
+    for (const a of state.items) {
+      const due = deadline(a.id) * 1000;
+      if (due > time && due < next) next = due;
+    }
+    if (timer && timerAt === next) return;
+    clearTimeout(timer);
+    timerAt = next;
     timer = setTimeout(() => {
       timer = null;
       tick();
-      countdown();
-    },60010 - Date.now()%60000);
+    },next - time);
     timer.unref?.();
   }
   const updates = window.createGptSubscriptionUpdates(core,(ids,plans) => {
@@ -71,26 +94,68 @@ window.createGptSubscriptions = function (core, modal) {
         (draft?.type==="edit" && plans?.has(draft.id))) core.dialogs.sync();
   });
   const {readList,reload} = updates;
+
+  // 只补读本地摘要。读失败不算完成，读到旧值后也允许在队列有新进展时再核对。
+  function readResult(id, all = false) {
+    const due = state.subscriptions?.items?.[id]?.nextAt;
+    const key = all ? "" : id;
+    if (!due || due > now()) return reload(key,true);
+    const attempt = {due,revision,pending:true};
+    reconciled.set(id,attempt);
+    reload(key,true)?.then(ok => {
+      attempt.pending = false;
+      if (ok === false && reconciled.get(id) === attempt) reconciled.delete(id);
+    });
+  }
+
   // 分页统计可能需要扫描名单。实时排队只读内存快照，合并同一批任务的通知。
-  function accept(snapshot, ids) {
+  function accept(snapshot, ids, partial = false) {
     if (!state.active || state.readOnly || !(snapshot?.revision>=revision)) return;
     revision = snapshot.revision;
     settings.progress.accept(snapshot);
-    const changed = [];
+    const changed = [], at = now(), previous = state.subscriptionRechecks;
+    // 手动入队回执只有一个编号，不能用它覆盖其他卡片的等待原因和核对时间。
+    const waitChanged = !partial && state.subscriptionWait !== snapshot.automaticWait;
+    if (!partial) {
+      state.subscriptionWait = snapshot.automaticWait;
+      state.subscriptionRechecks = snapshot.recheckAt;
+    }
+    let retime = false;
     for (const id of ids) {
       if (!find(id)) continue;
       const item = snapshot.items[id], old = busy.get(id);
+      const retry = state.subscriptionRechecks?.[id], wasRetry = previous?.[id];
+      const due = state.subscriptions?.items?.[id]?.nextAt;
+      const overdue = due > 0 && due <= at;
+      if (retry !== wasRetry) {
+        retime = true;
+        reconciled.delete(id);
+        if (!retry) errors.delete(id);
+      }
       if (!item && submitting.has(id)) continue;
-      if (item?.phase===old?.phase && item?.owner===old?.owner && item?.position===old?.position) continue;
-      if (item) busy.set(id,item);
-      else {
+      // 列表返回到注册监听之间可能错过整次任务，也可能只错过完成通知。
+      if (!item && !(retry > at) && !errors.has(id)) {
+        const last = reconciled.get(id);
+        const stale = overdue && revision > 0 && !state.subscriptionWait &&
+          !last?.pending && (last?.due !== due || last.revision !== revision);
+        if (old || stale) readResult(id);
+      }
+      if (item?.phase===old?.phase && item?.owner===old?.owner && item?.position===old?.position) {
+        if ((waitChanged || retry !== wasRetry) &&
+            (item ? item.phase==="queued" && item.owner==="automatic" : overdue)) changed.push(id);
+        continue;
+      }
+      if (item) {
+        busy.set(id,item);
+        reconciled.delete(id);
+        errors.delete(id);
+      } else {
         busy.delete(id);
-        // 已从队列消失却没有收到完成通知时，只核对本地摘要，不重新发起查询。
-        if (old && !errors.has(id)) reload(id,true);
       }
       changed.push(id);
     }
     if (changed.length) patch(changed);
+    if (retime) countdown();
   }
 
   let fallback=false;
@@ -120,13 +185,13 @@ window.createGptSubscriptions = function (core, modal) {
         statusRead=null;
         // 丢失窗口通知或排队中间没有进度事件时，也能恢复当前页实际位置。
         if (dirty) inspectSoon();
-        else if (busy.size) inspectSoon(2000);
+        else if (busy.size || (state.subscriptionWait && dueOnPage(now()))) inspectSoon(2000);
         dirty=false;
       }
     }
   }
   const issues = {
-    storage:"本次结果未保存，存储恢复后会重新核对。",
+    storage:"本次订阅刷新未完成，存储恢复后会重新核对。",
     missing:"账号已删除，已跳过本次刷新。",
     authorization:"账号已停用或授权不可用，已跳过本次刷新。",
     skipped:"无法完成订阅刷新，请核对授权和设置。"
@@ -140,6 +205,7 @@ window.createGptSubscriptions = function (core, modal) {
     if (running) {
       if (visible && fresh) {
         const old=busy.get(id);
+        reconciled.delete(id);
         busy.set(id,{phase:"querying",owner});
         errors.delete(id);
         patch(id,{starting:!old});
@@ -157,7 +223,7 @@ window.createGptSubscriptions = function (core, modal) {
       } else if (message && manual) core.toast(message,true);
       if (change==="skipped") {
         if (visible) patch(id);
-      } else reload(change==="page" ? "" : id,true);
+      } else readResult(id,change==="page");
     }
     if (busy.size || visible || modal.draft?.type==="settings") inspectSoon();
   }
@@ -184,6 +250,7 @@ window.createGptSubscriptions = function (core, modal) {
     settings.sync();
     if (currentPage !== state.items) {
       currentPage = state.items;
+      reconciled.clear();
       for (const id of completed.keys()) if (!find(id)) completed.delete(id);
       lastTick = now();
       for (const id of errors.keys()) if (!find(id)) errors.delete(id);
@@ -212,6 +279,9 @@ window.createGptSubscriptions = function (core, modal) {
     statusTimer=statusRead=null;
     dirty=false;
     busy.clear();
+    state.subscriptionWait = undefined;
+    state.subscriptionRechecks = undefined;
+    reconciled.clear();
     errors.clear(); completed.clear();
     settings.close();
   }
@@ -229,7 +299,7 @@ window.createGptSubscriptions = function (core, modal) {
         await ready;
         // 窗口监听暂不可用或用户刚切换页面，仍然提交这次点击。状态快照可以恢复显示。
         const receipt=await api("refreshSubscription",{id});
-        accept(receipt,[id]);
+        accept(receipt,[id],true);
       } catch {
         if (state.active && find(id)) {
           busy.delete(id);

@@ -15,6 +15,10 @@
     if (d.slice(0,10) === today.slice(0,10)) return d.slice(11);
     return d.slice(0,4) === today.slice(0,4) ? date(stamp) : d;
   }
+  function plannedTime(stamp, now, full = false) {
+    const text = full ? date(stamp,true) : retry(stamp,now);
+    return text + ":" + pad(stamp % 60);
+  }
   const unconfirmed = item => !!(item?.failure || item?.deferred);
   function display(item, now) {
     const confirmed = validStamp(item?.confirmedAt) && item.confirmedAt <= now;
@@ -36,7 +40,7 @@
     return selectable(a) && a.status === "available" && a.hasSession && a.token?.value === true &&
       (!a.expiresAt || a.expiresAt > now);
   }
-  // 分钟计时器只需要更新文案或授权跨过边界的行，保留其它下拉菜单和焦点。
+  // 到点时只更新文案或授权跨过边界的行，保留其它下拉菜单和焦点。
   function changedAt(a, item, before, now) {
     if (authorized(a,before) !== authorized(a,now)) return true;
     if (validStamp(item?.nextAt) && (item.nextAt > before) !== (item.nextAt > now)) return true;
@@ -56,9 +60,14 @@
       !["authorization","damaged"].includes(state.subscriptions?.items[a.id]?.pause);
   }
   const refreshing = "正在刷新订阅信息";
+  const waitReasons = {
+    capacity:"等待空闲并发", writes:"等待写入完成", foreground:"等待前台任务结束",
+    storage:"等待存储恢复", inactive:"自动刷新已暂停"
+  };
   function showBusy(row) {
     const button = row.querySelector("[data-act=subscription-refresh]");
     row.setAttribute("aria-busy","true");
+    row.setAttribute("data-phase","querying");
     button.disabled = true;
     button.setAttribute("aria-label",button.title = refreshing);
     button.innerHTML = icon("spinner");
@@ -86,8 +95,11 @@
     const task = state.subscriptionBusy?.get(a.id);
     const busy = !!task, queued = task?.phase === "queued";
     const manualQueue = queued && task.owner === "manual";
-    const activity = queued ? (manualQueue ? "手动排队 · 第 "+task.position+" 位" : "自动排队中") :
-      task?.phase==="preparing" ? "正在准备订阅查询" : task?.phase==="saving" ? "正在保存订阅结果" :
+    const recheck = state.subscriptionRechecks?.[a.id];
+    const wait = validStamp(recheck) && recheck > now ? plannedTime(recheck,now)+" 重新核对" :
+      waitReasons[state.subscriptionWait];
+    const activity = queued ? (manualQueue ? "手动排队 · 第 "+task.position+" 位" : wait || "自动排队中") :
+      task?.phase==="preparing" ? "准备刷新" : task?.phase==="saving" ? "正在保存结果" :
       task?.phase==="sending" ? "正在提交手动刷新" : refreshing;
     const auto = schedule.mode !== "off", follow = schedule.mode === "follow";
     const denied = !authorized(a,now) || item?.pause === "authorization";
@@ -101,7 +113,9 @@
     const label = damaged ? "自动已暂停" : !auto ? "已关闭" : paused ? (follow ? "跟随已暂停" : "自定义已暂停") :
       (follow ? "跟随全局 · " + interval(panel.minutes) : "自定义 · " + interval(schedule.minutes));
     const planned = auto && !paused && !busy && validStamp(item?.nextAt);
-    const scheduleTip = planned ? label+" · "+(item.nextAt > now ? "下次计划 "+date(item.nextAt,true) : "已到计划时间，等待调度") : pauseReason || label;
+    const dueText = planned && item.nextAt <= now ? wait || "准备刷新" : "";
+    const scheduleTip = busy ? activity : planned ? label+" · "+(dueText ||
+      "下次刷新 "+plannedTime(item.nextAt,now,true)) : pauseReason || label;
     const confirmed = validStamp(item?.confirmedAt) && item.confirmedAt<=now;
     const tip = validStamp(item?.until) ? "最近确认的到期时间 " + date(item.until,true) :
       confirmed ? "最近确认时间 " + date(item.confirmedAt,true) : "未获得订阅信息";
@@ -109,11 +123,12 @@
     const refreshLabel = queued && refresh ? "立即提交手动刷新" : busy ? activity : damaged ? "订阅记录异常" : denied ? "请先确认账号授权" :
       panel?.proxyBlocked ? "请先重设订阅代理" : "刷新订阅信息";
     const retried = unconfirmed(item) && (item?.retrying || item?.deferred);
+    const warnNext = dueText ? !!wait : retried || paused;
     let next = "";
     if (planned) {
-      if (item.nextAt<=now) next = "已到期，等待调度";
-      else if (retried) next = retry(item.nextAt,now) + (panel.proxySet ? " 使用原代理重试" : " 自动重试");
-      else next = (item.automaticAt || item.attemptedAt ? "下次 " : "首次计划 ") + retry(item.nextAt,now);
+      if (dueText) next = dueText;
+      else if (retried) next = plannedTime(item.nextAt,now) + (panel.proxySet ? " 使用原代理重试" : " 自动重试");
+      else next = "下次刷新 " + plannedTime(item.nextAt,now);
     } else if (auto && !busy) {
       next = pauseReason || (panel?.unavailable ? "订阅信息不可用" : "自动已暂停");
     }
@@ -141,7 +156,7 @@
       </div>
       <div class="gs-meta">
         <span>${icon("time")}${recent}</span>
-        ${next ? `<span class="gs-next${retried || paused ? " gs-warn" : ""}">${esc(next)}</span>` : ""}
+        ${next ? `<span class="gs-next${warnNext ? " gs-warn" : ""}">${esc(next)}</span>` : ""}
       </div>
       ${message ? `<div class="gs-message" role="status">${esc(message)}
         ${manualQueue && !state.readOnly ? btn("subscription-cancel","取消排队","","gp-link",false,'aria-label="取消手动刷新排队"') : ""}</div>` : ""}

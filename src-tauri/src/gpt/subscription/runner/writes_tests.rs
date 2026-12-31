@@ -59,10 +59,107 @@ fn remaining_deduplicates_due_ids_across_hot_and_spilled_requests() {
 }
 
 #[test]
-fn ready_results_flush_a_partial_tail_after_a_full_batch() {
+fn deadline_locked_writer_reuses_the_existing_result() {
     with_sandbox_runtime(|app| {
         let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
-        let count = 67;
+        let id = login_fixture(&path, "lock@example.test");
+        follow(app, &id);
+        let h = Harness::start(app);
+        let (_, gate) = h.next();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let revision = || {
+            db.query_row(
+                "SELECT revision FROM subscriptions WHERE account_id=?1",
+                [&id],
+                |r| r.get::<_, u64>(0),
+            )
+            .unwrap()
+        };
+        let before = revision();
+        // 锁住写入超过连接的 2 秒忙等待。账号应当一直处于保存阶段，解锁后提交原结果。
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        gate.send(Ok(None)).unwrap();
+        let premature = h.completed.recv_timeout(Duration::from_millis(2350));
+        let active = h.activity(std::slice::from_ref(&id));
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)),
+            "数据库暂忙时丢弃了查询结果"
+        );
+        assert_eq!(active["items"][&id]["phase"], "saving");
+        assert_eq!(active["automatic"]["running"], 0);
+        assert_eq!(h.done()["result"]["change"], "account");
+        assert_eq!(revision(), before + 1);
+        assert!(h.started.recv_timeout(Duration::from_millis(150)).is_err());
+    });
+}
+
+#[test]
+fn ready_results_arriving_while_opening_the_transaction_join_the_same_commit() {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
+        save(app, 4, 4, 0);
+        let ids: Vec<_> = (0..8)
+            .map(|i| login_fixture(&path, &format!("late-{i}@example.test")))
+            .collect();
+        for id in &ids[..4] {
+            follow(app, id);
+        }
+        let jobs = &app.gpt.subscriptions;
+        let paused = jobs.writer.try_lock().unwrap();
+        let h = Harness::start(app);
+        for id in &ids[4..] {
+            h.refresh(id);
+        }
+        let mut gates: Vec<_> = (0..ids.len()).map(|_| h.next().1).collect();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let before = change_counter(&path);
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let wait_for_queue = |n| {
+            let until = Instant::now() + Duration::from_secs(3);
+            while jobs.outbox.waiting() != n {
+                assert!(Instant::now() < until, "未观察到预期的待写入数量 {n}");
+                std::thread::yield_now();
+            }
+        };
+        // 让首条结果先被取走，再用数据库锁控制其余结果的到达时机。
+        gates.pop().unwrap().send(Ok(None)).unwrap();
+        wait_for_queue(1);
+        drop(paused);
+        wait_for_queue(0);
+        for gate in gates {
+            gate.send(Ok(None)).unwrap();
+        }
+        wait_for_queue(ids.len() - 1);
+        assert!(h.completed.try_recv().is_err());
+        assert_eq!(h.activity(&[])["saving"], ids.len());
+        db.execute_batch("ROLLBACK").unwrap();
+        let mut done = std::collections::HashSet::new();
+        for _ in &ids {
+            let event = h.done();
+            assert_eq!(event["result"]["change"], "account");
+            assert!(done.insert(event["id"].as_str().unwrap().to_owned()));
+        }
+        assert!(ids.iter().all(|id| done.contains(id)));
+        assert!(h.started.try_recv().is_err());
+        assert_eq!(h.activity(&[])["saving"], 0);
+        assert_eq!(change_counter(&path).wrapping_sub(before), 1);
+    });
+}
+
+#[test]
+fn ready_results_share_a_commit_across_two_sql_groups() {
+    verify_ready_commits(67, 1);
+}
+
+#[test]
+fn ready_results_flush_a_partial_tail_after_a_full_batch() {
+    verify_ready_commits(129, 2);
+}
+
+fn verify_ready_commits(count: usize, commits: u32) {
+    with_sandbox_runtime(|app| {
+        let path = app.storage.with_gpt(|p| Ok(p.to_owned())).unwrap();
         save(app, 1, count, 0);
         let ids: Vec<_> = (0..count)
             .map(|i| login_fixture(&path, &format!("tail-{i}@example.test")))
@@ -83,10 +180,16 @@ fn ready_results_flush_a_partial_tail_after_a_full_batch() {
         }
         let before = change_counter(&path);
         drop(writer);
+        let mut done = std::collections::HashSet::new();
         for _ in &ids {
-            assert_eq!(h.done()["result"]["change"], "account");
+            let event = h.done();
+            assert_eq!(event["result"]["change"], "account");
+            assert!(done.insert(event["id"].as_str().unwrap().to_owned()));
         }
-        assert_eq!(change_counter(&path).wrapping_sub(before), 2);
+        assert!(ids.iter().all(|id| done.contains(id)));
+        assert!(h.started.try_recv().is_err());
+        assert_eq!(change_counter(&path).wrapping_sub(before), commits);
+        assert_eq!(jobs.outbox.waiting(), 0);
         assert_eq!(jobs.progress(app, 1).unwrap()["remaining"], 0);
     });
 }
