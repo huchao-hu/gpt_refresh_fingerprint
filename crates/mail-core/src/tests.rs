@@ -11,6 +11,215 @@ mod privacy;
 mod routing;
 
 #[test]
+fn receipt_scope_large_pages_follow_commits_and_release_their_projection() {
+    let (dir, writer, owner, alias) = setup();
+    {
+        let db = writer.db().unwrap();
+        db.execute("INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at,receipt_scope_version)
+            VALUES('many',?1,'RECEIVE','MANUAL','many','SUCCEEDED',1,1,1),
+                  ('later',?1,'RECEIVE','MANUAL','later','SUCCEEDED',2,2,1)", [&owner]).unwrap();
+        db.execute("WITH RECURSIVE seq(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM seq WHERE x<600)
+            INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
+                received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at,receive_job_id)
+            SELECT 'm-'||x,?1,CASE WHEN x<=300 THEN ?2 ELSE ?1 END,'INBOX',1,x,'team','message',
+                x,0,1,0,'UNREADABLE',x,x,'many' FROM seq",params![owner,alias]).unwrap();
+    }
+    let reader = Mailbox::open(dir.path(), false, |_| {}).unwrap();
+    let load = |m: &Arc<Mailbox>, offset| {
+        call(
+            m,
+            json!({"action":"receiptAddresses","jobId":"many",
+        "offset":offset,"limit":1}),
+        )
+    };
+    let cached = |m: &Arc<Mailbox>| {
+        m.db()
+            .unwrap()
+            .prepare("SELECT 1 FROM sqlite_temp_schema WHERE name='batch_addresses'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    };
+    let revision = |m: &Arc<Mailbox>| {
+        m.db()
+            .unwrap()
+            .query_row("PRAGMA temp.schema_version", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    for m in [&writer, &reader] {
+        let first = load(m, 0);
+        assert_eq!(first["available"], 600);
+        assert_eq!(first["items"][0]["aliasId"], alias);
+        assert!(cached(m));
+        let before = revision(m);
+        assert_eq!(load(m, 1)["items"][0]["aliasId"], owner);
+        let filtered = call(
+            m,
+            json!({"action":"receiptAddresses","jobId":"many","query":"@qq.com","includeFirstPage":true}),
+        );
+        assert_eq!(filtered["totalAddresses"], 1);
+        assert_eq!(filtered["firstPage"]["aliasId"], owner);
+        assert_eq!(revision(m), before, "翻页和搜索不应重建临时表");
+    }
+    writer
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_message SET archive_alias_id=?1 WHERE id='m-301'",
+            [&alias],
+        )
+        .unwrap();
+    for m in [&writer, &reader] {
+        assert_eq!(load(m, 0)["items"][0]["count"], 301);
+        assert_eq!(load(m, 1)["items"][0]["count"], 299);
+    }
+    writer
+        .db()
+        .unwrap()
+        .execute_batch(
+            "DELETE FROM mail_message WHERE id='m-5';
+        UPDATE mail_message SET merged_into='m-2' WHERE id='m-1';",
+        )
+        .unwrap();
+    for m in [&writer, &reader] {
+        assert_eq!(load(m, 0)["available"], 598);
+        assert_eq!(load(m, 0)["items"][0]["count"], 299);
+        call(m, json!({"action":"releaseJobDetail","jobId":"later"}));
+        assert!(cached(m));
+        call(m, json!({"action":"releaseJobDetail","jobId":"many"}));
+        assert!(!cached(m));
+    }
+}
+
+#[test]
+fn receipt_scope_pages_both_lists_and_rejects_unfinished_or_unrelated_jobs() {
+    let (_dir, m, account, alias) = setup();
+    let db = m.db().unwrap();
+    db.execute(
+        "INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at,receipt_scope_version)
+         VALUES('batch',?1,'RECEIVE','MANUAL','b','SUCCEEDED',1,1,1),
+               ('busy',?1,'RECEIVE','MANUAL','r','RUNNING',2,2,1),
+               ('other',?1,'CREATE_ALIAS','MANUAL','a','SUCCEEDED',3,3,0)",
+        [&account],
+    ).unwrap();
+    // 同一创建时间的 50 个隐私地址，另外一个地址有 51 封，直收的创建时间最新。
+    db.execute_batch("CREATE TEMP TABLE seq AS WITH RECURSIVE n(i) AS
+        (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<102) SELECT i FROM n;
+        INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at)
+        SELECT printf('alias-%02d',i),'ALIAS',i||'@duck.com',i||'@duck.com',1,1 FROM seq WHERE i<=50;
+        UPDATE mail_address SET created_at=2 WHERE label='收件';
+        UPDATE mail_address SET created_at=3 WHERE kind='ACCOUNT';").unwrap();
+    db.execute(
+        "INSERT INTO mail_alias(id,account_id,service,created_at,updated_at)
+        SELECT id,?,'DUCK',1,1 FROM mail_address WHERE id LIKE 'alias-%'",
+        [&account],
+    )
+    .unwrap();
+    db.execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
+        received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at,receive_job_id)
+        SELECT printf('letter-%03d',i),?1,CASE WHEN i<=51 THEN ?2 WHEN i=102 THEN ?1 ELSE printf('alias-%02d',i-51) END,
+        'INBOX',1,i,CASE WHEN i%2=0 THEN 'OpenAI' ELSE 'team' END,'Receipt',1,i%3,1,0,'UNREADABLE',i,i,'batch' FROM seq",
+        params![account,alias]).unwrap();
+    drop(db);
+    let addresses = |offset, query: &str| {
+        call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":"batch","offset":offset,"limit":200,"query":query}),
+        )
+    };
+    let first = addresses(0, "");
+    assert_eq!(first["available"], 102);
+    assert_eq!(first["totalAddresses"], 52);
+    assert_eq!(first["items"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        first["items"][0],
+        json!({"aliasId":alias,"direct":false,"count":51})
+    );
+    assert_eq!(first["items"][49]["aliasId"], "alias-49");
+    assert!(first.get("firstPage").is_none());
+    let open = |offset, query: &str| {
+        call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":"batch",
+        "offset":offset,"query":query,"includeFirstPage":true}),
+        )
+    };
+    let opened = open(0, "");
+    assert_eq!(opened["firstPage"]["aliasId"], alias);
+    assert_eq!(opened["firstPage"]["total"], 51);
+    assert_eq!(opened["firstPage"]["unread"], 17);
+    assert_eq!(opened["firstPage"]["items"].as_array().unwrap().len(), 50);
+    assert_eq!(open(50, "")["firstPage"]["items"][0]["id"], "letter-101");
+    assert_eq!(open(0, "@qq.com")["firstPage"]["aliasId"], account);
+    assert!(open(0, "nothing").get("firstPage").is_none());
+    assert!(!m
+        .db()
+        .unwrap()
+        .prepare("SELECT 1 FROM sqlite_temp_schema WHERE name='batch_addresses'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    // 某封摘要损坏时仍能查看地址、切换到其他地址，首屏预取不能扩大故障范围。
+    m.db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_message SET subject=x'ff' WHERE id='letter-051'",
+            [],
+        )
+        .unwrap();
+    let broken = open(0, "");
+    assert_eq!(broken["totalAddresses"], 52);
+    assert_eq!(broken["firstPage"]["aliasId"], alias);
+    assert!(broken["firstPage"]["error"].is_string());
+    assert_eq!(open(50, "")["firstPage"]["items"][0]["id"], "letter-101");
+    m.db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_message SET subject='Receipt' WHERE id='letter-051'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        addresses(50, "")["items"],
+        json!([
+            {"aliasId":"alias-50","direct":false,"count":1},
+            {"aliasId":account,"direct":true,"count":1}
+        ])
+    );
+    assert_eq!(addresses(100, "")["totalAddresses"], 52);
+    assert_eq!(
+        addresses(0, " 50@DUCK.COM ")["items"][0]["aliasId"],
+        "alias-50"
+    );
+    assert_eq!(addresses(0, "none")["available"], 102);
+    assert_eq!(addresses(0, "none")["totalAddresses"], 0);
+    let page = |offset| {
+        call(
+            &m,
+            json!({"action":"messages","jobId":"batch","aliasId":alias,"limit":50,"offset":offset}),
+        )
+    };
+    let first = page(0);
+    assert_eq!(first["items"].as_array().unwrap().len(), 50);
+    assert_eq!(first["items"][49]["id"], "letter-002");
+    let second = page(50);
+    assert_eq!(second["items"].as_array().unwrap().len(), 1);
+    assert_eq!(second["items"][0]["id"], "letter-001");
+    let hits = call(
+        &m,
+        json!({"action":"messages","jobId":"batch","aliasId":alias,
+        "query":"receipt","gptOnly":true,"unreadOnly":true}),
+    );
+    assert_eq!(hits["total"], 8);
+    assert_eq!(hits["unread"], 8);
+    for id in ["busy", "other", "missing"] {
+        assert!(m
+            .handle(json!({"action":"receiptAddresses","jobId":id}), &NoFiles)
+            .is_err());
+    }
+}
+
+#[test]
 fn local_delete_is_atomic_scoped_and_preserves_cursor_and_other_mail() {
     let (dir, m, account, alias) = setup();
     let other = call(

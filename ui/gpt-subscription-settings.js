@@ -145,6 +145,7 @@ window.createGptSubscriptionSettings = function (core, modal, updates) {
         {config,independent:config.proxySet,countsVersion:before});
       $("#gs-limit").value = String(config.concurrency);
       $("#gs-manual-limit").value = String(config.manualConcurrency);
+      $("#gs-batch-check-limit").value = String(config.batchCheckConcurrency ?? 3);
       $("#gs-period").value = String(config.minutes);
       progress.edit();
       if (!config.counts || planVersion !== before) loadCounts(ctx);
@@ -180,7 +181,7 @@ window.createGptSubscriptionSettings = function (core, modal, updates) {
   function input(el) {
     if (el.id==="gs-search") return searchSettings();
     if (el.id==="gs-minutes" || el.id==="gs-window") return;
-    if (el.id==="gs-limit" || el.id==="gs-manual-limit") {
+    if (["gs-limit","gs-manual-limit","gs-batch-check-limit"].includes(el.id)) {
       core.dialogs.error("");
       return progress.edit();
     }

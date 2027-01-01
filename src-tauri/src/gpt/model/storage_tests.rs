@@ -23,6 +23,59 @@ fn seed(path: &Path, count: usize) {
     }
 }
 
+#[test]
+fn report_page_rejects_mixed_or_unbounded_queries_and_keeps_missing_slots_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.sqlite3");
+    seed(&path, 3);
+    let original = page(&path, json!({}));
+    let a = &original["accounts"][2]["id"];
+    let b = &original["accounts"][0]["id"];
+    let filtered = page(&path, json!({"reportIds":[a,"missing",b]}));
+    assert_eq!(filtered["matched"], 2);
+    assert_eq!(filtered["total"], 3);
+    assert_eq!(filtered["accounts"][0], original["accounts"][2]);
+    assert_eq!(filtered["accounts"][1], original["accounts"][0]);
+    let too_many: Vec<_> = (0..21).map(|i| i.to_string()).collect();
+    for request in [
+        json!({"reportIds":[]}),
+        json!({"reportIds":[""]}),
+        json!({"reportIds":["x".repeat(129)]}),
+        json!({"reportIds":[a,a]}),
+        json!({"reportIds":too_many}),
+        json!({"reportIds":[a],"query":"other"}),
+        json!({"reportIds":[a],"page":2}),
+        json!({"reportIds":[a],"filter":"pending"}),
+        json!({"reportIds":[a],"locate":b}),
+    ] {
+        let query: PageQuery = serde_json::from_value(request).unwrap();
+        assert!(Database::page(&path, query, false).is_err());
+    }
+}
+
+#[test]
+fn report_page_observes_local_isolation_and_read_only_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.sqlite3");
+    seed(&path, 3);
+    let original = page(&path, json!({}));
+    let good = &original["accounts"][0];
+    let bad = &original["accounts"][2];
+    let store = super::Restrictions::default();
+    store.isolate(bad["id"].as_str().unwrap());
+    let query = serde_json::from_value(json!({
+        "reportIds":[bad["id"],good["id"]], "query":"", "filter":null, "page":1
+    }))
+    .unwrap();
+    let listed = json!(store.page(&path, query, true).unwrap());
+    assert_eq!(listed["readOnly"], true);
+    assert_eq!(listed["matched"], 2);
+    assert_eq!(listed["damaged"], 1);
+    assert_eq!(listed["accounts"][0]["damaged"], true);
+    assert!(listed["accounts"][0].get("id").is_none());
+    assert_eq!(&listed["accounts"][1], good);
+}
+
 #[cfg(windows)]
 #[test]
 fn copy_only_the_selected_saved_value_in_each_status() {

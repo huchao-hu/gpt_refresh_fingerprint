@@ -666,6 +666,358 @@ test("每次进入默认先显示主邮箱，只查本机快照；查看地址�
   }
 });
 
+function receiptFixture(handle = {}, data = {}) {
+  const direct = { ...aliases[0], id: account.id, email: account.email, label: "", direct: true };
+  const empty = { ...aliases[0], id: "empty", email: "empty@example.test" };
+  return fixture({ data: { aliases: [empty, direct, ...aliases], ...data }, handle: {
+    receiptAddresses: () => ({ scope: "exact", available: 6, totalAddresses: 3, items: [
+      { aliasId: "alias-a", count: 3 }, { aliasId: "alias-b", count: 2 }, { aliasId: "owner", count: 1, direct: true },
+    ] }),
+    messages: ({ jobId, aliasId }) => ({
+      total: !jobId ? 43 : aliasId === "alias-a" ? 3 : aliasId === "alias-b" ? 2 : 1,
+      unread: 0, items: [{ ...message, subject: [jobId || "历史", aliasId].join(" / ") }],
+    }),
+    ...handle,
+  } });
+}
+
+async function showReceipt(view, job = {}) {
+  await view.api.open();
+  view.store.jobs.unshift({ id: "receipt", accountId: "owner", kind: "RECEIVE", state: "SUCCEEDED",
+    progress: { checked: 6, added: 6, direct: 1 }, ...job });
+  view.notify("SUCCEEDED", "RECEIVE");
+  await tick();
+  view.calls.length = 0;
+}
+
+test("本次归档只显示本批地址和邮件，默认选中第一项，历史与清除筛选相互独立", async () => {
+  const view = receiptFixture();
+  await showReceipt(view);
+  assert.match(view.body(), /data-mail="archive:receipt"[^>]*>.*查看归档结果/);
+  await view.click("archive:receipt");
+  assert.deepEqual(view.calls.map(c => c.action), ["receiptAddresses", "messages"]);
+  assert.equal(view.calls[0].jobId, "receipt");
+  assert.match(view.body(), /本次收件.*3 个地址.*6 封/s);
+  assert.match(view.body(), /alias-row active.*本次 3 封.*first@example.*本次 2 封.*second@example.*主邮箱直收/s);
+  assert.doesNotMatch(view.body(), /empty@example/);
+  assert.match(view.letters(), /receipt \/ alias-a/);
+  assert.ok(view.el("aliasList").boxes.every(box => !box.checked));
+  await view.click("archiveAll");
+  assert.match(view.letters(), /历史 \/ alias-a/);
+  assert.match(view.el("mailCount").textContent, /共 43 封/);
+  assert.match(view.body(), /只看本次/);
+  await view.click("alias:1");
+  assert.match(view.letters(), /receipt \/ alias-b/);
+  await view.click("alias:2");
+  assert.match(view.letters(), /receipt \/ owner/);
+  assert.ok(!view.calls.some(c => ["detail","receive","waitForMail","jobDetail","unreadCounts"].includes(c.action)));
+  await view.click("clearFilters");
+  assert.doesNotMatch(view.body(), /本次收件|只看本次/);
+  assert.match(view.body(), /empty@example/);
+  assert.equal(view.calls.filter(c => c.action === "messages").at(-1).jobId, undefined);
+  view.api.close();
+});
+
+test("本次归档只有直收时窄窗口直接查看邮件，已中断但保存成功的邮件仍可定位", async () => {
+  const view = receiptFixture({ receiptAddresses: () => ({ scope: "exact", available: 1, totalAddresses: 1,
+    items: [{ aliasId: "owner", count: 1, direct: true }] }) }, { readOnly: true });
+  view.root.clientWidth = 570;
+  await showReceipt(view, { state: "INTERRUPTED", progress: null, added: 1 });
+  assert.match(view.body(), /archive:receipt/);
+  await view.click("archive:receipt");
+  assert.match(view.body(), /地址列表/);
+  assert.match(view.letters(), /receipt \/ owner/);
+  await view.click("aliases");
+  assert.match(view.body(), /主邮箱直收/);
+  assert.doesNotMatch(view.body(), /first@example|data-alias-pick/);
+  view.api.close();
+});
+
+test("本次归档首次打开一次读取两栏，切换地址仍只查询对应的邮件", async () => {
+  const view = receiptFixture({ receiptAddresses: ({includeFirstPage}) => ({
+    scope:"exact", totalAddresses:2, available:3, items:[{aliasId:"alias-a",count:1},{aliasId:"alias-b",count:2}],
+    firstPage: includeFirstPage && {aliasId:"alias-a",total:1,unread:1,items:[{...message,subject:"首屏摘要"}]},
+  }) });
+  await showReceipt(view, {progress:{added:3,checked:3}});
+  await view.click("archive:receipt");
+  assert.deepEqual(view.calls.map(r=>r.action),["receiptAddresses"]);
+  assert.match(view.letters(),/首屏摘要/);
+  assert.equal(view.el("mailCount").textContent,"共 1 封 · 1 封未读");
+  await view.click("alias:1");
+  assert.deepEqual(view.calls.map(r=>r.action),["receiptAddresses","messages"]);
+  assert.match(view.letters(),/receipt \/ alias-b/);
+  view.api.close();
+});
+
+test("本次归档预取失败保留地址，打码时不泄露错误，重试只读取当前地址", async () => {
+  for (const privacy of [false, true]) {
+    const view = receiptFixture({
+      receiptAddresses: () => ({
+        scope: "exact", available: 5, totalAddresses: 2,
+        items: [{ aliasId: "alias-a", count: 3 }, { aliasId: "alias-b", count: 2 }],
+        firstPage: { aliasId: "alias-a", error: "无法读取 first@example.test 的摘要" },
+      }),
+    });
+    await showReceipt(view, { progress: { added: 5, checked: 5 } });
+    if (privacy) view.api.context({ privacy });
+    await view.click("archive:receipt");
+    assert.match(view.body(), /2 个地址 · 5 封/);
+    assert.match(view.letters(), /读取本地邮件失败/);
+    if (privacy) assert.doesNotMatch(view.letters(), /first@example/);
+    else assert.match(view.letters(), /无法读取 first@example/);
+    await view.click("reload");
+    assert.deepEqual(view.calls.map(r => r.action), ["receiptAddresses", "messages"]);
+    assert.equal(view.calls[1].jobId, "receipt");
+    assert.equal(view.calls[1].aliasId, "alias-a");
+    await view.click("alias:1");
+    assert.equal(view.calls.at(-1).aliasId, "alias-b");
+    view.api.close();
+  }
+});
+
+test("本次归档两栏独立翻页，跨页勾选不丢失，地址搜索及邮件过滤始终绑定原任务", async () => {
+  const rows = Array.from({ length: 51 }, (_, i) => ({ ...aliases[0], id: "p" + i, email: "private" + i + "@example.test" }));
+  rows.push(directQQ);
+  const view = receiptFixture({
+    aliasRemovalPreview: removalPreview,
+    receiptAddresses: ({ offset, limit, query }) => {
+      const matches = rows.filter(row => row.email.includes(query));
+      return { scope: "exact", available: 102, totalAddresses: matches.length,
+        items: matches.slice(offset, offset + limit).map(row => ({ aliasId: row.id, count: row.id === "p0" ? 51 : 1 })) };
+    },
+    messages: () => ({ total: 51, unread: 4, items: [message] }),
+  }, { aliases: rows });
+  await showReceipt(view, { progress: { checked: 102, added: 102, direct: 1 } });
+  await view.click("archive:receipt");
+  assert.match(view.body(), /52 个地址/);
+  assert.doesNotMatch(view.body(), /private50@example/);
+  await view.click("nextPage");
+  await view.flushSearch();
+  assert.equal(history(view, "messages").at(-1).offset, 50);
+  view.input("mailQuery", "  邮件  ");
+  view.input("mailGptOnly", true);
+  view.input("mailUnread", true);
+  await view.flushSearch();
+  assert.deepEqual(history(view, "messages").at(-1), {
+    action: "messages", aliasId: "p0", jobId: "receipt", query: "邮件", gptOnly: true, unreadOnly: true, offset: 0, limit: 50,
+  });
+  await view.click("clearQuery");
+  view.pickAlias("p0", true);
+  await view.click("aliasPage:1");
+  assert.equal(history(view, "receiptAddresses").at(-1).offset, 50);
+  assert.match(view.body(), /private50@example.*主邮箱直收/s);
+  assert.equal(history(view, "messages").at(-1).aliasId, "p50");
+  view.pickAlias("p50", true);
+  await view.click("changePickedAliases");
+  assert.deepEqual(history(view, "aliasRemovalPreview").at(-1).items, [ref(rows[0]), ref(rows[50])]);
+  await view.click("close");
+  for (const privacy of [true, false]) {
+    view.api.context({ privacy });
+    await tick();
+    assert.equal(history(view, "messages").at(-1).aliasId, "p50");
+    assert.equal(history(view, "receiptAddresses").at(-1).offset, 50);
+  }
+  view.pickAlias("p50", true);
+  view.input("aliasQuery", "private14");
+  await view.flushSearch();
+  assert.match(view.body(), /本次共 102 封 · 匹配 1 个地址/);
+  assert.deepEqual(pickedAliasIds(view), []);
+  assert.equal(history(view, "messages").at(-1).aliasId, "p14");
+  view.input("aliasQuery", "");
+  await tick();
+  assert.equal(history(view, "messages").at(-1).aliasId, "p0");
+  assert.ok(history(view, "messages").every(r => r.jobId === "receipt"));
+  view.api.close();
+});
+
+test("本次归档查询失败只提供一个重试入口，删空地址后定位下一项，整批删空不混入历史", async () => {
+  let attempts = 0;
+  const items = [{ aliasId: "alias-a", count: 1 }, { aliasId: "owner", count: 1 }];
+  const view = receiptFixture({
+    receiptAddresses: () => {
+      if (!attempts++) throw Error("本机读取失败");
+      return { scope: "exact", available: items.length, totalAddresses: items.length, items };
+    },
+    deleteMessages: ({ aliasId }) => {
+      assert.equal(aliasId, items.shift().aliasId);
+      return { deleted: 1 };
+    },
+  });
+  await showReceipt(view, { progress: { checked: 2, added: 2 } });
+  await view.click("archive:receipt");
+  assert.equal(history(view, "messages").length, 0);
+  assert.equal(view.body().match(/data-mail="archiveRetry"/g)?.length, 1);
+  await view.click("archiveRetry");
+  assert.equal(history(view, "snapshot").length, 0, "重试本批查询不必重读所有主邮箱和隐私地址");
+  assert.match(view.letters(), /receipt \/ alias-a/);
+  await view.click("deleteOne:0");
+  await view.click("confirmMailDelete");
+  assert.match(view.body(), /本次归档 2 封 · 当前可查看 1 封/);
+  assert.match(view.letters(), /receipt \/ owner/);
+  await view.click("deleteOne:0");
+  await view.click("confirmMailDelete");
+  assert.match(view.body(), /本次归档 2 封 · 当前可查看 0 封/);
+  assert.match(view.body(), /本次暂无可查看的邮件/);
+  assert.doesNotMatch(view.body(), /first@example|data-mail="archiveAll"/);
+  assert.ok(history(view, "messages").every(r => r.jobId === "receipt"));
+  view.api.close();
+});
+
+test("本次归档仅在本地地址缺失时重新读取完整快照，后续重试不重复加载快照", async () => {
+  let attempts = 0;
+  const view = receiptFixture({
+    receiptAddresses: () => {
+      if (++attempts === 2) throw Error("模拟读取失败");
+      return { scope: "exact", available: 1, totalAddresses: 1, items: [{ aliasId: "new", count: 1 }] };
+    },
+  });
+  await showReceipt(view, { progress: { added: 1, checked: 1 } });
+  await view.click("archive:receipt");
+  assert.match(view.body(), /地址资料已变化/);
+  assert.equal(history(view, "messages").length, 0);
+  view.store.aliases.unshift({ ...aliases[0], id: "new", email: "new@example.test" });
+  await view.click("archiveRetry");
+  assert.equal(history(view, "snapshot").length, 1);
+  assert.match(view.body(), /模拟读取失败/);
+  await view.click("archiveRetry");
+  assert.equal(history(view, "snapshot").length, 1);
+  assert.match(view.letters(), /receipt \/ new/);
+  assert.ok(history(view, "messages").every(r => r.aliasId === "new" && r.jobId === "receipt"));
+  view.api.close();
+});
+
+test("本次归档离开和关闭时释放大批次统计，迟到的结果也不会留在后台", async () => {
+  for (const action of ["masters", "clearFilters", "close"]) {
+    let resolve;
+    const view = receiptFixture({ receiptAddresses: () => new Promise(done => { resolve = done; }) });
+    await showReceipt(view);
+    const opening = view.click("archive:receipt");
+    await tick();
+    const result = { scope: "exact", available: 600, totalAddresses: 1, cached: true,
+      items: [{ aliasId: "alias-a", count: 600 }] };
+    if (action === "masters") {
+      resolve(result);
+      await opening;
+    }
+    if (action === "close") view.api.close();
+    else await view.click(action);
+    resolve(result);
+    await opening;
+    assert.deepEqual(history(view, "releaseJobDetail"), [{ action: "releaseJobDetail", jobId: "receipt" }], action);
+    if (action !== "close") view.api.close();
+  }
+});
+
+test("本次归档旧任务只展示可核实的统计，没有新增时没有跳转入口", async () => {
+  const view = receiptFixture({ receiptAddresses: () => ({ scope: "legacy" }) });
+  await showReceipt(view, { counts: { "alias-a": 3 }, progress: { checked: 3, added: 3 } });
+  await view.click("archive:receipt");
+  assert.match(view.body(), /历史收件统计.*本次 3 封.*仅保存了归档数量/s);
+  assert.doesNotMatch(view.body(), /second@example|id="aliasQuery"/);
+  assert.equal(history(view, "messages").length, 0);
+  await view.click("archiveAll");
+  assert.match(view.letters(), /历史 \/ alias-a/);
+  await view.click("archiveAll");
+  assert.equal(history(view, "messages").length, 1);
+  view.api.close();
+  const totals = receiptFixture({ receiptAddresses: () => ({ scope: "legacy" }) });
+  await showReceipt(totals);
+  await totals.click("archive:receipt");
+  assert.match(totals.body(), /历史收件统计.*仅保存了归档总数/s);
+  assert.doesNotMatch(totals.body(), /0 个地址|已删除或合并/);
+  assert.equal(history(totals, "messages").length, 0);
+  totals.api.close();
+  const empty = receiptFixture();
+  await showReceipt(empty, { progress: { checked: 0, added: 0 } });
+  assert.doesNotMatch(empty.body(), /archive:receipt/);
+  empty.api.close();
+});
+
+test("本次归档晚到的任务查询不会覆盖已清除的筛选", async () => {
+  let finish;
+  const view = receiptFixture({ receiptAddresses: () => new Promise(resolve => { finish = resolve; }) });
+  await showReceipt(view);
+  const opening = view.click("archive:receipt");
+  await tick();
+  await view.click("clearFilters");
+  finish({ scope: "exact", available: 1, totalAddresses: 1, items: [{ aliasId: "alias-b", count: 1 }] });
+  await opening;
+  assert.doesNotMatch(view.body(), /本次收件|data-mail="archiveAll"/);
+  assert.ok(history(view, "messages").every(r => !r.jobId));
+  view.api.close();
+});
+
+test("本次归档在两个主邮箱间切换，前一个主邮箱迟到的地址页不覆盖后一个", async () => {
+  let finish;
+  const view = masterFixture({ receiptAddresses: ({ jobId }) => jobId === "first-batch"
+    ? new Promise(resolve => { finish = resolve; })
+    : { scope: "exact", available: 1, totalAddresses: 1, items: [{ aliasId: "child", count: 1 }] } });
+  await view.api.open();
+  view.store.jobs = ["owner", "cloud"].map((accountId, i) => ({
+    id: i ? "second-batch" : "first-batch", accountId, kind: "RECEIVE", state: "SUCCEEDED", added: 1,
+  }));
+  view.notify("SUCCEEDED", "RECEIVE");
+  await tick();
+  assert.match(view.body(), /archive:first-batch/);
+  const pending = view.click("archive:first-batch");
+  await tick();
+  await view.click("masters");
+  assert.match(view.body(), /archive:second-batch/);
+  await view.click("archive:second-batch");
+  finish({ scope: "exact", available: 1, totalAddresses: 1, items: [{ aliasId: "alias-a", count: 1 }] });
+  await pending;
+  assert.match(view.body(), /hidden@icloud/);
+  assert.doesNotMatch(view.body(), /first@example/);
+  assert.deepEqual(history(view, "messages").map(r => [r.jobId, r.aliasId]), [["second-batch", "child"]]);
+  view.api.close();
+});
+
+test("本次归档跳过其他主邮箱的历史整理，保留勾选，同批通知合并刷新", async () => {
+  const view = receiptFixture();
+  await showReceipt(view);
+  await view.click("archive:receipt");
+  view.pickAlias("alias-b", true);
+  const notices = async (...ids) => {
+    view.calls.length = 0;
+    for (const accountId of ids)
+      for (const fn of view.listeners) fn({ payload: { kind: "REARCHIVE", accountId } });
+    await view.flushSearch();
+    await tick();
+    return view.calls.map(c => c.action);
+  };
+  assert.deepEqual(await notices("other"), ["snapshot"]);
+  assert.match(view.el("mailAliasSelection").innerHTML, /移除所选 \(1\)/);
+  assert.deepEqual(await notices("other", "owner", "owner"), ["snapshot", "receiptAddresses", "messages"]);
+  assert.equal(view.calls.at(-1).jobId, "receipt");
+  view.api.close();
+});
+
+test("本次归档不受较新的收件任务和迟到的邮件列表干扰，打码时保留批次", async () => {
+  let resolveFirst;
+  const view = receiptFixture({ messages: ({ aliasId }) => aliasId === "alias-a"
+    ? new Promise(resolve => { resolveFirst = resolve; })
+    : { total: 2, items: [{ ...message, subject: "第二地址" }] } });
+  await showReceipt(view);
+  const opening = view.click("archive:receipt");
+  await tick();
+  await view.click("alias:1");
+  resolveFirst({ total: 3, items: [{ ...message, subject: "第一地址" }] });
+  await opening;
+  assert.match(view.letters(), /第二地址/);
+  assert.doesNotMatch(view.letters(), /第一地址/);
+  view.store.jobs = Array.from({ length: 100 }, (_, i) => ({ ...view.store.jobs[0], id: "next-" + i }));
+  view.notify("SUCCEEDED", "RECEIVE");
+  await tick();
+  await view.click("alias:2");
+  assert.equal(history(view, "messages").at(-1).aliasId, "owner");
+  view.api.context({ privacy: true });
+  await tick();
+  assert.match(view.body(), /本次收件/);
+  assert.doesNotMatch(view.body() + view.letters(), /first@example|second@example|第二地址|data-alias-pick/);
+  assert.ok(history(view, "messages").every(r => r.jobId === "receipt"));
+  view.api.close();
+});
+
 test("清除筛选重读本机快照、未读数及首页，选中同一地址也清空两侧查询、勾选和旧收件提示", async () => {
   const view = fixture({ handle: {
     messages: () => ({ total: 73, items: [message] }),
@@ -3048,8 +3400,9 @@ test("提交返回不确定时只按原请求号查询并重读快照，绝不�
   view.api.close();
 });
 
-test("连续转移后中间邮箱的补收刷新当前隐私地址，归档入口显示真实任务明细", async () => {
-  const view = routingFixture();
+test("连续转移后中间邮箱的补收刷新当前隐私地址，归档入口按原任务定位", async () => {
+  const view = routingFixture({ receiptAddresses: () => ({ scope: "exact", available: 1, totalAddresses: 1,
+    items: [{ aliasId: "child", count: 1 }] }) });
   view.store.accounts[2].previousReceiverIds = ["cloud", "owner"];
   await view.api.open();
   await view.click("of:n163");
@@ -3061,7 +3414,10 @@ test("连续转移后中间邮箱的补收刷新当前隐私地址，归档入�
   await tick();
   assert.ok(view.calls.some(c => c.action === "messages" && c.aliasId === "child"));
   await view.click("masters");
-  assert.match(view.body(), /data-mail="job:late"[^>]*>.*查看归档结果/);
+  assert.match(view.body(), /data-mail="archive:late"[^>]*>.*查看归档结果/);
+  await view.click("archive:late");
+  assert.equal(history(view, "messages").at(-1).jobId, "late");
+  assert.equal(history(view, "messages").at(-1).aliasId, "child");
   view.api.close();
 });
 

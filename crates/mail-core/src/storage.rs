@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 pub const NETEASE: &str = "NETEASE163";
 pub const NETEASE_HOST: &str = "imap.163.com";
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     db.busy_timeout(std::time::Duration::from_secs(3))?;
@@ -14,8 +14,8 @@ pub(crate) fn init(db: &mut Connection, read_only: bool) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match version {
         SCHEMA_VERSION => return check_schema(db, version),
-        1..=10 if read_only => return Err("请先在主窗口升级邮箱库".into()),
-        1..=10 => crate::routing::backup(db, version)?,
+        1..SCHEMA_VERSION if read_only => return Err("请先在主窗口升级邮箱库".into()),
+        1..SCHEMA_VERSION => crate::routing::backup(db, version)?,
         0 if !read_only => {}
         0 => return Err("请在主窗口初始化邮箱库".into()),
         _ => return Err("邮箱库版本较新，请升级应用".into()),
@@ -73,18 +73,23 @@ fn migrate(db: &mut Connection, version: i64) -> Result<()> {
     if version < 10 {
         tx.execute_batch(include_str!("migrate_v10.sql"))?;
     }
-    tx.execute_batch(include_str!("migrate_v11.sql"))?;
-    if tx.query_row(
-        "SELECT (SELECT count(*) FROM mail_address_v10)<>(SELECT count(*) FROM mail_address)
-         OR EXISTS(SELECT 1 FROM mail_address_v10 old WHERE NOT EXISTS
-             (SELECT 1 FROM mail_address d WHERE d.id=old.id))",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? {
-        return Err("升级前后邮箱地址不一致，已回滚".into());
+    if version < 11 {
+        tx.execute_batch(include_str!("migrate_v11.sql"))?;
+        if tx.query_row(
+            "SELECT (SELECT count(*) FROM mail_address_v10)<>(SELECT count(*) FROM mail_address)
+             OR EXISTS(SELECT 1 FROM mail_address_v10 old WHERE NOT EXISTS
+                 (SELECT 1 FROM mail_address d WHERE d.id=old.id))",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err("升级前后邮箱地址不一致，已回滚".into());
+        }
+        tx.execute_batch("DROP TABLE mail_address_v10")?;
+        mark_legacy_logins(&tx)?;
     }
-    tx.execute_batch("DROP TABLE mail_address_v10")?;
-    mark_legacy_logins(&tx)?;
+    if version < 12 {
+        tx.execute_batch(include_str!("migrate_v12.sql"))?;
+    }
     check_schema(&tx, SCHEMA_VERSION)?;
     if !valid_relations(&tx, SCHEMA_VERSION)?
         || tx.query_row("PRAGMA integrity_check(mail_address)", [], |r| {
@@ -121,7 +126,7 @@ fn mark_legacy_logins(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 pub(crate) fn check_schema(db: &Connection, version: i64) -> Result<()> {
     let key = match version {
         10 => "email_key",
-        SCHEMA_VERSION => "email_key,account_service",
+        11 | SCHEMA_VERSION => "email_key,account_service",
         _ => return Err("邮箱库版本不兼容，请先在原目录完成邮箱升级".into()),
     };
     if !db.prepare(
@@ -135,8 +140,17 @@ pub(crate) fn check_schema(db: &Connection, version: i64) -> Result<()> {
              OR (tbl_name='mail_account' AND name IN ('account_service_insert','account_identity_update'))))=4)
           AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='current_route')
           AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='address_epoch')
-          AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='mail_route_members')",
-    )?.exists(rusqlite::params![key, version == SCHEMA_VERSION])? {
+          AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='mail_route_members')
+          AND EXISTS(SELECT 1 FROM pragma_table_info('mail_job') WHERE name='receipt_scope_version')=?3
+          AND EXISTS(SELECT 1 FROM pragma_table_info('mail_message') WHERE name='receive_job_id')=?3
+          AND (?3=0 OR (
+            EXISTS(SELECT 1 FROM pragma_foreign_key_list('mail_message')
+                   WHERE [from]='receive_job_id' AND [table]='mail_job' AND [to]='id' AND on_delete='SET NULL')
+            AND EXISTS(SELECT 1 FROM pragma_index_list('mail_message') WHERE name='receipt_messages' AND partial=1)
+            AND (SELECT group_concat(name,',') FROM pragma_index_info('receipt_messages'))
+                IN ('receive_job_id,display_alias_id,received_at,id',
+                    'receive_job_id,display_alias_id,received_at,id,read_at')))",
+    )?.exists(params![key, version >= 11, version >= 12])? {
         return Err("邮箱库结构与版本不一致".into());
     }
     Ok(())
@@ -273,11 +287,49 @@ impl ImapLogins {
         {
             return Ok(Some(owner.email.clone()));
         }
+        Self::address_conflict(db, account, key)
+    }
+
+    fn address_conflict(
+        db: &Connection,
+        account: &str,
+        key: &str,
+    ) -> rusqlite::Result<Option<String>> {
         db.prepare_cached(
             "SELECT coalesce(parent.email,d.email) FROM mail_address d
              LEFT JOIN mail_alias a ON a.id=d.id LEFT JOIN mail_address parent ON parent.id=a.account_id
              WHERE d.email_key=?1 AND d.id<>?2",
         )?.query_row(params![key, account], |row| row.get(0)).optional()
+    }
+
+    /// 单批查询至多涉及一个直收邮箱。命中登录名后才逐个比对其他登录，
+    /// 不为一次搜索构造全库的两个 HashMap。停用、移除和历史地址仍参与判重。
+    pub(crate) fn matches_direct(
+        db: &Connection,
+        account: &str,
+        login: &str,
+        term: &str,
+    ) -> rusqlite::Result<bool> {
+        let Ok(key) = email_key(login) else {
+            return Ok(false);
+        };
+        if !key.contains(term) || Self::address_conflict(db, account, &key)?.is_some() {
+            return Ok(false);
+        }
+        let mut stmt = db.prepare_cached(
+            "SELECT imap_login FROM mail_account WHERE id<>? AND imap_login_state NOT IN ('UNSET','REVIEW')",
+        )?;
+        let mut rows = stmt.query([account])?;
+        while let Some(row) = rows.next()? {
+            let other = row.get_ref(0)?.as_str()?.trim();
+            // key 已通过 email_key 校验，ASCII 常见路径无需再分配小写字符串。
+            if other.eq_ignore_ascii_case(&key)
+                || (!other.is_ascii() && other.to_lowercase() == key)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

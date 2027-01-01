@@ -7,6 +7,7 @@ use zeroize::Zeroizing;
 const VAULT_ID: &str = "subscriptions";
 const VAULT_FIELD: &str = "proxy";
 const BAD_PROXY: &str = "请输入有效的 HTTP 或 HTTPS 代理地址";
+const DEFAULT_CHECK_CONCURRENCY: usize = 3;
 fn valid_limit(n: usize) -> bool {
     n > 0 && n as u64 <= MAX_SAFE_INTEGER
 }
@@ -25,6 +26,7 @@ pub(in crate::gpt) struct Settings {
     minutes: u64,
     concurrency: usize,
     manual_concurrency: usize,
+    batch_check_concurrency: Option<usize>,
     plans: Vec<String>,
     proxy: ProxyInput,
     version: u64,
@@ -86,6 +88,39 @@ pub(in crate::gpt) fn limits(path: &Path) -> R<Limits> {
         automatic: config.concurrency,
         manual: config.manual_concurrency,
     })
+}
+
+fn has_check_concurrency(db: &Connection) -> R<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('subscription_settings')
+         WHERE name='batch_check_concurrency')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(sql_error)
+}
+
+fn read_check_concurrency(db: &Connection) -> R<usize> {
+    if !has_check_concurrency(db)? {
+        return Ok(DEFAULT_CHECK_CONCURRENCY);
+    }
+    let limit = db
+        .query_row(
+            "SELECT batch_check_concurrency FROM subscription_settings WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    valid_limit(limit)
+        .then_some(limit)
+        .ok_or_else(|| "批量检查并发设置无效".into())
+}
+
+pub(in crate::gpt) fn check_concurrency(path: &Path) -> R<usize> {
+    match open(path, OpenMode::ReadOnly)? {
+        Some(db) => read_check_concurrency(&db),
+        None => Ok(DEFAULT_CHECK_CONCURRENCY),
+    }
 }
 
 impl Config {
@@ -164,7 +199,7 @@ impl Config {
         Ok(())
     }
 
-    fn view(&self, counts: Option<Vec<counts::Bucket>>) -> Value {
+    fn view(&self, counts: Option<Vec<counts::Bucket>>, check_concurrency: usize) -> Value {
         let plans: Vec<_> = PLANS
             .iter()
             .enumerate()
@@ -172,6 +207,7 @@ impl Config {
             .collect();
         json!({"enabled":self.enabled,"minutes":self.minutes,"plans":plans,"planOptions":PLANS,"version":self.revision,
                "concurrency":self.concurrency, "manualConcurrency":self.manual_concurrency,
+               "batchCheckConcurrency":check_concurrency,
                "proxySet":!self.proxy.is_empty(),"proxyBlocked":self.blocked,"counts":counts})
     }
 }
@@ -193,7 +229,7 @@ impl CountsCache {
 
     fn load_settings(&self, path: &Path, excluded: &[String], mode: OpenMode) -> R<Option<Value>> {
         let _settings = measure(Stage::SubscriptionSettings);
-        let defaults = || Some(Config::default().view(Some(Vec::new())));
+        let defaults = || Some(Config::default().view(Some(Vec::new()), DEFAULT_CHECK_CONCURRENCY));
         let Some(db) = open(path, mode)? else {
             return Ok(defaults());
         };
@@ -209,7 +245,7 @@ impl CountsCache {
             config = Config::base(&db)?;
         }
         let counts = self.read(&db, excluded, config.revision, true)?;
-        Ok(Some(config.view(counts)))
+        Ok(Some(config.view(counts, read_check_concurrency(&db)?)))
     }
 }
 
@@ -217,7 +253,12 @@ pub(in crate::gpt) fn save_settings(path: &Path, settings: Settings) -> R<Value>
     if !(1..=MAX_SAFE_INTEGER).contains(&settings.minutes) {
         return Err(BAD_INTERVAL.into());
     }
-    if !valid_limit(settings.concurrency) || !valid_limit(settings.manual_concurrency) {
+    if !valid_limit(settings.concurrency)
+        || !valid_limit(settings.manual_concurrency)
+        || settings
+            .batch_check_concurrency
+            .is_some_and(|limit| !valid_limit(limit))
+    {
         return Err("请输入有效的正整数并发数".into());
     }
     let mut mask = 0u16;
@@ -253,6 +294,24 @@ pub(in crate::gpt) fn save_settings(path: &Path, settings: Settings) -> R<Value>
         return Err(BLOCKED.into());
     }
     let proxy = proxy.as_ref().unwrap_or(&current.proxy);
+    let mut check_changed = false;
+    if let Some(limit) = settings.batch_check_concurrency {
+        if read_check_concurrency(&txn)? != limit {
+            if !has_check_concurrency(&txn)? {
+                txn.execute_batch(
+                    "ALTER TABLE subscription_settings ADD COLUMN batch_check_concurrency
+                     INTEGER NOT NULL DEFAULT 3 CHECK(batch_check_concurrency BETWEEN 1 AND 9007199254740991)",
+                )
+                .map_err(sql_error)?;
+            }
+            txn.execute(
+                "UPDATE subscription_settings SET batch_check_concurrency=?1 WHERE singleton=1",
+                [limit],
+            )
+            .map_err(sql_error)?;
+            check_changed = true;
+        }
+    }
     if current.enabled != settings.enabled
         || current.minutes != settings.minutes
         || current.concurrency != settings.concurrency
@@ -260,6 +319,7 @@ pub(in crate::gpt) fn save_settings(path: &Path, settings: Settings) -> R<Value>
         || current.plans != mask
         || proxy != &current.proxy
         || current.blocked
+        || check_changed
     {
         txn.execute(
             "UPDATE subscription_settings SET enabled=?1,minutes=?2,plans=?3,proxy=?4,concurrency=?5,manual_concurrency=?6,

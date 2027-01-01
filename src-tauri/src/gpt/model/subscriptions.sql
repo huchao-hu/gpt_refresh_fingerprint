@@ -5,6 +5,7 @@ CREATE TABLE subscription_settings (
     minutes INTEGER NOT NULL DEFAULT 60 CHECK (minutes BETWEEN 1 AND 9007199254740991),
     concurrency INTEGER NOT NULL DEFAULT 1 CHECK(concurrency BETWEEN 1 AND 9007199254740991),
     manual_concurrency INTEGER NOT NULL DEFAULT 3 CHECK(manual_concurrency BETWEEN 1 AND 9007199254740991),
+    batch_check_concurrency INTEGER NOT NULL DEFAULT 3 CHECK(batch_check_concurrency BETWEEN 1 AND 9007199254740991),
     search_key BLOB NOT NULL DEFAULT (randomblob(16)),
     membership_key BLOB NOT NULL DEFAULT (randomblob(16)),
     plans INTEGER NOT NULL DEFAULT 511 CHECK (plans BETWEEN 0 AND 511),

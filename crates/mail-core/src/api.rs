@@ -137,6 +137,16 @@ enum Command {
     ReleaseJobDetail {
         job_id: String,
     },
+    ReceiptAddresses {
+        job_id: String,
+        #[serde(default)]
+        include_first_page: bool,
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        offset: u32,
+        limit: Option<u32>,
+    },
     SaveAccount(storage::Account),
     AddAccount {
         mode: AddMode,
@@ -180,6 +190,7 @@ enum Command {
     },
     Messages {
         alias_id: String,
+        job_id: Option<String>,
         #[serde(default)]
         query: String,
         #[serde(default)]
@@ -277,6 +288,7 @@ impl Mailbox {
                     | UnreadCounts { .. }
                     | JobDetail { .. }
                     | ReleaseJobDetail { .. }
+                    | ReceiptAddresses { .. }
                     | Messages { .. }
                     | Detail { .. }
                     | SavePart { .. }
@@ -323,6 +335,22 @@ impl Mailbox {
             } => self.read(|db| jobs::detail(db, &job_id, alias_id.as_deref(), offset)),
             // 临时读连接随导入结束释放。主连接上的索引也必须清理。
             ReleaseJobDetail { job_id } => jobs::release_detail(&*self.db()?, &job_id),
+            ReceiptAddresses {
+                job_id,
+                include_first_page,
+                query,
+                offset,
+                limit,
+            } => self.read(|db| {
+                receive::receipt_addresses(
+                    db,
+                    &job_id,
+                    &query,
+                    offset,
+                    limit.unwrap_or(50).clamp(1, 50),
+                    include_first_page,
+                )
+            }),
             SaveAccount(a) => storage::save_account(&mut *self.db()?, a),
             AddAccount {
                 account,
@@ -386,6 +414,7 @@ impl Mailbox {
             ),
             Messages {
                 alias_id,
+                job_id,
                 query,
                 unread_only,
                 gpt_only,
@@ -395,11 +424,11 @@ impl Mailbox {
                 receive::messages(
                     db,
                     &alias_id,
+                    job_id.as_deref(),
                     &query,
                     unread_only,
                     gpt_only,
-                    offset,
-                    limit.unwrap_or(30).clamp(1, 100),
+                    (offset, limit.unwrap_or(30).clamp(1, 100)),
                 )
             }),
             Detail {

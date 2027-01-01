@@ -1,5 +1,6 @@
 //! GPT 独立账号库。授权只属于本应用，不读取 Codex 登录文件，不修改房卡。
 mod activity_sessions;
+mod batch;
 mod chat;
 mod chrome;
 mod fingerprint;
@@ -26,6 +27,7 @@ use std::{
 };
 pub(super) use subscription::start;
 use tauri::{Emitter, State, WebviewWindow};
+use zeroize::Zeroizing;
 
 type R<T> = Result<T, String>;
 const CANCELED: &str = "操作已取消";
@@ -128,6 +130,7 @@ pub(crate) fn check_transfer(path: &Path) -> R<()> {
 #[derive(Default)]
 pub(super) struct Runtime {
     tasks: task_control::Tasks,
+    batch_reports: batch::Reports,
     restrictions: model::Restrictions,
     copy: model::CopySlot,
     activity_sessions: activity_sessions::ActivitySessions,
@@ -232,6 +235,32 @@ enum Request {
         kind: Kind,
         proxy: String,
     },
+    BatchPreview {
+        scope: model::BatchScope,
+        kind: Kind,
+    },
+    RunScope {
+        #[serde(rename = "taskId")]
+        task_id: u64,
+        scope: model::BatchScope,
+        revision: String,
+        kind: Kind,
+        proxy: String,
+    },
+    ScopeFailures {
+        #[serde(rename = "taskId")]
+        task_id: u64,
+        page: usize,
+    },
+    ScopeFailureMember {
+        #[serde(rename = "taskId")]
+        task_id: u64,
+        id: String,
+    },
+    DismissScopeReport {
+        #[serde(rename = "taskId")]
+        task_id: u64,
+    },
     Cancel {
         #[serde(rename = "taskId")]
         task_id: u64,
@@ -247,6 +276,7 @@ pub(super) enum Reply {
         rows: Vec<ReportRow>,
         cancelled: bool,
     },
+    ScopeReport(batch::ScopeReport),
     Other(Value),
 }
 
@@ -291,6 +321,42 @@ pub(super) async fn gpt_command(
         query.timing = Some(timing);
     }
     let app = Arc::clone(&state);
+    let mut req = match req {
+        Request::Run {
+            task_id,
+            ids,
+            kind,
+            proxy,
+        } if kind != Kind::Login && ids.len() > 1 => {
+            return batch::run(
+                app,
+                window,
+                task_id,
+                kind,
+                proxy,
+                batch::Selection::Ids(ids),
+            )
+            .await;
+        }
+        Request::RunScope {
+            task_id,
+            scope,
+            revision,
+            kind,
+            proxy,
+        } => {
+            return batch::run(
+                app,
+                window,
+                task_id,
+                kind,
+                proxy,
+                batch::Selection::Scope { scope, revision },
+            )
+            .await;
+        }
+        req => req,
+    };
     let mut reply = tauri::async_runtime::spawn_blocking(move || {
         if let Request::List(query) = &mut req {
             if let Some(t) = &mut query.timing {
@@ -490,6 +556,16 @@ fn handle(
             s.gpt.tasks.cancel(task_id);
             Ok(Value::Null)
         }
+        Request::BatchPreview { scope, kind } => batch::preview(s, scope, kind),
+        Request::ScopeFailures { task_id, page } => s.gpt.batch_reports.page(task_id, page),
+        Request::ScopeFailureMember { task_id, id } => {
+            Ok(Value::Bool(s.gpt.batch_reports.contains(task_id, &id)))
+        }
+        Request::DismissScopeReport { task_id } => {
+            s.gpt.batch_reports.dismiss(task_id, s.gpt.tasks.busy());
+            Ok(Value::Null)
+        }
+        Request::RunScope { .. } => return Err("跨页检查需由主窗口启动".into()),
         Request::Run {
             task_id,
             ids,
@@ -565,6 +641,82 @@ struct Task<'a> {
     emit: &'a dyn Fn(Progress<'_>),
 }
 
+type LoginInput = (Option<Zeroizing<String>>, Option<Zeroizing<String>>);
+
+enum CheckOutcome {
+    Official(OfficialRejection),
+    Token(TokenCheck),
+    Trial(TokenCheck, Result<bool, TaskFailure>),
+}
+
+fn after_stop<T>(stopped: bool, result: Result<T, TaskFailure>) -> Result<T, TaskFailure> {
+    // 停止后续操作，但保留已经确认的官方拒绝和授权失效。
+    if stopped
+        && !matches!(
+            result,
+            Err(TaskFailure::Official(_) | TaskFailure::InvalidSession)
+        )
+    {
+        Err(TaskFailure::Cancelled)
+    } else {
+        result
+    }
+}
+
+async fn check_account(
+    kind: Kind,
+    proxy: &str,
+    email: &str,
+    session: &mut Session,
+    stopped: impl Fn() -> bool,
+    stage: impl Fn(&str),
+) -> CheckOutcome {
+    let profile = if stopped() {
+        Err(TaskFailure::Cancelled)
+    } else if session.chat_cookie.is_empty() {
+        Err("请先使用保存的密码和 2FA 在后台重新登录 GPT".into())
+    } else {
+        stage(if kind == Kind::Trial {
+            "trialAuth"
+        } else {
+            "token"
+        });
+        let result = chat::profile_async(proxy, email, session).await.and_then(
+            |(profile, plan, renewed)| {
+                profile.ok_or(TaskFailure::InvalidSession)?;
+                Ok((plan, renewed))
+            },
+        );
+        after_stop(stopped(), result)
+    };
+    let (valid, plan, renewed) = match profile {
+        Ok((plan, renewed)) => (Ok(true), plan, renewed),
+        Err(TaskFailure::Official(reason)) => return CheckOutcome::Official(reason),
+        Err(TaskFailure::InvalidSession) => (Ok(false), None, false),
+        Err(error) => (Err(error), None, false),
+    };
+    let check = TokenCheck {
+        valid,
+        plan,
+        renewed,
+        at: now(),
+    };
+    if kind != Kind::Trial {
+        return CheckOutcome::Token(check);
+    }
+    let result = match &check.valid {
+        Ok(true) if stopped() => Err(TaskFailure::Cancelled),
+        Ok(true) => {
+            stage("trial");
+            let result = site::check(proxy, email, session, &stopped).await;
+            after_stop(stopped(), result)
+        }
+        Ok(false) => Err(TaskFailure::InvalidSession),
+        Err(error) => Err(error.clone()),
+    };
+    CheckOutcome::Trial(check, result)
+}
+
 impl Task<'_> {
     fn stopped(&self) -> bool {
         self.app.gpt.tasks.cancelled(self.task_id)
@@ -612,9 +764,9 @@ impl Task<'_> {
             .save_invalid(pending, at, |task, edit| self.finish(task, edit))
     }
 
-    fn run(&self, id: &str) -> R<TaskResult> {
+    fn prepare(&self, id: &str) -> R<Result<model::Prepared<LoginInput>, model::SkipReason>> {
         self.app.primary()?;
-        let prepared = self.app.storage.with_gpt(|path| {
+        self.app.storage.with_gpt(|path| {
             let restrictions = &self.app.gpt.restrictions;
             if let Some(reason) = restrictions.skip(id) {
                 if self.kind != Kind::Login || reason == model::SkipReason::Damaged {
@@ -635,87 +787,101 @@ impl Task<'_> {
                 restrictions.isolate(id);
             }
             Ok(prepared)
-        })?;
-        let prepared = match prepared {
+        })
+    }
+
+    fn run(&self, id: &str) -> R<TaskResult> {
+        let prepared = match self.prepare(id)? {
             Ok(prepared) => prepared,
             Err(reason) => return Ok(TaskResult::skipped(reason)),
         };
         let pending = prepared.pending;
         let email = pending.email();
         let old = prepared.old;
-        let (password, mfa) = prepared.input;
-        let login = self.kind == Kind::Login;
-        let (mut session, tier) = if login {
-            self.stage(id, "login");
-            let login_result = self.unless_stopped(|| {
-                chat::login(
-                    self.proxy,
-                    email,
-                    password.as_ref().map(|s| s.as_str()).unwrap_or_default(),
-                    mfa.as_ref().map(|s| s.as_str()).unwrap_or_default(),
-                    old.as_ref(),
-                    &|| self.stopped(),
-                    &|stage| self.stage(id, stage),
-                )
-            });
-            drop((old, password, mfa));
-            match login_result {
-                Ok(value) => value,
-                Err(TaskFailure::Official(reason)) => return self.official(pending, reason, None),
-                Err(e) => {
-                    self.finish(pending, |a| {
-                        a.set_login_error(&e);
-                        Ok(())
-                    })?;
-                    return Ok(TaskResult::error(e));
-                }
-            }
-        } else {
-            (old.ok_or("请先登录 GPT")?, None)
-        };
-        let (valid, plan, renewed) = if login {
-            // chat::login 已用本次 Token 核对身份并解析套餐，直接记录这次校验结果。
-            (Ok(true), tier, false)
-        } else if session.chat_cookie.is_empty() {
-            (
-                Err("请先使用保存的密码和 2FA 在后台重新登录 GPT".into()),
-                None,
-                false,
-            )
-        } else {
-            self.stage(
-                id,
-                if self.kind == Kind::Trial {
-                    "trialAuth"
-                } else {
-                    "token"
-                },
-            );
-            match self.unless_stopped(|| {
-                let (profile, plan, renewed) = chat::profile(self.proxy, email, &mut session)?;
-                profile.ok_or(TaskFailure::InvalidSession)?;
-                Ok((plan, renewed))
-            }) {
-                Ok((plan, renewed)) => (Ok(true), plan, renewed),
-                Err(TaskFailure::Official(reason)) => return self.official(pending, reason, None),
-                Err(TaskFailure::InvalidSession) => (Ok(false), None, false),
-                Err(e) => (Err(e), None, false),
-            }
-        };
-        if self.kind == Kind::Trial {
-            let check = TokenCheck {
-                valid,
-                plan,
-                renewed,
-                at: now(),
-            };
-            return self.check_trial(id, pending, &mut session, check);
+        if self.kind != Kind::Login {
+            let mut session = old.ok_or("请先登录 GPT")?;
+            let checked = chrome::Client::runtime()?.block_on(check_account(
+                self.kind,
+                self.proxy,
+                email,
+                &mut session,
+                || self.stopped(),
+                |stage| self.stage(id, stage),
+            ));
+            return self.finish_check(id, pending, session, checked);
         }
+        let (password, mfa) = prepared.input;
+        self.stage(id, "login");
+        let login = self.unless_stopped(|| {
+            chat::login(
+                self.proxy,
+                email,
+                password.as_ref().map(|s| s.as_str()).unwrap_or_default(),
+                mfa.as_ref().map(|s| s.as_str()).unwrap_or_default(),
+                old.as_ref(),
+                &|| self.stopped(),
+                &|stage| self.stage(id, stage),
+            )
+        });
+        drop((old, password, mfa));
+        match login {
+            Ok((session, plan)) => self.finish_token(
+                id,
+                pending,
+                session,
+                TokenCheck {
+                    valid: Ok(true),
+                    plan,
+                    renewed: false,
+                    at: now(),
+                },
+            ),
+            Err(TaskFailure::Official(reason)) => self.official(pending, reason, None),
+            Err(error) => {
+                self.finish(pending, |a| {
+                    a.set_login_error(&error);
+                    Ok(())
+                })?;
+                Ok(TaskResult::error(error))
+            }
+        }
+    }
+
+    fn finish_check(
+        &self,
+        id: &str,
+        pending: PendingTask,
+        mut session: Session,
+        checked: CheckOutcome,
+    ) -> R<TaskResult> {
+        match checked {
+            CheckOutcome::Official(reason) => self.official(pending, reason, None),
+            CheckOutcome::Token(check) => self.finish_token(id, pending, session, check),
+            CheckOutcome::Trial(check, result) => {
+                self.finish_trial(id, pending, &mut session, check, result)
+            }
+        }
+    }
+
+    fn finish_token(
+        &self,
+        id: &str,
+        pending: PendingTask,
+        session: Session,
+        check: TokenCheck,
+    ) -> R<TaskResult> {
+        let TokenCheck {
+            valid,
+            plan,
+            renewed,
+            at,
+        } = check;
+        let login = self.kind == Kind::Login;
         // 报告和账号存档使用同一份本次套餐结果，缺失时不把历史套餐算成本次获取。
         let plan = model::plan_result(plan);
         if !login && valid == Ok(false) {
             drop(session);
-            return self.invalid(pending, now());
+            return self.invalid(pending, at);
         }
         let valid = if self.stopped() {
             Err(TaskFailure::Cancelled)
@@ -754,24 +920,15 @@ impl Task<'_> {
         }
     }
 
-    // 只有用户明确发起的试用查询才向 ChatGPT 查询活动。
-    fn check_trial(
+    fn finish_trial(
         &self,
         id: &str,
         pending: PendingTask,
         session: &mut Session,
         check: TokenCheck,
+        result: Result<bool, TaskFailure>,
     ) -> R<TaskResult> {
-        let result = match &check.valid {
-            Ok(true) => {
-                self.stage(id, "trial");
-                self.unless_stopped(|| {
-                    site::check(self.proxy, pending.email(), session, &|| self.stopped())
-                })
-            }
-            Ok(false) => Err(TaskFailure::InvalidSession),
-            Err(e) => Err(e.clone()),
-        };
+        let result = after_stop(self.stopped(), result);
         let (result, reason) = match result {
             Ok(value) => (Ok(value), None),
             Err(TaskFailure::Official(reason)) => {
@@ -812,16 +969,6 @@ impl Task<'_> {
             return Err(TaskFailure::Cancelled);
         }
         let result = call();
-        // 停止后续操作，但不丢弃当前授权已经确认的限制。
-        if self.stopped()
-            && !matches!(
-                result,
-                Err(TaskFailure::Official(_) | TaskFailure::InvalidSession)
-            )
-        {
-            Err(TaskFailure::Cancelled)
-        } else {
-            result
-        }
+        after_stop(self.stopped(), result)
     }
 }

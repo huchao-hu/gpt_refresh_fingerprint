@@ -42,14 +42,13 @@ window.createGptSessions = function (core, page, dialog) {
     render(ctx);
   }
 
-  // 只撤下本账号已过期的卡片提示，批量报告仍可查看原来的逐条结果。
+  // 撤下过期的卡片提示，保留批量报告原有的顺序和统计。
   function supersede(id) {
     state.selected.delete(id);
     const report = state.report;
-    if (!report || state.busy) return;
-    if (report.batch) {
-      if (report.byId.has(id)) (report.superseded ??= new Set()).add(id);
-    } else if (report.ids[0] === id) state.report = null;
+    if (state.busy) return;
+    page.supersede(id);
+    if (report && !report.batch && report.ids[0] === id) state.report = null;
   }
 
   function accountResult(ctx,reply,cleanupOnly) {

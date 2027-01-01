@@ -127,6 +127,7 @@ fn card_order_preferences_survive_migration_and_only_unseen_switches_are_forward
         "cg_accounts_order_v1": r#"{"ids":["acct_previous","acct_current"]}"#,
         "cg_retired_order_v1": r#"["archive_A","archive_B"]"#,
         "cg_mail_master_order_v1": r#"["mail_B","mail_A"]"#,
+        "cg_gpt_dismissed_v1": r#"[["token:a1",1700000000]]"#,
     });
     prefs::check_values(&preferences).unwrap();
     assert!(prefs::check_values(&json!({"cg_accounts_order_v1": ["a"]})).is_err());
@@ -1286,11 +1287,12 @@ fn backups_are_confirmed_before_database_snapshot_and_profiles_follow_it() {
     .unwrap();
     assert!(dir.join("mail.sqlite3-wal").metadata().unwrap().len() > 0);
     let backups = (0..8)
-        .map(|i| format!("mail.before-v{}-{i:064x}.sqlite3", 10 + i % 2))
+        .map(|i| format!("mail.before-v{}-{i:064x}.sqlite3", 10 + i % 3))
         .collect::<Vec<_>>();
     let unrelated = [
         "mail.before-v11-user.sqlite3".to_owned(),
-        format!("mail.before-v12-{}.sqlite3", "a".repeat(64)),
+        "mail.before-v12-user.sqlite3".to_owned(),
+        format!("mail.before-v13-{}.sqlite3", "a".repeat(64)),
     ];
     for name in &unrelated {
         write(dir.join(name), name);

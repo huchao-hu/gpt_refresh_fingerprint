@@ -82,6 +82,7 @@ pub(in crate::gpt) fn plan_result(
 #[serde(rename_all = "camelCase")]
 pub(in crate::gpt) struct History {
     pub attempted_at: u64,
+    #[serde(flatten, serialize_with = "serialize_check_error")]
     pub error: String,
     pub cancelled: bool,
     pub checked_at: u64,
@@ -94,13 +95,35 @@ pub(in crate::gpt) struct History {
     pub precheck_failed: bool,
 }
 
+// 本地预写记录使用固定标记。序列化时再生成提示，普通错误即便文案相同也不会被误判。
+const INCOMPLETE_CHECK: &str = "gpt:check_interrupted";
+
+fn serialize_check_error<S: serde::Serializer>(error: &str, s: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct ErrorView<'a> {
+        error: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        interrupted: bool,
+    }
+    let interrupted = error == INCOMPLETE_CHECK;
+    ErrorView {
+        error: if interrupted {
+            "上次检查中断，请重新检查"
+        } else {
+            error
+        },
+        interrupted,
+    }
+    .serialize(s)
+}
+
 impl History {
     fn begin(&mut self) {
         self.attempted_at = now();
         self.cancelled = false;
         self.restricted = false;
         self.precheck_failed = false;
-        self.error = "上次检查中断，请重新检查".into();
+        self.error = INCOMPLETE_CHECK.into();
     }
     fn finish(&mut self, result: CheckResult, at: u64) {
         self.attempted_at = at;
@@ -254,4 +277,24 @@ impl Kind {
                 || token == Some(false)
                 || (self == Self::Trial && !renewable && expires <= now()))
     }
+}
+
+#[test]
+fn report_history_distinguishes_an_unfinished_check_from_error_text() {
+    let mut h = History::default();
+    h.begin();
+    let pending = serde_json::json!(&h);
+    assert_eq!(pending["interrupted"], true);
+    assert_eq!(pending["error"], "上次检查中断，请重新检查");
+    h.finish(
+        Err(TaskFailure::Other("上次检查中断，请重新检查".into())),
+        123,
+    );
+    let failed = serde_json::json!(&h);
+    assert!(failed.get("interrupted").is_none());
+    assert_eq!(failed["error"], pending["error"]);
+    h.finish(Ok(true), 124);
+    let completed = serde_json::json!(&h);
+    assert!(completed.get("interrupted").is_none());
+    assert_eq!(completed["error"], "");
 }

@@ -246,7 +246,11 @@
 .gs-meta span { gap: 5px; font-variant-numeric: tabular-nums; }
 #panel-gpt .gs-meta svg { width: 13px; height: 13px; }
 .gs-meta .gs-next { color: var(--gp-blue); margin-left: auto; }
-.gs-row:not([aria-busy=true]) .gs-message { padding: 5px 8px; background: var(--amber-soft); border-radius: 6px; }
+.gs-row:not([aria-busy=true]) .gs-message {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 5px 8px; background: var(--amber-soft); border-radius: 6px;
+}
+#panel-gpt .gs-message .gp-icon { flex: none; margin: -4px -4px -4px 0; color: inherit; }
 #panel-gpt .gs-plans { display: grid; grid-template-columns: repeat(auto-fit,minmax(110px,1fr)); row-gap: 5px; }
 @media (max-height: 810px) {
   #panel-gpt .gs-setting, #panel-gpt .gs-limit-row { padding-block: 12px; }

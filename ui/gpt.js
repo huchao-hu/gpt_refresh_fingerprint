@@ -9,8 +9,10 @@
   const pageSize = 20;
   const state = {
     generation: 0, items: [], total: 0, matched: 0, damaged: 0, selected: new Map(), query: "", filter: "",
-    page: 1, pages: 1, view: "grid", busy: false, sessionBusy: "", logoutCount: 0,
-    stage: "", stageId: "", report: null, active: false, privacy: true, links: null,
+    scope: null, selectionVersion: 0,
+    page: 1, pages: 1, view: "grid", busy: false, syncingBatch: false, sessionBusy: "", logoutCount: 0,
+    stage: "", stageId: "", report: null, batchReport: null, failureView: null,
+    active: false, privacy: true, links: null,
     error: "", loading: false, conflict: false, locked: false,
     get readOnly() { return this.conflict || this.locked; },
   };
@@ -18,7 +20,8 @@
   let copyVersion = 0, composing = false;
   const message = err => typeof err === "string" ? err : "操作未完成，请重试";
   const toast = (text, bad = false) => { if (state.active) showToast(text, bad ? "err" : "ok"); };
-  const core = {root, $, state, api, find, draw, conceal, message, toast, pageSize, listen: () => tasks.listen(), get dialogs() { return dialogs; }};
+  const core = {root, $, state, api, find, draw, selection, syncFailureCount, conceal, message, toast, pageSize,
+    scheduleIdleRelease, listen: () => tasks.listen(), get dialogs() { return dialogs; }};
   const page = window.createGptPage(core);
   const tasks = window.createGptTasks(core,page);
   const dialogs = window.createGptDialogs(core,page,tasks.run);
@@ -56,22 +59,37 @@
       </select>
       <div class="gp-switch" role="group" aria-label="显示方式">
         ${btn("grid","卡片","grid")}${btn("list","列表","list")}</div>
+      <div id="gp-actions" role="group" aria-label="批量检查">
+        ${btn("batch-token","批量检查 Token","safe","gp-task",true)}
+        ${btn("batch-trial","批量检查试用","gift","gp-task",true)}
+      </div>
       <div class="gs-toolbar">
         ${btn("add","添加账号","add","gp-primary")}
         ${btn("subscription-settings","","gear","gs-gear",false,'title="GPT 账号设置" aria-label="GPT 账号设置" aria-haspopup="dialog"')}
       </div>
     </div>
-    <div class="gp-selection">
-      <label><input type="checkbox" id="gp-all">全选本页</label><span id="gp-count"></span>
-      <div id="gp-actions"></div>
-    </div>
     <div id="gp-session-notice" role="status"></div>
     <div id="gs-notice" role="status"></div>
     <div id="gp-task-notice"></div>
-    <div id="gp-report" aria-live="polite"></div>
+    <div id="gp-report"></div>
+    <div class="gp-selection">
+      <span id="gp-scope" hidden></span>
+      <label><input type="checkbox" id="gp-all"><span id="gp-all-label">全选本页</span></label><span id="gp-count"></span>
+      ${btn("scope-menu","跨页全选","down","",false,'aria-haspopup="dialog" aria-controls="gp-scope-menu" aria-expanded="false"')}
+      <div class="gs-menu" id="gp-scope-menu" role="dialog" aria-label="跨页全选" popover="auto">
+        <button type="button" class="gs-choice" data-act="scope-filtered">${icon("search")}全选当前筛选结果
+          <small id="gp-scope-matched"></small></button>
+        <button type="button" class="gs-choice" data-act="scope-all">${icon("layers")}全选全部账号
+          <small id="gp-scope-outside">含筛选外</small></button>
+      </div>
+      ${btn("batch-back","返回原列表","prev","gp-link",false,"hidden")}
+    </div>
     <div id="gp-records"></div><div id="gp-pager"></div>
     <dialog class="gp-dialog" aria-labelledby="gp-heading"></dialog>`;
     root.innerHTML = shellHTML;
+    $("#gp-scope-menu").addEventListener("beforetoggle",e => {
+      $(".gp-selection [data-act=scope-menu]").setAttribute("aria-expanded",String(e.newState === "open"));
+    });
     dialogs.mount();
     $(".gp-search input").value = state.query;
     $(".gp-toolbar select").value = state.filter;
@@ -82,31 +100,102 @@
     $("#gp-records").className = state.view === "grid" ? "gp-grid" : "gp-list";
     root.querySelectorAll(".gp-switch button").forEach(b => b.setAttribute("aria-pressed",String(b.dataset.act === state.view)));
   }
+  function selectedCount() {
+    return state.scope ? Math.max(0,state.scope.total-state.scope.excluded.size) : state.selected.size;
+  }
+  function selectionLocked() {
+    return M.actionsLocked(state) || state.loading || !!state.error;
+  }
   function selection(rows, total) {
     rows = rows.filter(M.selectable);
-    const all = $("#gp-all"), count = state.selected.size;
-    const here = rows.filter(a => state.selected.has(a.id)).length;
-    all.disabled = !rows.length || state.busy || state.readOnly;
-    all.checked = !!here && here === rows.length;
-    all.indeterminate = !!here && here < rows.length;
+    const all = $("#gp-all"), count = selectedCount(), across = state.scope;
+    const here = rows.filter(a => M.isSelected(a,state)).length;
+    all.disabled = (!across && !rows.length && !count) || selectionLocked();
+    all.checked = !!count && (!!across || !rows.length || here === rows.length);
+    all.indeterminate = !across && !!here && here < rows.length;
+    $("#gp-all-label").textContent = across ? (across.mode === "all" ? "全选全部账号" : "全选当前筛选结果") : "全选本页";
+    const filtered = !!state.failureView;
+    const scope = $("#gp-scope");
+    scope.hidden = !filtered;
+    if (filtered) scope.textContent = "本批失败 " + (state.batchReport.scope ? total :
+      state.batchReport.counts.failed).toLocaleString("zh-CN");
+    $(".gp-selection [data-act=batch-back]").hidden = !filtered;
     $("#gp-count").textContent = state.error ? "账号数量暂不可用" : state.loading ? "正在读取账号…" :
-      state.readOnly ? "只读窗口" : count ?
+      state.readOnly ? "只读窗口" : across ? `已选 ${count.toLocaleString("zh-CN")} 个可选账号` : filtered ?
+      `本页可选 ${rows.length} · 已选 ${count}${count > here ? "（含其他页 " + (count-here) + " 个）" : ""}` : count ?
       `已选 ${count} 个${count > here ? "（含其他页 " + (count - here) + " 个）" : ""}` :
       (state.query.trim() || state.filter ? `匹配 ${total} / ` : "") + `共 ${state.total} 个账号`;
-    if (state.damaged) $("#gp-count").textContent += ` · 已隔离 ${state.damaged} 个`;
-    $("#gp-actions").innerHTML = !count || state.busy || state.sessionBusy || state.readOnly ? "" :
-      btn("clear","取消选择","","gp-link") + btn("batch-token","批量检查 Token","safe") + btn("batch-trial","批量查试用","gift");
-    root.querySelectorAll("[data-pick]").forEach(el => { el.checked = state.selected.has(el.dataset.pick); });
+    if (!filtered && state.damaged) $("#gp-count").textContent += ` · 已隔离 ${state.damaged} 个`;
+    const range = $(".gp-selection [data-act=scope-menu]");
+    range.hidden = filtered || !state.total;
+    range.disabled = selectionLocked();
+    const disabled = !count || selectionLocked();
+    for (const action of ["batch-token","batch-trial"]) $("#gp-actions [data-act="+action+"]").disabled = disabled;
+    root.querySelectorAll("[data-pick]").forEach(el => { el.checked = M.isSelected(find(el.dataset.pick),state); });
+  }
+  function openScopeMenu(button) {
+    if (selectionLocked() || state.failureView) return;
+    const menu = $("#gp-scope-menu");
+    if (menu.matches(":popover-open")) { menu.hidePopover(); return; }
+    const filtered = !!(state.query.trim() || state.filter);
+    const option = menu.querySelector("[data-act=scope-filtered]");
+    option.hidden = !filtered;
+    $("#gp-scope-matched").textContent = `${state.matched.toLocaleString("zh-CN")} 个匹配`;
+    $("#gp-scope-outside").hidden = !filtered;
+    option.setAttribute("aria-pressed",String(state.scope?.mode === "filtered"));
+    const all = menu.querySelector("[data-act=scope-all]");
+    all.setAttribute("aria-pressed",String(state.scope?.mode === "all"));
+    menu.showPopover();
+    const anchor = button.getBoundingClientRect();
+    menu.style.left = Math.max(8,Math.min(anchor.left,window.innerWidth-menu.offsetWidth-8))+"px";
+    menu.style.top = (anchor.bottom + menu.offsetHeight + 6 <= window.innerHeight ?
+      anchor.bottom+6 : Math.max(8,anchor.top-menu.offsetHeight-6))+"px";
+    (filtered ? option : all).focus();
+  }
+  async function selectScope(mode) {
+    if (selectionLocked() || state.failureView || !state.total) return;
+    const version = ++state.selectionVersion;
+    const request = mode === "all" ? {} : {query:state.query,filter:state.filter || null};
+    const menu = $("#gp-scope-menu");
+    menu.hidePopover();
+    $(".gp-selection [data-act=scope-menu]").focus();
+    const preview = await api("batchPreview",{kind:"token",scope:request});
+    if (version !== state.selectionVersion || !state.active || selectionLocked()) return;
+    if (!preview.total) { toast("这个范围内没有可勾选的账号"); return; }
+    resetSelection();
+    const unavailable = Math.max(0,(mode === "filtered" ? state.matched : state.total)-preview.total);
+    state.scope = {mode,request,total:preview.total,unavailable,excluded:new Set()};
+    conceal();
+    selection(state.items,state.matched);
+  }
+  function drawPager() {
+    const {matched:total,page:current,pages} = state;
+    $("#gp-pager").innerHTML = pages <= 1 ? "" : `<span>共 ${total} 条</span>${btn("prev","上一页","prev","",current===1)}
+      ${current} / ${pages} ${btn("next","下一页","next","",current===pages)}`;
+  }
+  // 本批失败增加时只更新页数和总数，不重绘已读到的卡片。
+  function syncFailureCount() {
+    if (!state.failureView || state.loading || state.error) return;
+    const total = M.failureCount(state.batchReport);
+    if (state.matched === total || (state.batchReport.scope && state.matched > total)) return;
+    state.matched = total;
+    $("#gp-scope").textContent = "本批失败 " + total.toLocaleString("zh-CN");
+    const pages = Math.max(1,Math.ceil(total/pageSize));
+    if (pages !== state.pages) {
+      state.pages = pages;
+      drawPager();
+    } else if (pages > 1) $("#gp-pager span").textContent = "共 "+total+" 条";
   }
   function draw(changedId) {
     if (!state.active) return;
     conceal();
     const { items:rows, matched:total, page:current, pages } = state;
     const q = $(".gp-search input");
-    q.disabled = state.privacy;
-    q.placeholder = state.privacy ? "隐私模式已开启" : "搜索邮箱或备注";
+    q.disabled = state.privacy || !!state.failureView;
+    q.placeholder = state.privacy ? "隐私模式已开启" : state.failureView ? "正在查看本批失败账号" : "搜索邮箱或备注";
     if ((!composing || state.privacy) && q.value !== state.query) q.value = state.query;
     $(".gp-toolbar select").value = state.filter;
+    $(".gp-toolbar select").disabled = !!state.failureView;
     $(".gp-toolbar [data-act=add]").disabled = state.readOnly || !!state.error || state.loading;
     subscriptions.sync();
     selection(rows,total);
@@ -118,16 +207,17 @@
     const anchor = state.report?.anchor;
     const moved = anchor && state.report.rows[0]?.reason !== "isolated" &&
       anchor.filter === state.filter && Math.min(anchor.page,pages) === current &&
-      anchor.query === state.query && !find(state.report.ids[0]) && state.report.people.get(state.report.ids[0]);
+      anchor.query === state.query && !find(state.report.ids[0]) && state.report.person;
     const notice = !state.busy && !state.loading && !state.error && moved ? receipt(moved,state) : "";
     if (state.loading || state.error || !rows.length) {
       const empty = !state.total;
       const slow = state.loading && page.slow;
       const title = state.error ? safeText(state.error,state.privacy,"账号列表读取失败") :
         slow ? "读取时间较长，可以继续等待或重新读取" :
-        state.loading ? "正在读取账号…" : empty ? "还没有 GPT 账号" : "没有匹配的账号";
+        state.loading ? "正在读取账号…" : state.failureView ? "本页账号已不可用，本批统计已保留" :
+        empty ? "还没有 GPT 账号" : "没有匹配的账号";
       const action = state.error ? btn("refresh","重试","refresh") :
-        slow ? btn("reload-page","重新读取","refresh") : state.loading ? "" :
+        slow ? btn("reload-page","重新读取","refresh") : state.loading || state.failureView ? "" :
         !empty ? btn("all","清除筛选") : state.readOnly ? "" :
         `<p>只需填写邮箱，登录密码和 2FA 密钥可稍后补填。</p>${btn("add","添加账号","add","gp-primary")}`;
       grid.innerHTML = notice + `<div class="gp-empty">${icon(state.error ? "refresh" : "person")}<h3>${esc(title)}</h3>${action}</div>`;
@@ -140,8 +230,7 @@
       if (notice) cards.splice(anchor.index,0,notice);
       grid.innerHTML = cards.join("");
     }
-    $("#gp-pager").innerHTML = pages <= 1 ? "" : `<span>共 ${total} 条</span>${btn("prev","上一页","prev","",current===1)}
-      ${current} / ${pages} ${btn("next","下一页","next","",current===pages)}`;
+    drawPager();
   }
   function sameLinks(links) {
     if (links === state.links) return true;
@@ -157,6 +246,8 @@
       state.generation++;
       composing = false;
       resetSelection(); dismiss(true); state.query = ""; state.page = 1;
+      if (state.failureView) { state.failureView.query = ""; state.failureView.page = 1; }
+      if (state.report?.anchor) state.report.anchor = null;
     }
     state.privacy = ctx.privacy;
     state.conflict = ctx.readOnly;
@@ -256,10 +347,12 @@
     if (["details","edit","retire","reveal"].includes(cmd) && !M.selectable(a)) return;
     if (Object.hasOwn(actions,cmd) && !a) return;
     if (cmd === "close") { dismiss(); return; }
+    if (cmd === "dismiss-batch") return tasks.dismissBatch();
+    if (cmd === "batch-failures" || cmd === "batch-back") return page.toggleFailures();
     if (cmd.startsWith("subscription-")) return subscriptions.click(cmd,a,b);
     if (cmd === "sessions") return dialogs.sessions.open(a);
     if (cmd === "session-review") return dialogs.sessions.review();
-    if (state.sessionBusy && (Object.hasOwn(actions,cmd) || cmd.startsWith("batch-") ||
+    if ((state.sessionBusy || state.syncingBatch) && (Object.hasOwn(actions,cmd) || cmd.startsWith("batch-") ||
         (a?.id === state.sessionBusy && ["edit","retire"].includes(cmd)))) return;
     if (cmd.startsWith("session-")) return dialogs.sessions.click(cmd,b);
     if (cmd === "add") { editor(); return; }
@@ -268,6 +361,7 @@
     if (cmd === "locate") {
       const id = state.report?.ids[0];
       if (!id) return;
+      page.leaveFailures();
       if (state.query || state.filter) {
         state.query = state.filter = "";
         resetSelection();
@@ -295,23 +389,38 @@
     if (cmd === "email" || cmd === "copy") return copyField(b,a);
     if (cmd === "reveal") return revealField(b,a);
     if (Object.hasOwn(actions,cmd)) { connection(cmd,[a.id]); return; }
-    if (cmd.startsWith("batch-")) { connection(cmd.slice(6),[...state.selected.keys()],true); return; }
+    if (cmd === "scope-menu") return openScopeMenu(b);
+    if (cmd === "scope-filtered" || cmd === "scope-all") return selectScope(cmd.slice(6));
+    if (cmd === "batch-token" || cmd === "batch-trial") {
+      if (selectionLocked() || !selectedCount()) return;
+      return state.scope ? dialogs.connectionScope(cmd.slice(6),state.scope) :
+        connection(cmd.slice(6),[...state.selected.keys()],true);
+    }
     if (cmd === "cancel") return tasks.cancel();
-    if (["expand","report-prev","report-next"].includes(cmd)) return tasks.showReport(cmd);
+    if (cmd === "dismiss-recovery" && a) {
+      const history = state.batchReport?.history.get(a.id);
+      if (history) {
+        history.dismissed = true;
+        const edit = state.batchReport.historyEdits?.get(a.id);
+        if (edit) edit.dismissed = true;
+      }
+      if (!state.report?.batch && state.report?.ids[0] === a.id) state.report = null;
+      draw(a.id);
+      return;
+    }
     if (cmd === "dismiss-issue" && a) {
       dismissIssue(a);
       draw(a.id);
       return;
     }
     if (cmd === "dismiss-report") {
-      if (a && state.report?.ids[0] === a.id && !state.report.batch) dismissIssue(a);
+      const r = state.report;
+      if (r && !r.batch && M.issueRow(r.rows[0])) {
+        const target = find(r.ids[0]);
+        if (target) dismissIssue(target);
+        else state.notices.dismissReceipt(r);
+      }
       state.report = null;
-    }
-    if (cmd === "retry") return tasks.selectFailures();
-    if (cmd === "clear") {
-      conceal();
-      resetSelection();
-      return selection(state.items,state.matched);
     }
     if (cmd === "grid" || cmd === "list") {
       conceal();
@@ -359,12 +468,25 @@
     const t = e.target;
     if (dialogs.draft?.type === "settings") return subscriptions.change(t);
     if (t.id === "gp-after") { $("button[type=submit]").textContent = t.checked ? "保存并登录" : "保存账号"; return; }
-    if (t.matches(".gp-toolbar select")) { state.filter = t.value; state.page = 1; resetSelection(); changePage(); return; }
-    if (state.busy || state.readOnly || !(t.id === "gp-all" || t.dataset.pick)) return;
-    for (const a of state.items) {
-      if (!M.selectable(a) || (t.id !== "gp-all" && a.id !== t.dataset.pick)) continue;
-      if (t.checked) state.selected.set(a.id,M.picked(a)); else state.selected.delete(a.id);
+    if (t.matches(".gp-toolbar select")) {
+      if (state.failureView) return;
+      state.filter = t.value; state.page = 1; resetSelection(); changePage(); return;
     }
+    if (selectionLocked() || !(t.id === "gp-all" || t.dataset.pick)) return;
+    state.selectionVersion++;
+    if (t.id === "gp-all" && !t.checked) {
+      resetSelection();
+    } else {
+      for (const a of state.items) {
+        if (!M.selectable(a) || (t.id !== "gp-all" && a.id !== t.dataset.pick)) continue;
+        if (state.scope) {
+          if (t.checked) state.scope.excluded.delete(a.id);
+          else state.scope.excluded.add(a.id);
+        } else if (t.checked) state.selected.set(a.id,M.picked(a));
+        else state.selected.delete(a.id);
+      }
+    }
+    if (state.scope && !selectedCount()) resetSelection();
     conceal(); selection(state.items,state.matched);
   });
 

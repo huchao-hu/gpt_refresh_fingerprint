@@ -2,6 +2,8 @@
 use super::{model::SkipReason, Kind, OfficialRejection, TaskFailure, CANCELED};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::num::NonZeroU64;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,23 +34,57 @@ pub(crate) struct ReportRow {
     pub(super) result: TaskResult,
 }
 
+// 范围报告只留卡片需要的错误信息。相邻的相同提示共用文本，不建立额外的全局缓存。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FailureRow {
+    pub(super) id: String,
+    outcome: Outcome,
+    #[serde(serialize_with = "str::serialize")]
+    text: Arc<str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recorded_at: Option<NonZeroU64>,
+}
+
+impl FailureRow {
+    pub(super) fn from_report(row: ReportRow, previous: Option<&Self>) -> Self {
+        let result = row.result;
+        let text = match previous {
+            Some(prev) if prev.text.as_ref() == result.text => Arc::clone(&prev.text),
+            _ => Arc::from(result.text.as_ref()),
+        };
+        Self {
+            id: row.id,
+            outcome: result.outcome,
+            text,
+            reason: result.reason,
+            recorded_at: result.recorded_at,
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct TaskResult {
     pub outcome: Outcome,
     text: Cow<'static, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<Reason>,
+    pub(super) reason: Option<Reason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     official_reason: Option<OfficialRejection>,
     #[serde(skip_serializing_if = "Option::is_none")]
     official_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     invalid_at: Option<u64>,
+    // 失败历史使用结果产生时的时间，避免读到后来单独检查的时间。
     #[serde(skip_serializing_if = "Option::is_none")]
-    plan_source: Option<&'static str>,
+    recorded_at: Option<NonZeroU64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    renewed: Option<bool>,
+    pub(super) plan_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) renewed: Option<bool>,
 }
 
 impl TaskResult {
@@ -60,6 +96,11 @@ impl TaskResult {
             official_reason: None,
             official_at: None,
             invalid_at: None,
+            recorded_at: if outcome == Outcome::Failed {
+                NonZeroU64::new(super::now())
+            } else {
+                None
+            },
             plan_source: None,
             renewed: None,
         }

@@ -217,8 +217,10 @@ window.createGptSubscriptions = function (core, modal) {
       const message=issues[issue];
       if (visible) {
         if (operation) completed.set(id,operation);
+        // 翻页后补到的旧完成通知只需核对摘要。看到新任务确实执行过才需要区分同秒的两次失败。
+        if (fresh && busy.has(id) && operation && change !== "skipped") state.notices.subscriptionFinished(id);
         if (fresh) busy.delete(id);
-        if (message) errors.set(id,message);
+        if (message) errors.set(id,{message});
         else errors.delete(id);
       } else if (message && manual) core.toast(message,true);
       if (change==="skipped") {
@@ -303,7 +305,7 @@ window.createGptSubscriptions = function (core, modal) {
       } catch {
         if (state.active && find(id)) {
           busy.delete(id);
-          errors.set(id,issues.skipped);
+          errors.set(id,{message:issues.skipped});
           patch(id);
         }
       } finally {
@@ -333,6 +335,19 @@ window.createGptSubscriptions = function (core, modal) {
 
   const settings = window.createGptSubscriptionSettings(core,modal,{listen,reload,patch});
   function click(cmd,a,button) {
+    if (cmd==="subscription-dismiss") {
+      if (!a || !button.dataset.issue || busy.has(a.id)) return;
+      const stamp = V.subscriptionIssue(state.subscriptions?.items[a.id]);
+      if (button.dataset.issue === "local") {
+        const error = errors.get(a.id);
+        if (!error) return;
+        error.dismissed = true;
+      } else if (button.dataset.issue !== stamp) return;
+      if (stamp) state.notices.dismissSubscription(a.id,stamp);
+      if (document.activeElement===button) button.closest(".gs-row").querySelector(".gs-schedule:enabled")?.focus({preventScroll:true});
+      button.closest(".gs-message").remove();
+      return;
+    }
     if (cmd==="subscription-cancel") return cancel(a,button);
     return cmd === "subscription-refresh" ? refresh(a) : settings.click(cmd,a,button);
   }

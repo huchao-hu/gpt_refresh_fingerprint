@@ -87,6 +87,29 @@
   }
   const failureText = {network:"网络连接失败",proxy:"订阅代理连接失败",restricted:"订阅查询受限",
     unconfirmed:"未能确认订阅日期",authorization:"请先确认账号授权"};
+  function subscriptionIssue(item) {
+    if (item?.pause === "damaged") return "damaged";
+    // 代理暂停时没有新的尝试时间，按重试计划区分不同轮次。
+    if (item?.deferred) return "deferred:"+item.nextAt;
+    return item?.failure ? item.failure+":"+item.attemptedAt : "";
+  }
+  function errorNotice(id,item,error,confirmed,now,notices) {
+    const stored = subscriptionIssue(item);
+    const issue = error && stored !== "damaged" ? "local" : stored;
+    if (!issue || (issue === "local" ? error.dismissed : notices?.subscriptionHidden(id,issue))) return "";
+    let message;
+    if (item?.pause === "damaged") {
+      message = "此账号订阅记录异常，订阅刷新已暂停";
+    } else if (error) {
+      message = error.message;
+    } else if (unconfirmed(item)) {
+      const when = !item.deferred && validStamp(item.attemptedAt) ? retry(item.attemptedAt,now)+" " : "";
+      const cause = item.deferred ? "代理连接失败，本轮暂停" : failureText[item.failure] || "订阅刷新失败";
+      message = when + cause + (confirmed ? "，保留上次结果。" : "。");
+    } else return "";
+    return `<div class="gs-message" role="status"><span>${esc(message)}</span>
+      ${tool("subscription-dismiss","关闭订阅错误提示","close",`data-issue="${esc(issue)}"`)}</div>`;
+  }
   function row(a,state,now = Math.floor(Date.now()/1000)) {
     const panel = state.subscriptions, item = panel?.items[a.id];
     const error = state.subscriptionErrors?.get(a.id);
@@ -132,15 +155,6 @@
     } else if (auto && !busy) {
       next = pauseReason || (panel?.unavailable ? "订阅信息不可用" : "自动已暂停");
     }
-    let message = "";
-    if (busy) message = activity;
-    else if (damaged) message = "此账号订阅记录异常，订阅刷新已暂停";
-    else if (error) message = error;
-    else if (unconfirmed(item)) {
-      const when = !item.deferred && validStamp(item.attemptedAt) ? retry(item.attemptedAt,now)+" " : "";
-      const cause = item.deferred ? "代理连接失败，本轮暂停" : failureText[item.failure] || "订阅刷新失败";
-      message = when + cause + (confirmed ? "，保留上次结果。" : "。");
-    }
     const recent = confirmed ? "最近确认 "+date(item.confirmedAt) : "暂无确认记录";
     return `<div class="gs-row" aria-busy="${!!busy}" data-phase="${esc(task?.phase || "")}">
       <div class="gs-line">
@@ -158,8 +172,9 @@
         <span>${icon("time")}${recent}</span>
         ${next ? `<span class="gs-next${warnNext ? " gs-warn" : ""}">${esc(next)}</span>` : ""}
       </div>
-      ${message ? `<div class="gs-message" role="status">${esc(message)}
-        ${manualQueue && !state.readOnly ? btn("subscription-cancel","取消排队","","gp-link",false,'aria-label="取消手动刷新排队"') : ""}</div>` : ""}
+      ${busy ? `<div class="gs-message" role="status">${esc(activity)}
+        ${manualQueue && !state.readOnly ? btn("subscription-cancel","取消排队","","gp-link",false,'aria-label="取消手动刷新排队"') : ""}</div>` :
+        errorNotice(a.id,item,error,confirmed,now,state.notices)}
     </div>`;
   }
 
@@ -233,5 +248,5 @@
     </section>
     <p id="gs-empty" hidden>未找到匹配的设置</p>`;
   }
-  window.GptSubscriptionView = Object.freeze({presets,minuteValue,display,detailText,retry,authorized,changedAt,canRefresh,row,showBusy,preview,summary,header,planTotals,countText,settings});
+  window.GptSubscriptionView = Object.freeze({presets,minuteValue,display,detailText,retry,authorized,changedAt,canRefresh,subscriptionIssue,row,showBusy,preview,summary,header,planTotals,countText,settings});
 })();

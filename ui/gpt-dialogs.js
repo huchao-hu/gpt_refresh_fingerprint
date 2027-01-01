@@ -5,7 +5,7 @@ window.createGptDialogs = function (core, page, run) {
   const M = window.GptModel;
   const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
-  let dialog, draft, emailTimer, saving = false;
+  let dialog, draft, emailTimer, scopeOpening = 0, saving = false;
   const editorTimers = new Map();
   const modal = {show, get draft() { return draft; }};
   const sessions = window.createGptSessions(core,page,modal);
@@ -48,7 +48,8 @@ window.createGptDialogs = function (core, page, run) {
     if (draft?.type === "sessions") { sessions.sync(); return; }
     if (draft?.type === "settings") return;
     if (draft?.type === "connect" && draft.batch) {
-      if (draft.ids.some(id => !state.selected.has(id))) dismiss(true);
+      if (draft.scope ? draft.scope.selection !== state.scope ||
+          draft.scope.version !== state.selectionVersion : draft.ids.some(id => !state.selected.has(id))) dismiss(true);
       return;
     }
     if (!a) {
@@ -172,8 +173,45 @@ window.createGptDialogs = function (core, page, run) {
       btn("close","关闭") + btn("edit","编辑资料","","gp-primary") : btn("close","关闭");
     show("details","账号详情",details(a,state),footer,{ id:a.id });
   }
+  function proxyField(kind,batch) {
+    const label = kind === "trial" ? "试用资格" : kind === "login" ? "登录" : "Token 检查";
+    return `<label class="gp-entry" for="gp-proxy"><span>${label}代理 <small>选填</small></span>
+      <input type="password" id="gp-proxy" autocomplete="new-password" maxlength="2048" spellcheck="false"
+        placeholder="http://127.0.0.1:7890"></label>
+      <p>留空使用默认网络。${batch ? "本批次共用，" : "仅本次使用，"}结束后清除。</p>`;
+  }
+  async function connectionScope(kind,selection,changed = false) {
+    if (M.actionsLocked(state) || !selection || state.scope !== selection) return;
+    const opening = ++scopeOpening, version = state.selectionVersion, previous = draft;
+    const request = {...selection.request,excluded:[...selection.excluded]};
+    const preview = await api("batchPreview",{kind,scope:request});
+    if (opening !== scopeOpening || previous !== draft || !state.active || M.actionsLocked(state) ||
+        selection !== state.scope || version !== state.selectionVersion) return;
+    if (preview.total) selection.total = preview.total + selection.excluded.size;
+    else resetSelection();
+    draw();
+    if (!preview.total) { toast("这个范围内没有可勾选的账号"); return; }
+    const total = preview.total.toLocaleString("zh-CN");
+    const count = (preview.total-preview.needsLogin).toLocaleString("zh-CN");
+    const skipped = preview.needsLogin.toLocaleString("zh-CN");
+    const trial = kind === "trial", all = selection.mode === "all";
+    const outside = all && (state.query.trim() || state.filter) ? "，包含当前筛选之外的账号" : "";
+    const body = `<div class="gp-summary">
+      <strong>${all ? "全部账号" : "当前筛选结果"} · 跨所有页</strong>
+      <p>已选 <b>${total}</b> 个可选账号${outside}。</p>
+      <div class="gp-scope-counts">
+        <div><span>预计检查</span><b>${count}</b></div>
+        <div><span>需登录，计入跳过</span><b>${skipped}</b></div>
+      </div>
+      <p>按全局设置的并发数 <b>${preview.concurrency.toLocaleString("zh-CN")}</b> 执行。</p>
+    </div>${proxyField(kind,true)}`;
+    show("connect","批量" + actions[kind].label,body,cancel()+submit(trial ? "开始核对试用" : "开始检查"),
+      {ids:[],kind,batch:true,scope:{selection,version,request,preview}});
+    if (changed) error("账号名单或检查条件已变化，请核对后重新确认。");
+    $("#gp-proxy").focus();
+  }
   function connection(kind,ids,batch = false) {
-    if (state.busy || state.sessionBusy || state.readOnly || !ids.length) return;
+    if (M.actionsLocked(state) || !ids.length) return;
     const lookup = id => find(id) || (batch && state.selected.get(id));
     if (batch) ids = ids.filter(id => M.selectable(lookup(id)));
     const a = lookup(ids[0]), trial = kind === "trial", login = kind === "login";
@@ -193,13 +231,7 @@ window.createGptDialogs = function (core, page, run) {
     const pending = a.logoutUnsaved ? "<p>提交时先保存本机授权清理。保存成功后才开始登录。</p>" :
       a.officialUnsaved || a.retirementUnsaved ?
         `<p>提交时先保存${a.officialUnsaved ? "官方禁用" : "停用"}状态。若保存失败，将停止本次操作。</p>` : "";
-    const body = `<div class="gp-summary"><strong>${esc(who)}</strong><p>${hint}</p>${pending}</div>${repair}
-      <label class="gp-entry" for="gp-proxy"><span>${trial ? "试用资格" : login ? "登录" : "Token 检查"}代理
-        <small>选填</small></span>
-      <input type="password" id="gp-proxy" autocomplete="new-password" maxlength="2048" spellcheck="false"
-        placeholder="http://127.0.0.1:7890"></label>
-      <p>留空使用默认网络。
-        ${batch ? "本批次共用，" : "仅本次使用，"}结束后清除。</p>`;
+    const body = `<div class="gp-summary"><strong>${esc(who)}</strong><p>${hint}</p>${pending}</div>${repair}${proxyField(kind,batch)}`;
     show("connect",title,body,cancel()+submit(login ? "开始后台登录" : trial ? "开始核对试用" : "开始检查"),
       {ids,kind,batch,status:a.status,id:batch ? null : a.id});
     if (locked && missing && !state.privacy) $(a.hasPassword ? "#gp-mfa" : "#gp-password").focus();
@@ -235,7 +267,7 @@ window.createGptDialogs = function (core, page, run) {
         return;
       }
       dismiss(true);
-      if (!ctx.id) { resetSelection(); state.query = state.filter = ""; state.page = 1; }
+      if (!ctx.id) { page.leaveFailures(); resetSelection(); state.query = state.filter = ""; state.page = 1; }
       if (noteOnly && !state.query.trim() && !state.busy && !state.readOnly && version === page.version &&
           item.id === ctx.id && find(ctx.id) === ctx.original) {
         Object.assign(ctx.original,item);
@@ -259,11 +291,12 @@ window.createGptDialogs = function (core, page, run) {
     } finally { saving = false; }
   }
   async function submitConnection(form) {
-    const ctx = draft, {kind,ids,batch,id} = ctx;
+    const ctx = draft, {kind,ids,batch,id,scope} = ctx;
     const input = $("#gp-proxy"), proxy = input.value.trim();
     const a = find(id);
-    if (state.busy || state.sessionBusy || state.readOnly || state.error ||
-        (batch ? ids.some(key => !M.selectable(state.selected.get(key))) :
+    if (M.actionsLocked(state) || state.error ||
+        (scope ? state.scope !== scope.selection || state.selectionVersion !== scope.version :
+          batch ? ids.some(key => !M.selectable(state.selected.get(key))) :
           !a || ctx.status !== a.status || (kind !== "login" && !M.canCheck(a,kind)))) {
       dismiss(true);
       return;
@@ -304,6 +337,11 @@ window.createGptDialogs = function (core, page, run) {
     }
     input.value = "";
     dismiss();
+    if (scope) {
+      const changed = await run(kind,ids,proxy,true,scope);
+      if (changed && !draft) return connectionScope(kind,scope.selection,true);
+      return;
+    }
     return run(kind,ids,proxy,batch);
   }
   function onSubmit(form) {
@@ -315,7 +353,7 @@ window.createGptDialogs = function (core, page, run) {
   return {
     get draft() { return draft; },
     get open() { return !!dialog?.open; },
-    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, peek, onSubmit, sessions, subscriptions,
+    mount, unmount, dismiss, error, matchEmail, editor, showDetails, connection, connectionScope, peek, onSubmit, sessions, subscriptions,
     sync:syncDialog, mask:hideEditorSecrets,
   };
 };

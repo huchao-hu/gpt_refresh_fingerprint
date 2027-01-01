@@ -137,6 +137,9 @@ fn cross_route_history_late_delivery_and_local_delete() {
     let to = "note@icloud.com, target@163.com";
     let page = |alias: &str| call(&m, json!({"action":"messages","aliasId":alias}));
     assert_eq!(receive_raw(&m, &b, &b, 54, to), 1);
+    let job = call(&m, json!({"action":"snapshot"}))["jobs"][0]["id"].clone();
+    let batch = || call(&m, json!({"action":"receiptAddresses","jobId":job}));
+    assert_eq!(batch()["items"][0]["aliasId"], b);
     let item = page(&b)["items"][0]["id"].clone();
     let detail = |alias: &str| {
         call(
@@ -150,6 +153,7 @@ fn cross_route_history_late_delivery_and_local_delete() {
         .contains("Offline message"));
     let task = route(&m, &a, &b);
     assert_eq!(task["moved"], 1);
+    assert_eq!(batch()["items"][0]["aliasId"], child);
     assert_eq!(page(&b)["total"], 0);
     assert_eq!(page(&child)["unread"], 0);
     assert_eq!(page(&child)["items"][0]["id"], item);
@@ -160,10 +164,12 @@ fn cross_route_history_late_delivery_and_local_delete() {
         )
         .is_err());
     assert_eq!(receive_raw(&m, &a, &a, 54, to), 0);
+    assert_eq!(batch()["available"], 1);
     assert_eq!(detail(&child)["deliveries"].as_array().unwrap().len(), 2);
     assert_eq!(page(&child)["total"], 1);
     assert_eq!(page(&child)["unread"], 0);
     assert_eq!(receive_raw(&m, &child, &b, 55, to), 1);
+    assert_eq!(batch()["available"], 1);
     assert_eq!(page(&child)["total"], 2);
     assert_eq!(page(&child)["unread"], 1);
     assert_eq!(
@@ -181,6 +187,126 @@ fn cross_route_history_late_delivery_and_local_delete() {
             .unwrap(),
         1
     );
+    assert_eq!(batch()["available"], 0);
+    assert_eq!(batch()["scope"], "exact");
+    assert_eq!(page(&child)["total"], 1);
+}
+
+#[test]
+fn receipt_scope_only_returns_the_selected_delivery_and_current_addresses() {
+    let (dir, m, main, a) = crate::tests::setup();
+    ready(&m, &main, "IMAP");
+    let b = alias(&m, &main, "other@duck.com");
+    let _empty = alias(&m, &main, "empty@duck.com");
+    assert_eq!(receive_raw(&m, &main, &main, 54, "note@duck.com"), 1);
+    let job = reserve(
+        &m,
+        Work::Receive {
+            alias_id: main.clone(),
+        },
+    );
+    let recipients = [
+        "note@duck.com",
+        "other@duck.com",
+        "note@duck.com",
+        "owner@qq.com",
+        "other@duck.com",
+        "note@duck.com",
+    ]
+    .map(|to| (to.to_owned(), true));
+    let (session, _) = imap::tests::open_at(61, &bench::transcript(55, &recipients));
+    let mut report = Report::default();
+    m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+        .unwrap();
+    assert_eq!(report.added, 6);
+    m.finish(&job, report, Ok(())).unwrap();
+    assert_eq!(receive_raw(&m, &main, &main, 61, "note@duck.com"), 1);
+    let reader = Mailbox::open(dir.path(), false, |_| {}).unwrap();
+    let req = json!({"action":"messages","aliasId":a,"jobId":job.id});
+    let messages = call(&reader, req.clone());
+    assert_eq!(messages["total"], 3);
+    assert_eq!(messages["unread"], 3);
+    assert_eq!(
+        call(&m, json!({"action":"messages","aliasId":a}))["total"],
+        5
+    );
+    let list = call(&reader, json!({"action":"receiptAddresses","jobId":job.id}));
+    assert_eq!(list["available"], 6);
+    assert_eq!(list["totalAddresses"], 3);
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items[2], json!({"aliasId":main,"count":1,"direct":true}));
+    assert!(items.contains(&json!({"aliasId":a,"count":3,"direct":false})));
+    assert!(items.contains(&json!({"aliasId":b,"count":2,"direct":false})));
+    let by_label = call(
+        &reader,
+        json!({"action":"receiptAddresses","jobId":job.id,"query":"收件"}),
+    );
+    assert_eq!(by_label["totalAddresses"], 1);
+    assert_eq!(by_label["available"], 6);
+    assert_eq!(by_label["items"][0]["aliasId"], a);
+    call(
+        &m,
+        json!({"action":"detail","aliasId":a,"messageId":messages["items"][0]["id"]}),
+    );
+    let reread = call(&reader, req);
+    assert_eq!(reread["total"], 3);
+    assert_eq!(reread["unread"], 2);
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"messages","aliasId":a,"jobId":job.id,"unreadOnly":true,"query":"Receipt"})
+        )["total"],
+        2
+    );
+    assert_eq!(
+        call(
+            &m,
+            json!({"action":"messages","aliasId":a,"jobId":job.id,"query":"Receipt 61"})
+        )["total"],
+        0
+    );
+}
+
+#[test]
+fn receipt_scope_search_respects_direct_login_conflicts_and_unicode() {
+    let (_dir, m, other, _) = crate::tests::setup();
+    let cloud = account(&m, "ICLOUD", "studio@icloud.com");
+    assert_eq!(receive_raw(&m, &cloud, &cloud, 54, "studio@icloud.com"), 1);
+    let request = call(&m, json!({"action":"snapshot"}))["jobs"][0]["id"].clone();
+    let hits = |term: &str| {
+        call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":request,"query":term}),
+        )["totalAddresses"]
+            .clone()
+    };
+    assert_eq!(hits("STUDIO"), 1);
+    assert_eq!(hits("registration@163.com"), 0);
+    let set_login = |id: &str, login: &str| {
+        m.db()
+            .unwrap()
+            .execute(
+                "UPDATE mail_account SET imap_login=?2 WHERE id=?1",
+                params![id, login],
+            )
+            .unwrap();
+    };
+    set_login(&other, "  STUDIO@ICLOUD.COM ");
+    assert_eq!(hits("studio"), 0);
+    set_login(&cloud, "École@icloud.com");
+    assert_eq!(hits("ÉCOLE"), 1);
+    set_login(&other, "　éCOLE@icloud.com ");
+    assert_eq!(hits("école"), 0);
+    set_login(&other, "owner@qq.com");
+    m.db()
+        .unwrap()
+        .execute(
+            "UPDATE mail_account SET imap_login_state='REVIEW' WHERE id=?",
+            [&cloud],
+        )
+        .unwrap();
+    assert_eq!(hits("école"), 0);
+    assert_eq!(hits(""), 1);
 }
 
 #[test]
@@ -254,6 +380,24 @@ fn unified_backlog_counts_and_isolates_every_provider() {
         assert_eq!((report.added, report.unmatched), (123, 0));
         assert_eq!((report.counts[a], report.counts[&child]), (21, 102));
         m.finish(&job, report, Ok(())).unwrap();
+        let addresses = |query: &str| {
+            call(
+                &m,
+                json!({"action":"receiptAddresses","jobId":job.id,"query":query}),
+            )
+        };
+        assert_eq!(
+            addresses("")["items"],
+            json!([
+                {"aliasId":child,"count":102,"direct":false},
+                {"aliasId":a,"count":21,"direct":true}
+            ])
+        );
+        assert_eq!(addresses(&l.to_uppercase())["items"][0]["aliasId"], *a);
+        assert_eq!(addresses(&addr("known"))["items"][0]["aliasId"], child);
+        if *s == "ICLOUD" {
+            assert_eq!(addresses("registration@163.com")["totalAddresses"], 0);
+        }
         let snapshot = call(&m, json!({"action":"snapshot"}));
         let receipt = &snapshot["jobs"][0]["progress"];
         for (key, value) in [
@@ -564,6 +708,58 @@ fn manual_cancel_wins_over_connection_failure_and_releases_reservation() {
 }
 
 #[test]
+fn receipt_scope_links_each_committed_message_to_its_own_job() {
+    let (dir, m, main, _) = crate::tests::setup();
+    ready(&m, &main, "IMAP");
+    let mut ids = Vec::new();
+    for uid in [54, 55] {
+        let job = reserve(
+            &m,
+            Work::Receive {
+                alias_id: main.clone(),
+            },
+        );
+        let (session, _) = imap::tests::open_at(
+            uid + 1,
+            &bench::transcript(uid, &[("owner@qq.com".into(), true)]),
+        );
+        let mut report = Report::default();
+        m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+            .unwrap();
+        assert_eq!(report.added, 1);
+        ids.push(job.id.clone());
+        if uid == 54 {
+            m.finish(&job, report, Ok(())).unwrap();
+        }
+        // 第二批在单封提交后中断，重新打开邮箱库时应保留定位能力。
+    }
+    drop(m);
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let data = call(&m, json!({"action":"snapshot"}));
+    let interrupted = data["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["id"] == ids[1])
+        .unwrap();
+    assert_eq!(interrupted["state"], "INTERRUPTED");
+    assert_eq!(interrupted["added"], 1);
+    let db = m.db().unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT m.receive_job_id FROM mail_message m
+        JOIN mail_job j ON m.receive_job_id=j.id WHERE j.receipt_scope_version=1 ORDER BY uid",
+        )
+        .unwrap();
+    let stored: Vec<String> = stmt
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(stored, ids);
+}
+
+#[test]
 fn summary_write_failure_recovers_without_leaving_a_phantom_running_job() {
     let (_dir, m, main, _) = crate::tests::setup();
     ready(&m, &main, "IMAP");
@@ -584,6 +780,11 @@ fn summary_write_failure_recovers_without_leaving_a_phantom_running_job() {
     let data = call(&m, json!({"action":"snapshot"}));
     assert_eq!(data["jobs"][0]["state"], "INTERRUPTED");
     assert!(data["jobs"][0]["progress"].is_null());
+    assert_eq!(data["jobs"][0]["added"], 1);
+    assert_eq!(
+        call(&m, json!({"action":"receiptAddresses","jobId":job.id}))["available"],
+        1
+    );
     assert_eq!(
         cursor(&m.db().unwrap(), &main, "INBOX")
             .unwrap()
@@ -626,6 +827,7 @@ fn qq_pop_after_late_registration_pairs_once_without_moving_or_reviving_direct_m
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
         let archive = Archive {
+            job_id: None,
             account: &a,
             alias: &b,
             folder: "INBOX",
@@ -745,6 +947,7 @@ fn stop_at_first_commit_releases_database_and_keeps_next_uid_after_restart() {
     let snapshot = call(&m, json!({"action":"snapshot"}));
     assert_eq!(snapshot["jobs"][0]["state"], "CANCELLED");
     assert_eq!(snapshot["jobs"][0]["progress"]["added"], 1);
+    let first_job = job.id;
     let job = reserve(
         &m,
         Work::Receive {
@@ -768,6 +971,12 @@ fn stop_at_first_commit_releases_database_and_keeps_next_uid_after_restart() {
         .unwrap()
         .iter()
         .any(|j| j["state"] == "INTERRUPTED" && j["progress"].is_null()));
+    for (key, added) in [(first_job, 1), (job.id, 2)] {
+        assert_eq!(
+            call(&m, json!({"action":"receiptAddresses","jobId":key}))["available"],
+            added
+        );
+    }
     assert_eq!(
         cursor(&m.db().unwrap(), &main, "INBOX")
             .unwrap()
@@ -808,6 +1017,11 @@ fn failed_cursor_write_rolls_back_original_and_resume_includes_new_arrivals() {
     m.finish(&job, report, result).unwrap();
     let data = call(&m, json!({"action":"snapshot"}));
     assert_eq!(data["jobs"][0]["state"], "PARTIAL");
+    let first_job = job.id;
+    assert_eq!(
+        call(&m, json!({"action":"receiptAddresses","jobId":first_job}))["available"],
+        1
+    );
     assert_eq!(
         cursor(&m.db().unwrap(), &a, "INBOX").unwrap().unwrap().next,
         55
@@ -845,6 +1059,15 @@ fn failed_cursor_write_rolls_back_original_and_resume_includes_new_arrivals() {
         .contains("UID SEARCH UID 55:56"));
     assert_eq!((report.counts[&a], report.counts[&b]), (1, 1));
     assert_eq!(counts(), (3, 3));
+    m.finish(&job, report, Ok(())).unwrap();
+    assert_eq!(
+        call(&m, json!({"action":"receiptAddresses","jobId":first_job}))["available"],
+        1
+    );
+    assert_eq!(
+        call(&m, json!({"action":"receiptAddresses","jobId":job.id}))["available"],
+        2
+    );
 }
 
 #[test]
@@ -860,6 +1083,7 @@ fn pop_first_removed_child_is_never_fetched_or_restored_as_qq_direct() {
         let mut original = Original::new();
         original.protect(raw, true).unwrap();
         let archive = Archive {
+            job_id: None,
             account: &a,
             alias: &b,
             folder: "INBOX",
@@ -922,6 +1146,7 @@ fn cross_protocol_pair_survives_trailing_crlf_and_damaged_first_copy() {
         let qq = account == b;
         original.protect(raw.as_bytes(), qq).unwrap();
         Archive {
+            job_id: None,
             account,
             alias: &x,
             folder: "INBOX",

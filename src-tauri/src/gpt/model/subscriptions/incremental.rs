@@ -87,6 +87,41 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf, String, u64) {
     (dir, path, id, at)
 }
 
+#[test]
+fn batch_check_limit_migrates_lazily_and_is_independent_from_refresh() {
+    let (_dir, path, _, _) = fixture();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("ALTER TABLE subscription_settings DROP COLUMN batch_check_concurrency")
+        .unwrap();
+    drop(db);
+    assert_eq!(check_concurrency(&path).unwrap(), 3);
+    let save = |check: Option<u64>, version| {
+        let mut form = json!({"enabled":true,"minutes":60,"plans":PLANS,"version":version,
+            "concurrency":1,"manualConcurrency":5,"proxy":{"mode":"default"}});
+        if let Some(check) = check {
+            form["batchCheckConcurrency"] = json!(check);
+        }
+        save_settings(&path, serde_json::from_value(form).unwrap())
+    };
+    assert!(save(Some(0), 0).is_err());
+    assert!(save(Some(MAX_SAFE_INTEGER + 1), 0).is_err());
+    save(Some(MAX_SAFE_INTEGER), 0).unwrap();
+    assert_eq!(check_concurrency(&path).unwrap() as u64, MAX_SAFE_INTEGER);
+    assert_eq!(
+        limits(&path).unwrap(),
+        Limits {
+            automatic: 1,
+            manual: 5
+        }
+    );
+    save(None, 1).unwrap();
+    assert_eq!(check_concurrency(&path).unwrap() as u64, MAX_SAFE_INTEGER);
+    assert_eq!(
+        CountsCache::default().settings(&path, &[]).unwrap()["batchCheckConcurrency"],
+        MAX_SAFE_INTEGER
+    );
+}
+
 fn available_ids(path: &Path, at: u64, running: &[String], available: usize) -> Vec<String> {
     let slots = limits(path)
         .unwrap()

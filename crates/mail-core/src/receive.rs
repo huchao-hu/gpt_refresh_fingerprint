@@ -14,7 +14,9 @@ use zeroize::Zeroizing;
 mod archive;
 mod delivery;
 mod rearchive;
+mod receipt;
 use delivery::{Address, AddressBook, Delivery};
+pub(crate) use receipt::{receipt_addresses, release as release_receipt};
 #[cfg(all(test, windows))]
 mod bench;
 pub(crate) mod delete;
@@ -724,6 +726,7 @@ impl Mailbox {
                     let alias = delivery.alias(a);
                     let stored = if let Some(alias) = alias {
                         Archive {
+                            job_id: Some(&job.id),
                             account: a,
                             alias,
                             folder: &cfg.folder,
@@ -929,11 +932,27 @@ fn advance(
 pub fn messages(
     db: &Connection,
     alias: &str,
+    job_id: Option<&str>,
     query: &str,
     unread: bool,
     gpt_only: bool,
-    offset: u32,
-    limit: u32,
+    page: (u32, u32),
+) -> Result<Value> {
+    let view = db.unchecked_transaction()?;
+    let result = message_page(&view, alias, job_id, query, unread, gpt_only, page)?;
+    view.commit()?;
+    Ok(result)
+}
+
+// 首次打开归档时与地址统计共享读事务，避免其他窗口在两栏查询之间改动邮件。
+fn message_page(
+    view: &rusqlite::Transaction<'_>,
+    alias: &str,
+    job_id: Option<&str>,
+    query: &str,
+    unread: bool,
+    gpt_only: bool,
+    (offset, limit): (u32, u32),
 ) -> Result<Value> {
     if query.len() > 500 {
         return Err("搜索词过长".into());
@@ -941,12 +960,17 @@ pub fn messages(
     let q = query.trim();
     // With both partial indexes eligible, scanning display_unread would recompute
     // the virtual classification for every unread row, including unrelated mail.
-    let mut filter = if gpt_only {
-        String::from(" FROM mail_message INDEXED BY display_gpt WHERE display_alias_id=?1 AND merged_into IS NULL AND gpt_related=1")
-    } else {
-        String::from(" FROM mail_message WHERE display_alias_id=?1 AND merged_into IS NULL")
+    let index = match (job_id, gpt_only) {
+        (Some(_), _) => " INDEXED BY receipt_messages",
+        (None, true) => " INDEXED BY display_gpt",
+        _ => "",
     };
+    let mut filter =
+        format!(" FROM mail_message{index} WHERE display_alias_id=?1 AND merged_into IS NULL");
     let mut args: Vec<&dyn rusqlite::ToSql> = vec![&alias];
+    if gpt_only {
+        filter.push_str(" AND gpt_related=1");
+    }
     if unread {
         filter.push_str(" AND read_at=0");
     }
@@ -956,19 +980,11 @@ pub fn messages(
         );
         args.push(&q);
     }
-    let counts = if unread {
-        format!("SELECT count(*),count(*){filter}")
-    } else if !gpt_only && q.is_empty() {
-        // Both counts are covered by the existing indexes. No message bodies or headers needed.
-        format!("SELECT (SELECT count(*){filter}),(SELECT count(*){filter} AND read_at=0)")
-    } else {
-        format!("SELECT count(*),count(*) FILTER (WHERE read_at=0){filter}")
-    };
-    // Read-only windows may share the file with an active writer.
-    let view = db.unchecked_transaction()?;
-    let (total, unread_count): (i64, i64) = view
-        .prepare_cached(&counts)?
-        .query_row(args.as_slice(), |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if job_id.is_some() {
+        filter.push_str(" AND receive_job_id=?");
+        args.push(&job_id);
+    }
+    let filter_args = args.len();
     let mut stmt = view.prepare_cached(&format!(
         "SELECT id,sender,subject,received_at,read_at,size_bytes,has_attachment,content_state,gpt_related
          {filter} ORDER BY received_at DESC,id DESC LIMIT ? OFFSET ?"
@@ -987,7 +1003,24 @@ pub fn messages(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
-    view.commit()?;
+    let (total, unread_count): (usize, usize) =
+        if job_id.is_some() && offset == 0 && items.len() < limit as usize {
+            // 不足一页已取齐，复用本次查询的已读状态，不再次扫描搜索条件。
+            (
+                items.len(),
+                items.iter().filter(|item| item["readAt"] == 0).count(),
+            )
+        } else {
+            let counts = if unread {
+                format!("SELECT count(*),count(*){filter}")
+            } else if job_id.is_none() && !gpt_only && q.is_empty() {
+                format!("SELECT (SELECT count(*){filter}),(SELECT count(*){filter} AND read_at=0)")
+            } else {
+                format!("SELECT count(*),count(*) FILTER (WHERE read_at=0){filter}")
+            };
+            view.prepare_cached(&counts)?
+                .query_row(&args[..filter_args], |r| Ok((r.get(0)?, r.get(1)?)))?
+        };
     let mut page = json!({"total":total,"unread":unread_count});
     page["items"] = Value::Array(items);
     Ok(page)

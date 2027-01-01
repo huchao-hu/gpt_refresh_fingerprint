@@ -180,7 +180,7 @@ test("重新登录只确认了 Token，试用保留上次，无法核实时间�
   assert.doesNotMatch(absent,/上次|Token 有效/);
 });
 
-test("官方跳过单列统计，结果更正时同步原因和时间，禁止选中失败项",()=>{
+test("官方跳过归入已跳过，新确认的官方限制不计入失败，更正同步原因和时间",()=>{
   const rows=[
     {id:"a",outcome:"skip",reason:"officialDisabled"},
     {id:"b",outcome:"failed",reason:"officialDisabled",officialAt:100,officialReason:"account_deleted"},
@@ -188,13 +188,58 @@ test("官方跳过单列统计，结果更正时同步原因和时间，禁止�
   ];
   const report=model.reportData(rows);
   assert.equal(report.skipped.officialDisabled,1);
-  assert.equal(report.retryable,0);
+  assert.equal(report.counts.official,2);
+  assert.equal(report.counts.skip,1);
+  assert.equal(report.counts.failed,0);
+  assert.equal(report.failures.length,0);
   assert.match(view.rowText("token",rows[0],true),/官方禁用.*跳过/);
   assert.match(view.rowText("trial",rows[1],true),/官方已删除账号/);
   assert.match(view.rowText("login",rows[2],true),/官方已禁用账号.*未保存/);
   const next={...rows[1],officialAt:500,officialReason:"account_deactivated"};
   model.finishReport(report,[rows[0],next,rows[2]]);
   assert.equal(report.byId.get("b"),next);
+});
+
+test("本批七条试用各计一次，需登录属于跳过，授权失效和官方限制独立",()=>{
+  const r={kind:"trial",batch:true,total:7,...model.reportData()};
+  const rows=[
+    {id:"a",outcome:"failed",reason:"trialRestricted",recordedAt:100},
+    {id:"b",outcome:"failed",text:"请求超时",recordedAt:110},
+    {id:"c",outcome:"failed",reason:"invalidSession"},
+    {id:"d",outcome:"failed",reason:"officialUnsaved"},
+    {id:"e",outcome:"no"},
+    {id:"f",outcome:"skip",reason:"retired"},
+    {id:"g",outcome:"skip"},
+  ];
+  for (const row of rows) { model.addResult(r,row); model.addResult(r,row); }
+  assert.deepEqual({...r.counts},{yes:0,no:1,invalid:1,official:1,skip:2,failed:2});
+  assert.equal(r.skipped.login,1);
+  assert.equal(model.reportState(r).pending,0);
+  assert.deepEqual([...r.failures],["a","b"]);
+  model.finishReport(r,[rows[1],{...rows[0],recordedAt:222},...rows.slice(2)]);
+  assert.deepEqual([...r.failures],["b","a"]);
+  assert.equal(r.history.get("a").recordedAt,222);
+  assert.equal(r.counts.failed,2);
+  assert.equal(r.skipped.login,1);
+});
+
+test("两种报告中授权失效均区分于普通失败，未保存的状态也不重复计数",()=>{
+  for(const kind of ["trial","token"]){
+    const r={kind,batch:true,total:5,...model.reportData()};
+    model.finishReport(r,[
+      {id:1,outcome:kind==="trial"?"failed":"no",reason:"invalidSession"},
+      {id:2,outcome:"failed",reason:"invalidSessionUnsaved"},
+      {id:3,outcome:"skip",reason:"officialDisabled"},
+      {id:4,outcome:"skip",reason:"isolated"},
+      {id:5,outcome:"failed",text:"未能读取结果"}
+    ]);
+    assert.equal(r.counts.invalid,2);
+    assert.equal(r.counts.failed,1);
+    assert.equal(r.counts.skip,2);
+    assert.equal(r.skipped.login,0);
+    assert.deepEqual([...r.failures],[5]);
+    assert.equal(model.reportState(r).pending,0);
+  }
 });
 
 test("关联只接受双方唯一的完整邮箱，不依赖当前分页", () => {
@@ -223,19 +268,140 @@ test("本地报告分页和去重计数相互独立", () => {
   assert.equal(model.reportPage([],4,20).current,1);
 });
 
+function progressReport(kind,ids) {
+  return {batch:true,kind,ids,total:ids.length,...model.reportData([],ids)};
+}
+
+test("批量报告 · 等待中的编号不当作结果，完成后不保留原始事件或未送达的编号",()=>{
+  const data=progressReport("token",["a","b","c"]);
+  const entry=id=>model.reportEntry(id,{batchReport:data});
+  assert.equal(model.awaitingResult(data,"a"),true);
+  assert.equal(entry("a"),undefined);
+  assert.equal(entry("c"),undefined);
+  const event=Object.freeze({id:"b",outcome:"yes",text:"正常",planSource:"token",renewed:true});
+  assert.ok(model.addProgress(data,event));
+  assert.equal(model.awaitingResult(data,"b"),false);
+  assert.notEqual(entry("b"),event);
+  assert.deepEqual({...entry("b")},event);
+  assert.equal(data.plans.renewed,1);
+  assert.equal(data.plans.token,1);
+  assert.ok(model.addProgress(data,{id:"a",outcome:"failed",text:"本地错误"}));
+  assert.equal(entry("a"),data.history.get("a"));
+  assert.equal(model.awaitingResult(data,"a"),false);
+  assert.equal(model.addProgress(data,{id:"a",outcome:"yes"}),false);
+  model.compactReport(data,[{id:"a"},{id:"b"},{id:"c"}]);
+  assert.equal(entry("c"),undefined);
+  assert.equal(data.byId.size,1);
+  assert.equal(model.reportState(data).pending,1);
+});
+
+test("批量报告 · 进度只接受预期内且未出现的编号，顺序一致无需位置记录",()=>{
+  const data=progressReport("trial",["a","b"]);
+  assert.equal(model.addProgress(data,{id:"c",outcome:"failed"}),false);
+  assert.equal(model.addProgress(data,{id:"a",outcome:"yes"}),true);
+  assert.equal(model.addProgress(data,{id:"a",outcome:"failed"}),false);
+  assert.equal(model.addProgress(data,{id:"b",outcome:"no"}),true);
+  assert.equal(model.reportState(data).pending,0);
+  assert.equal(data.counts.failed,0);
+  assert.equal(data.rows.length,2);
+  assert.ok(!data.positions);
+});
+
+test("批量报告 · 仅顺序不同复用原统计与分页，真实更正和重复编号仍核对",()=>{
+  const rows=Array.from({length:41},(_,i)=>({id:"r"+i,outcome:"failed",text:"原始"+i,recordedAt:i+1}));
+  const data=progressReport("trial",rows.map(r=>r.id).reverse());
+  rows.forEach(r=>model.addProgress(data,r));
+  const {history,counts,failures}=data;
+  const reply=rows.map(r=>({...r})).reverse();
+  assert.equal(model.finishReport(data,reply),41);
+  assert.equal(data.history,history);
+  assert.equal(data.counts,counts);
+  assert.equal(data.failures,failures);
+  assert.deepEqual([...model.reportPage(data.failures,2,20).rows],rows.slice(20,40).map(r=>r.id));
+  reply[0].recordedAt=99;
+  assert.equal(model.finishReport(data,reply),0);
+  assert.equal(data.history.get("r40").recordedAt,99);
+  const duplicate=reply.map(r=>({...r}));
+  duplicate[0]={...duplicate[1]};
+  model.finishReport(data,duplicate);
+  assert.equal(data.counts.failed,40);
+  assert.equal(data.history.has("r40"),false);
+});
+
+test("批量报告 · 乱序进度缺少中间一项时只追加缺项，中途关闭释放位置记录",()=>{
+  const rows=["a","b","c"].map(id=>({id,outcome:"failed",text:"本地错误"}));
+  const data=progressReport("token",["a","b","c"]);
+  model.addProgress(data,rows[2]);
+  model.addProgress(data,rows[0]);
+  assert.equal(model.finishReport(data,rows),2);
+  assert.deepEqual([...data.failures],["c","a","b"]);
+  assert.equal(data.counts.failed,3);
+  model.compactReport(data);
+  assert.ok(!data.positions);
+});
+
+test("批量报告 · 统计栏复用节点，同进度的统计修正也更新且不重复写数字",()=>{
+  const w={GptModel:model,GptView:view};
+  runInNewContext(source("gpt-report.js"),{window:w});
+  const report={kind:"trial",taskId:1,batch:true,total:10,processed:1,...model.reportData()};
+  report.counts.yes=1;
+  const s=state({report,batchReport:report,busy:true});
+  let lookups=0,writes=0;
+  const vals=["yes","no","failed","pending","login"].map(stat=>({
+    dataset:{stat},text:stat==="yes"?"1":stat==="pending"?"9":"0",
+    get textContent(){return this.text;},set textContent(v){this.text=v;writes++;}
+  }));
+  const nodes={"progress":{},"[data-progress]":{},"[data-included]":{},".gp-remaining":{},
+    "[data-act=batch-failures]":{disabled:true,setAttribute(){}}};
+  const root={querySelector(k){lookups++;return nodes[k];},querySelectorAll:()=>vals};
+  const box={set innerHTML(v){this.firstElementChild=root;}};
+  const draw=()=>w.GptBatchView.draw(box,s);
+  draw();
+  const once=lookups;
+  report.counts.no++;report.processed++;draw();
+  assert.equal(writes,2);
+  report.counts.no--;report.counts.failed++;draw();draw();
+  assert.equal(vals[1].text,"0");
+  assert.equal(vals[2].text,"1");
+  assert.equal(nodes["[data-act=batch-failures]"].disabled,false);
+  assert.equal(writes,4);
+  assert.equal(lookups,once);
+});
+
+test("批量报告 · 仅保存已确认的本批失败变动，普通账号不累积历史标记",()=>{
+  const data={scope:true,kind:"trial",...model.reportData(),historyEdits:new Map()};
+  data.counts.failed=1;
+  for(let i=0;i<1000;i++)model.supersedeResult(data,"other-"+i,{recoveredAt:1});
+  assert.equal(data.historyEdits.size,0);
+  data.history.set("known",{outcome:"failed",recordedAt:2});
+  model.supersedeResult(data,"known",{recoveredAt:3});
+  assert.equal(data.historyEdits.get("known").recoveredAt,3);
+});
+
+test("批量报告 · 没有原因码的错误只留必要字段，重复错误各自保留时间",()=>{
+  const data={batch:true,kind:"trial",...model.reportData()};
+  ["错误甲","错误甲","错误乙"].forEach((text,i)=>model.addResult(data,
+    {id:String(i),outcome:"failed",text,recordedAt:123+i,note:"不应保留"}));
+  model.compactReport(data);
+  assert.deepEqual({...data.history.get("1")},{id:"1",outcome:"failed",text:"错误甲",recordedAt:124});
+  assert.equal(data.history.get("0").recordedAt,123);
+  assert.equal(data.history.get("2").text,"错误乙");
+});
+
 test("最终报告复用一致的进度，补齐漏报，并以最终的顺序、文案和统计为准", () => {
   const first = {id:"a",outcome:"yes",text:"确认",planSource:"token",renewed:true};
   const second = {id:"b",outcome:"cancelled",text:"已停止"};
   const data = model.reportData([first]);
   const {rows,byId} = data;
-  model.finishReport(data,[{...first},second]);
+  assert.equal(model.finishReport(data,[{...first},second]),1);
   assert.equal(data.rows,rows);
   assert.equal(data.byId,byId);
   assert.equal(data.rows[0],first);
   assert.equal(data.counts.yes,1);
   assert.equal(data.counts.cancelled,1);
   assert.equal(data.plans.renewed,1);
-  model.finishReport(data,[{...first,text:"最终确认"},second]);
+  assert.equal(model.finishReport(data,[{...first},second]),2);
+  assert.equal(model.finishReport(data,[{...first,text:"最终确认"},second]),0);
   assert.equal(data.byId.get("a").text,"最终确认");
   model.finishReport(data,[{id:"b",outcome:"no"},{id:"b",outcome:"yes"}]);
   assert.equal(data.rows.length,1);
@@ -311,7 +477,7 @@ test("代理格式和批量结果独立分类", () => {
   for (const valid of ["","http://localhost:7890","https://name:pw@127.0.0.1:8443"]) assert.ok(model.validProxy(valid));
   for (const bad of ["file:///tmp/a","http://host/path","http://host:0","http://hi?test=1","invalid"]) assert.equal(model.validProxy(bad),false);
   const totals = model.reportData(["yes","no","skip","failed","yes"].map((outcome,id)=>({id,outcome}))).counts;
-  assert.deepEqual({...totals},{yes:2,no:1,skip:1,failed:1});
+  assert.deepEqual({...totals},{yes:2,no:1,invalid:0,official:0,skip:1,failed:1});
 });
 
 test("登录和试用仅展示后台接口入口", () => {
@@ -362,34 +528,47 @@ test("勾选和报告复用相同的最小摘要，不能保留备注、密文�
   for (const key of ["note","password","mfa","trial"]) assert.equal(key in small,false);
 });
 
-test("报告完成即释放执行标识与非重选快照，保留分页地址和真正可重选的失败项", () => {
-  const ids = ["a","b","c","d"];
-  const people = new Map(ids.map(id=>[id,{id,email:id+"@example.test",status:"available",hasSession:true}]));
-  const report = {ids,people,batch:true,total:4,remaining:new Set(["d"]),...model.reportData([
-    {id:"a",outcome:"yes"}, {id:"b",outcome:"failed"},
-    {id:"c",outcome:"failed",reason:"invalidSessionUnsaved"}
-  ])};
-  model.compactReport(report);
-  assert.equal(report.remaining,null);
+test("报告完成只保留本批失败历史和可见页状态，释放逐条结果和已选编号", () => {
+  const ids = ["a","b","c","d","e"];
+  const report = {kind:"trial",ids,batch:true,total:5,...model.reportData([
+    {id:"a",outcome:"yes"}, {id:"b",outcome:"failed",reason:"trialRestricted",text:"本次受限",recordedAt:300,
+      email:"redacted@example.test",note:"私有备注",extra:"不应保留"},
+    {id:"c",outcome:"failed",reason:"invalidSessionUnsaved"}, {id:"d",outcome:"yes"}
+  ],ids)};
+  model.compactReport(report,[{id:"b"},{id:"c"},{id:"d"}]);
+  assert.equal(model.awaitingResult(report,"e"),false);
   assert.equal(report.ids.length,0);
-  assert.equal(report.people.size,1);
-  assert.equal(report.people.get("b").email,"b@example.test");
-  assert.equal(report.rows[1].email,undefined);
-  assert.equal(report.rows[0].email,"a@example.test");
-  assert.equal(report.byId.get("c"),report.rows[2]);
+  assert.equal(report.rows.length,0);
+  assert.equal(report.history.size,1);
+  assert.deepEqual({...report.history.get("b")},{id:"b",outcome:"failed",reason:"trialRestricted",text:"本次受限",recordedAt:300});
+  assert.equal(report.byId.size,2);
+  assert.deepEqual({...report.byId.get("d")},{outcome:"yes"});
+  assert.equal(model.reportEntry("a",{batchReport:report}),undefined);
+  assert.equal(model.reportEntry("c",{batchReport:report}).reason,"invalidSessionUnsaved");
+  assert.equal(model.reportState(report).processed,4);
   assert.equal(model.reportState(report).pending,1);
+  assert.deepEqual([...report.failures],["b"]);
+  model.supersedeResult(report,"c");
+  assert.equal(model.reportEntry("c",{batchReport:report}),undefined);
 });
 
-test("全部失败时重选复用原快照，不为每条明细再存邮箱或复制整张映射", () => {
-  const ids = ["a","b"];
-  const people = new Map(ids.map(id=>[id,{id,email:id+"@example.test"}]));
-  const report = {ids,people,batch:true,total:2,remaining:new Set(),
-    ...model.reportData(ids.map(id=>({id,outcome:"failed"})))};
+test("报告全部失败时原地压缩，单项后续结果不改原批次计数、排序和时间", () => {
+  const ids = ["b","a"];
+  const report = {ids,kind:"token",batch:true,total:2,
+    ...model.reportData(ids.map(id=>({id,outcome:"failed",recordedAt:123,text:"超时"})))};
+  const index = report.history, first = index.get("b");
+  assert.equal(report.rows[0],first);
   model.compactReport(report);
-  assert.equal(report.people,people);
-  assert.equal(report.rows[0].email,undefined);
-  assert.equal(report.ids.length,0);
-  assert.equal(report.retryable,2);
+  assert.equal(report.history,index);
+  assert.equal(index.get("b"),first);
+  assert.equal(report.rows.length,0);
+  const entry=model.supersedeResult(report,"a");
+  assert.equal(model.reportEntry("a",{batchReport:report}),undefined);
+  assert.equal(entry.recordedAt,123);
+  assert.equal(report.history.get("a").text,"超时");
+  assert.equal(report.counts.failed,2);
+  assert.deepEqual([...report.failures],["b","a"]);
+  assert.equal(model.reportState(report).pending,0);
 });
 
 test("批量进度只统计会话套餐与缺失结果", () => {

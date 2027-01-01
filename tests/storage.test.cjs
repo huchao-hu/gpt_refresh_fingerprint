@@ -17,6 +17,7 @@ const values = {
   cg_mail_master_order_v1: JSON.stringify({ ids: ["m2", "m1"] }),
   cg_plan_interval_minutes: "12",
   cg_plan_badges_v1: JSON.stringify([["A", "PLUS", 1700000000]]),
+  cg_gpt_dismissed_v1: JSON.stringify([["token:a1",1700000000]]),
   "aegis.update": JSON.stringify({ auto: true, skip: "2.0.1", remind: false }),
   "aegis.pendingReleaseNotes": JSON.stringify({ version: "2.0.2", notes: "更新记录" }),
 };

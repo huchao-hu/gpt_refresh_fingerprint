@@ -208,8 +208,8 @@ fn reserve_with(
     };
     let t = now();
     let origin = if due == 0 { "MANUAL" } else { "SCHEDULE" };
-    db.execute("INSERT INTO mail_job(id,account_id,alias_id,kind,origin,request_id,scheduled_at,label,total,state,started_at,created_at,updated_at)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'RUNNING',?10,?10,?10)",params![key,account,alias,kind,origin,request_id,due,label,count,t])?;
+    db.execute("INSERT INTO mail_job(id,account_id,alias_id,kind,origin,request_id,scheduled_at,label,total,state,started_at,created_at,updated_at,receipt_scope_version)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'RUNNING',?10,?10,?10,?4='RECEIVE')",params![key,account,alias,kind,origin,request_id,due,label,count,t])?;
     for n in 1..=count {
         db.execute("INSERT INTO mail_job_item(job_id,ordinal,state,created_at,updated_at) VALUES(?1,?2,'PENDING',?3,?3)",params![key,n,t])?;
     }
@@ -254,13 +254,19 @@ fn close_job(db: &Connection, key: &str, state: &str, report: &Report, t: i64) -
 pub fn recover(db: &mut Connection) -> Result<()> {
     let tx = db.transaction()?;
     let interrupted = tx
-        .prepare("SELECT id,summary_json FROM mail_job WHERE state IN ('RUNNING','QUEUED')")?
+        .prepare(
+            "SELECT j.id,j.summary_json,
+            CASE WHEN j.receipt_scope_version=1 THEN
+              (SELECT count(*) FROM mail_message WHERE receive_job_id=j.id AND merged_into IS NULL)
+            ELSE 0 END
+            FROM mail_job j WHERE j.state IN ('RUNNING','QUEUED')",
+        )?
         .query_map([], |r| {
             let report: Report = serde_json::from_str(r.get_ref(1)?.as_str()?).unwrap_or_default();
-            Ok((r.get::<_, String>(0)?, report.wait))
+            Ok((r.get::<_, String>(0)?, report.wait, r.get::<_, u32>(2)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (key, wait) in interrupted {
+    for (key, wait, added) in interrupted {
         let t = now();
         let unknown = close_items(&tx, &key, t)?;
         let (state, note) = if unknown {
@@ -275,6 +281,7 @@ pub fn recover(db: &mut Connection) -> Result<()> {
             &Report {
                 summary: note.into(),
                 wait,
+                added,
                 ..Report::default()
             },
             t,
@@ -545,6 +552,7 @@ impl Mailbox {
             let fallback = Report {
                 summary: "收件统计保存失败，已保留完成部分。请继续收件。".to_owned(),
                 wait: report.wait,
+                added: report.added,
                 ..Report::default()
             };
             close_job(&db, &job.id, "INTERRUPTED", &fallback, now())?;
@@ -630,6 +638,7 @@ const DROP_RECEIPT: &str = "DROP TABLE IF EXISTS temp.receipt_key;
      DROP TABLE IF EXISTS temp.receipt_gpt;";
 
 pub fn release_detail(db: &Connection, job: &str) -> Result<Value> {
+    crate::receive::release_receipt(db, job)?;
     if cached_count(db, job)?.is_some() {
         db.execute_batch(DROP_RECEIPT)?;
     }

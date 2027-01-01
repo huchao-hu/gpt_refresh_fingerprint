@@ -247,7 +247,8 @@ fn direct_and_forwarded_recipients_do_not_end_each_others_wait() {
         assert_eq!(report.wait.unwrap().matched, 1);
         for (alias, subject) in [(owner, "GPT 55"), (child.as_str(), "GPT 54")] {
             let list =
-                crate::receive::messages(&m.db().unwrap(), alias, "", true, true, 0, 10).unwrap();
+                crate::receive::messages(&m.db().unwrap(), alias, None, "", true, true, (0, 10))
+                    .unwrap();
             assert_eq!(list["total"], 1);
             assert_eq!(list["items"][0]["subject"], subject);
         }
@@ -328,7 +329,8 @@ fn qq_delivery_orders_by_receipt_and_keeps_original_date_in_detail() {
     m.receive_with(&job, &mut Report::default(), |_, _, _, _| Ok(session))
         .unwrap();
     let list = |gpt, offset| {
-        crate::receive::messages(&m.db().unwrap(), &alias, "", false, gpt, offset, 1).unwrap()
+        crate::receive::messages(&m.db().unwrap(), &alias, None, "", false, gpt, (offset, 1))
+            .unwrap()
     };
     for gpt in [false, true] {
         let first = list(gpt, 0);
@@ -372,7 +374,8 @@ fn qq_delivery_summary_keeps_sent_date_without_downloading_oversize_body() {
     assert!(!String::from_utf8(sent.take())
         .unwrap()
         .contains("BODY.PEEK[]"));
-    let page = crate::receive::messages(&m.db().unwrap(), &alias, "", false, false, 0, 1).unwrap();
+    let page =
+        crate::receive::messages(&m.db().unwrap(), &alias, None, "", false, false, (0, 1)).unwrap();
     let item = &page["items"][0];
     assert_eq!(item["contentState"], "TOO_LARGE");
     assert_eq!(item["receivedAt"], 1_798_125_119_000_i64);
@@ -403,7 +406,8 @@ fn qq_delivery_wait_uses_receipt_even_when_internaldate_disagrees() {
         .unwrap();
     assert_eq!(report.added, 2);
     assert_eq!(report.wait.unwrap().matched, 1);
-    let list = crate::receive::messages(&m.db().unwrap(), &alias, "", true, false, 0, 10).unwrap();
+    let list =
+        crate::receive::messages(&m.db().unwrap(), &alias, None, "", true, false, (0, 10)).unwrap();
     assert_eq!(list["items"][0]["receivedAt"], start - 60_000);
     assert_eq!(list["items"][1]["receivedAt"], start - 61_000);
 }
@@ -431,7 +435,8 @@ fn qq_delivery_header_does_not_override_other_services() {
         m.receive_with(&job, &mut Report::default(), |_, _, _, _| Ok(session))
             .unwrap();
         let list =
-            crate::receive::messages(&m.db().unwrap(), &alias, "", false, false, 0, 10).unwrap();
+            crate::receive::messages(&m.db().unwrap(), &alias, None, "", false, false, (0, 10))
+                .unwrap();
         assert_eq!(list["items"][0]["receivedAt"], internal, "{service}");
     }
 }
@@ -876,6 +881,7 @@ fn qq_pop_wakes_wait_without_advancing_imap_then_manual_merges() {
         .unwrap()
         .contains("Body"));
     m.finish(&job, report, Ok(())).unwrap();
+    let original = job.id;
     let Reservation::Started(job) = jobs::reserve(
         &m.db().unwrap(),
         Work::Receive { alias_id: alias },
@@ -900,8 +906,8 @@ fn qq_pop_wakes_wait_without_advancing_imap_then_manual_merges() {
         m.db()
             .unwrap()
             .query_row(
-                "SELECT count(*) FROM mail_message WHERE uid=54 AND read_at>0 AND id=?",
-                [key],
+                "SELECT count(*) FROM mail_message WHERE uid=54 AND read_at>0 AND id=? AND receive_job_id=?",
+                [key, original],
                 |r| r.get::<_, u32>(0)
             )
             .unwrap(),

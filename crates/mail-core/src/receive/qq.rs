@@ -118,6 +118,7 @@ impl<'a> Watch<'a> {
                 continue;
             };
             let archive = Archive {
+                job_id: Some(&self.job.id),
                 account: &self.job.account,
                 alias: &alias,
                 folder: &self.cfg.folder,

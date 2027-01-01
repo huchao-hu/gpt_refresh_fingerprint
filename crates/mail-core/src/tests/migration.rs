@@ -36,6 +36,76 @@ fn version(db: &Connection) -> i64 {
 }
 
 #[test]
+fn receipt_scope_upgrade_preserves_v11_mail_and_login_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mail.sqlite3");
+    let mut db = Connection::open(&path).unwrap();
+    seed_v10(&db);
+    db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    db.execute_batch(include_str!("../migrate_v11.sql"))
+        .unwrap();
+    db.execute_batch(
+        "DROP TABLE mail_address_v10;
+         PRAGMA foreign_keys=ON;
+         PRAGMA user_version=11;
+         PRAGMA journal_mode=WAL;
+         INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at)
+         VALUES('old','a','RECEIVE','MANUAL','r','SUCCEEDED',1,1);
+         INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
+           received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at)
+         VALUES('old-message','a','b','INBOX',1,1,'test','old',1,42,10,0,'COMPLETE',1,1);",
+    )
+    .unwrap();
+    verify(&path, false).unwrap();
+    assert!(storage::init(&mut db, true).is_err());
+    assert_eq!(version(&db), 11);
+    // 模拟两次 ALTER 已执行、最后创建索引时失败，原库仍能以 v11 验证、重试。
+    db.execute_batch("CREATE INDEX receipt_messages ON mail_message(id)")
+        .unwrap();
+    assert!(storage::init(&mut db, false).is_err());
+    assert_eq!(version(&db), 11);
+    storage::check_schema(&db, 11).unwrap();
+    assert!(db
+        .pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))
+        .unwrap());
+    db.execute_batch("DROP INDEX receipt_messages").unwrap();
+    storage::init(&mut db, false).unwrap();
+    assert_eq!(version(&db), 12);
+    storage::init(&mut db, true).unwrap();
+    assert!(
+        db.prepare(
+            "SELECT 1 FROM pragma_index_info('receipt_messages') WHERE seqno=4 AND name='read_at'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap(),
+        "新建的收件索引须包含未读统计字段"
+    );
+    assert_eq!(
+        crate::receive::receipt_addresses(&db, "old", "", 0, 50, false).unwrap(),
+        json!({"scope":"legacy"})
+    );
+    assert!(db
+        .prepare(
+            "SELECT 1 FROM mail_message m JOIN mail_job j ON j.account_id=m.account_id
+         JOIN mail_account a ON a.id=m.account_id WHERE m.receive_job_id IS NULL
+         AND m.read_at=42 AND j.receipt_scope_version=0 AND a.imap_login_state='NORMAL'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap());
+    verify(&path, false).unwrap();
+    // 已经建立的四列索引可以继续定位邮件，只缺少未读统计的覆盖列。
+    db.execute_batch("DROP INDEX receipt_messages;
+        CREATE INDEX receipt_messages ON mail_message(receive_job_id,display_alias_id,received_at DESC,id DESC)
+        WHERE receive_job_id IS NOT NULL AND merged_into IS NULL;").unwrap();
+    storage::init(&mut db, true).unwrap();
+    db.execute_batch("DROP INDEX receipt_messages").unwrap();
+    assert!(storage::init(&mut db, false).is_err());
+    assert!(verify(&path, false).is_err());
+}
+
+#[test]
 fn cold_v10_relocation_preserves_version_until_first_writer_upgrade() {
     let dir = tempfile::tempdir().unwrap();
     let src = dir.path().join("mail.sqlite3");
@@ -81,7 +151,7 @@ fn cold_v10_relocation_preserves_version_until_first_writer_upgrade() {
         .filter(|f| {
             f.file_name()
                 .to_string_lossy()
-                .starts_with("mail.before-v11-")
+                .starts_with("mail.before-v12-")
         })
         .collect();
     assert_eq!(backups.len(), 1);
@@ -155,7 +225,7 @@ fn v10_upgrade_stops_on_corrupt_backup_or_insufficient_pages() {
         .find(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("mail.before-v11-")
+                .starts_with("mail.before-v12-")
         })
         .unwrap()
         .path();

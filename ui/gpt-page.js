@@ -3,27 +3,117 @@ window.createGptPage = function (core) {
   "use strict";
   const {state, find, draw, message, pageSize} = core;
   const M = window.GptModel;
+  const notices = state.notices = window.createGptNotices(state);
   const searchDelay = 100;
   let readVersion = 0, pendingRead, searchTimer, recheckQueued = false;
   // 从事件到列表确认之间的临时保护，与可关闭的报告分开。
   const unsaved = new Map(), isolated = new Set();
+  const pendingEdits = new Map();
+  // 本地报告仅向页面提供当页。普通列表上的单项操作按需确认一次，迟到的答复不能覆盖新结果。
+  function supersede(id,recovery) {
+    const batch = state.batchReport;
+    if (!batch) return;
+    if (!batch.scope || batch.history.has(id) || batch.historyEdits.has(id)) {
+      pendingEdits.delete(id);
+      return M.supersedeResult(batch,id,recovery);
+    }
+    if (batch.counts.failed <= Math.max(batch.history.size,batch.historyEdits.size)) return;
+    const {taskId} = batch;
+    const pending = pendingEdits.get(id);
+    if (pending?.taskId === taskId) {
+      pending.recovery = recovery;
+      return;
+    }
+    const edit = {taskId,recovery};
+    pendingEdits.set(id,edit);
+    core.api("scopeFailureMember",{taskId,id}).then(found => {
+      if (!found || pendingEdits.get(id) !== edit || state.batchReport?.taskId !== taskId) return;
+      M.supersedeResult(state.batchReport,id,edit.recovery,true);
+      if (state.active && state.failureView && find(id)) draw(id);
+    }).catch(() => {}).finally(() => {
+      if (pendingEdits.get(id) === edit) pendingEdits.delete(id);
+    });
+  }
   function resetSelection() {
     state.selected.clear();
+    state.scope = null;
+    state.selectionVersion = (state.selectionVersion || 0) + 1;
+  }
+  function setScopeTotal(total) {
+    const scope = state.scope;
+    if (total <= scope.excluded.size) resetSelection();
+    else scope.total = total;
+  }
+  function reconcileScope(report) {
+    if (!state.scope) return;
+    const {counts,skipped} = report;
+    // 每次从原始总数结算，重复通知不多扣。需登录仍属于可选范围。
+    const removed = counts.invalid + counts.official + counts.skip - skipped.login;
+    const total = report.total - removed + state.scope.excluded.size;
+    if (total === state.scope.total) return;
+    setScopeTotal(total);
+    if (state.active && state.busy) core.selection(state.items,state.matched);
+  }
+  // 表头会另扣手动排除项。已移出筛选的排除项仍保留原勾选意图，但不能重复扣减。
+  function reconcilePageSelection(accounts,visible,request,matched,pages) {
+    const scope = state.scope;
+    if (!scope || state.busy || (scope.mode === "all" && (request.filter || request.query.trim()))) return;
+    const report = state.report;
+    if (scope.excluded.size && report?.anchor && matched < state.matched &&
+        report.anchor.page === state.page && report.anchor.filter === request.filter &&
+        report.anchor.query === request.query) {
+      const id = report.ids[0];
+      if (scope.excluded.has(id) && find(id) && !visible.has(id)) (scope.outside ??= new Set()).add(id);
+    }
+    let unavailable = 0, selected = 0;
+    for (const a of accounts) {
+      if (M.selectable(a)) {
+        scope.outside?.delete(a.id);
+        if (!scope.excluded.has(a.id)) selected++;
+      } else {
+        unavailable++;
+        if (scope.excluded.has(a.id)) (scope.outside ??= new Set()).add(a.id);
+      }
+    }
+    if (pages === 1) return setScopeTotal(selected + scope.excluded.size);
+    const limit = matched - Math.max(scope.unavailable,unavailable) + (scope.outside?.size || 0);
+    setScopeTotal(Math.min(scope.total,limit));
+  }
+  // 临时失败列表有自己的页码。进出时清空选择，避免把另一视图的账号带进来。
+  function leaveFailures() {
+    if (!state.failureView) return false;
+    if (state.batchReport?.scope) state.batchReport.history.clear();
+    Object.assign(state,state.failureView);
+    state.failureView = null;
+    resetSelection();
+    return true;
+  }
+  function toggleFailures() {
+    if (!leaveFailures()) {
+      if (!M.failureCount(state.batchReport)) return;
+      state.failureView = {query:state.query,filter:state.filter,page:state.page};
+      resetSelection();
+      state.query = state.filter = "";
+      state.page = 1;
+    }
+    return changePage();
   }
   function isolatedSummary(a) {
     const {email,note,method,sms,payment,plan,planAt,token,trial,loginAt,refreshedAt,expiresAt} = a;
     return {damaged:true,email,note,method,sms,payment,plan,planAt,token,trial,loginAt,refreshedAt,expiresAt};
   }
-  // 关闭只影响本页的同一次尝试，不存错误原文。刷新晚于关闭时再绑定实际发生时间。
+  // 登录提示沿用当前卡片的生命周期，检查提示按账号、检查类型和本次尝试记录。
   function dismissIssue(a) {
     const context = M.resultContext(a,state);
     const issue = M.lastIssue(a,context);
-    if (issue) a.dismissedIssue = {kind:issue.kind,stamp:issue.stamp,pending:!!context.report?.syncing};
+    if (!issue) return;
+    if (issue.kind !== "login") return notices.dismissCheck(a,context,issue);
+    a.dismissedIssue = {kind:issue.kind,stamp:issue.stamp,pending:!!context.report?.syncing};
   }
   function keepDismissed(a) {
     const previous = find(a.id)?.dismissedIssue;
-    if (!previous) return;
-    const issue = M.lastIssue(a,{});
+    if (previous?.kind !== "login") return;
+    const issue = M.lastIssue(a,M.resultContext(a,state));
     if (issue?.kind === previous.kind && (previous.pending || previous.stamp === issue.stamp)) {
       a.dismissedIssue = {kind:issue.kind,stamp:issue.stamp};
     }
@@ -57,12 +147,16 @@ window.createGptPage = function (core) {
       unsaved.delete(row.id);
     }
     if (!M.blocked(row)) return false;
-    state.selected.delete(row.id);
+    const removed = state.selected.delete(row.id);
     const {draft,dismiss} = core.dialogs;
     if (!keepDialog && (draft?.id === row.id || (draft?.batch && draft.ids.includes(row.id)))) dismiss(true);
     const index = state.items.findIndex(a => a.id === row.id);
-    if (index < 0) return false;
+    if (index < 0) return removed;
     const a = state.items[index];
+    if (state.scope && M.isSelected(a,state)) {
+      // 已停用的记录已离开可选范围，不能再把它当作手动排除项扣一次。
+      setScopeTotal(state.scope.total-1);
+    }
     if (row.reason === "isolated") {
       isolated.add(a.id);
       state.items[index] = isolatedSummary(a);
@@ -72,8 +166,9 @@ window.createGptPage = function (core) {
     }
     return true;
   }
-  function replacePage(data) {
-    const {accounts,total,matched,damaged,page,pages} = data;
+  function replacePage(data, request, scopeFailures) {
+    const {accounts,total,damaged} = data;
+    let {matched,page,pages} = data;
     if (!Array.isArray(accounts) || accounts.length > pageSize ||
         ![total,matched,damaged,page,pages].every(Number.isSafeInteger) ||
         page < 1 || page > pages || matched > total || damaged > total ||
@@ -81,16 +176,39 @@ window.createGptPage = function (core) {
         accounts.length !== Math.min(pageSize,matched-(page-1)*pageSize)) {
       throw "账号分页数据异常，请重新读取";
     }
+    if (request.reportIds) {
+      // 跨页过滤只使用本批编号。拒绝其他视图迟到或不匹配的结果。
+      const ids = request.reportIds;
+      if (page !== 1 || pages !== 1) throw "本批失败记录读取异常，请重试";
+      let next = 0;
+      for (const a of accounts) {
+        const position = a.damaged ? next : ids.indexOf(a.id,next);
+        if (position < 0 || position >= ids.length) throw "本批失败记录读取异常，请重试";
+        next = position+1;
+      }
+      matched = Math.max(scopeFailures?.total || 0,M.failureCount(state.batchReport));
+      pages = Math.max(1,Math.ceil(matched/pageSize));
+      page = scopeFailures?.page ?? Math.min(state.page,pages);
+      if (scopeFailures) {
+        const report = state.batchReport;
+        report.history = new Map(scopeFailures.rows.map(row => {
+          const edit = report.historyEdits.get(row.id);
+          return [row.id,edit ? {...row,...edit} : row];
+        }));
+      }
+    }
     // 同一页刷新时剔除不再命中的选择。页码变化不应清掉其他页的选择。
     const visible = new Set(accounts.map(a => a.id));
     const damagedEmails = new Set();
     let unreadable = 0;
-    if (!matched) resetSelection();
-    else if (state.total === total && matched < state.matched) {
+    if (!matched && (!total || state.scope?.mode !== "all")) resetSelection();
+    else if (request.reportIds) {
+      for (const id of request.reportIds) if (!visible.has(id)) state.selected.delete(id);
+    } else if (state.total === total && matched < state.matched) {
       for (const a of state.items) if (!visible.has(a.id)) state.selected.delete(a.id);
     }
     for (const [index,a] of accounts.entries()) {
-      const row = state.report?.superseded?.has(a.id) ? null : state.report?.byId.get(a.id);
+      const row = M.reportEntry(a.id,state);
       // 页面查询不解密会话。若本次操作才识别出损坏，把这条摘要降为只读。
       if (!a.damaged && isolated.has(a.id)) {
         accounts[index] = isolatedSummary(a);
@@ -122,11 +240,14 @@ window.createGptPage = function (core) {
     if (damagedEmails.size) {
       for (const [id,item] of state.selected) if (damagedEmails.has(item.email)) state.selected.delete(id);
     }
+    notices.confirm(accounts);
+    reconcilePageSelection(accounts,visible,request,matched,pages);
     state.logoutCount = data.logoutCount || 0;
     state.subscriptions = data.subscriptions || null;
     Object.assign(state,{items:accounts,total,matched,damaged:damaged+unreadable,page,pages});
   }
   function clearPage() {
+    if (state.batchReport?.processed != null) state.batchReport.byId.clear();
     state.items = [];
     state.subscriptions = null;
     state.total = state.matched = state.damaged = 0;
@@ -166,7 +287,7 @@ window.createGptPage = function (core) {
     return refresh(locate);
   }
   function search(input, inputType) {
-    if (state.privacy || state.query === input.value) return;
+    if (state.privacy || state.failureView || state.query === input.value) return;
     state.query = input.value;
     state.page = 1;
     resetSelection();
@@ -175,18 +296,46 @@ window.createGptPage = function (core) {
   function submitSearch() {
     if (searchTimer && !state.privacy) refresh();
   }
-  // 同一条件下并发的刷新合并为一次读取和一次最终核对。
+  // 进度通知不改变查询条件。慢读先显示有效结果，期间的通知最多合并成一次补读。
+  function refreshProgress() {
+    if (searchTimer || !state.active) return;
+    if (state.failureView && state.batchReport.scope && !state.loading && !state.error) {
+      const report = state.batchReport;
+      const expected = Math.min(pageSize,report.counts.failed - (state.page-1)*pageSize);
+      if (report.history.size >= expected) return;
+    }
+    if (pendingRead) pendingRead.progress = true;
+    else refresh();
+  }
+  // 翻页、筛选和明确刷新仍须让旧结果失效。
   function refresh(locate, recheck = false) {
     if (!state.active) return Promise.resolve();
     clearTimeout(searchTimer);
     searchTimer = null;
     readVersion++;
+    if (state.failureView && !M.failureCount(state.batchReport)) {
+      leaveFailures();
+      if (!state.loading) {
+        state.loading = true;
+        clearPage();
+        draw();
+      }
+    }
     const request = {query:state.query,filter:state.filter || null,page:state.page};
+    const scopeFailureId = state.failureView && state.batchReport.scope ? state.batchReport.taskId : null;
+    if (state.failureView && !scopeFailureId) {
+      const visible = M.reportPage(state.batchReport.failures,state.page,pageSize);
+      state.page = visible.current;
+      request.page = 1;
+      request.reportIds = visible.rows;
+    }
     if (locate) request.locate = locate;
     // 搜索词可以被替换，手动复核要保留到下一次真正发出请求。
     recheckQueued ||= recheck;
     const current = pendingRead ??= {};
+    current.progress = false;
     current.request = request;
+    current.scopeFailureId = scopeFailureId;
     if (state.loading && !current.timer) {
       current.timer = setTimeout(() => {
         if (pendingRead !== current || !state.loading || !state.active) return;
@@ -221,11 +370,22 @@ window.createGptPage = function (core) {
             current.request.recheck = true;
             recheckQueued = false;
           }
-          const data = await core.dialogs.subscriptions.readList(current.request);
+          let request = current.request, scopeFailures;
+          if (current.scopeFailureId) {
+            scopeFailures = await core.api("scopeFailures",{taskId:current.scopeFailureId,page:request.page});
+            if (seq !== readVersion || pendingRead !== current) continue;
+            if (!Array.isArray(scopeFailures.rows) || !scopeFailures.rows.length || scopeFailures.rows.length > pageSize ||
+                !Number.isSafeInteger(scopeFailures.total) || !Number.isSafeInteger(scopeFailures.page) ||
+                scopeFailures.page < 1 || scopeFailures.page > Math.ceil(scopeFailures.total/pageSize)) {
+              throw "本批失败记录读取异常，请重试";
+            }
+            request = {...request,page:1,reportIds:scopeFailures.rows.map(row => row.id)};
+          }
+          const data = await core.dialogs.subscriptions.readList(request);
           if (seq !== readVersion || pendingRead !== current) continue;
           if (data.readOnly && !state.locked) { resetSelection(); core.dialogs.dismiss(true); }
           state.locked = data.readOnly;
-          replacePage(data);
+          replacePage(data,request,scopeFailures);
           timing = data.timing;
           state.error = "";
         } catch (err) {
@@ -236,6 +396,7 @@ window.createGptPage = function (core) {
           if (!["edit","settings"].includes(core.dialogs.draft?.type) && !core.dialogs.sessions.hasResult) core.dialogs.dismiss(true);
         }
         state.loading = false;
+        state.syncingBatch = false;
         if (state.report) state.report.syncing = false;
         draw();
         core.dialogs.sync();
@@ -243,11 +404,15 @@ window.createGptPage = function (core) {
         break;
       }
     } finally {
-      if (pendingRead === current) stopReading();
+      if (pendingRead === current) {
+        stopReading();
+        if (current.progress && state.busy && !state.error) refreshProgress();
+      }
     }
   }
   function close() {
     readVersion++;
+    state.syncingBatch = false;
     stopReading();
     recheckQueued = false;
     clearTimeout(searchTimer);
@@ -256,7 +421,8 @@ window.createGptPage = function (core) {
     clearPage();
   }
   return {
-    changePage, refresh, retryRead, search, submitSearch, close, resetSelection, dismissIssue, restrictActions,
+    changePage, refresh, refreshProgress, retryRead, search, submitSearch, close, resetSelection, reconcileScope, dismissIssue, restrictActions,
+    toggleFailures, leaveFailures, supersede,
     get slow() { return !!pendingRead?.slow; },
     get version() { return readVersion; },
     get pending() { return !!pendingRead || !!searchTimer; },

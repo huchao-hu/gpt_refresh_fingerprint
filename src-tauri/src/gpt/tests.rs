@@ -73,6 +73,23 @@ fn local_diagnostics_use_only_stage_and_numeric_samples() {
 }
 
 #[test]
+fn report_failure_keeps_its_original_timestamp_for_card_history() {
+    let before = now();
+    let result = TaskResult::error(TaskFailure::Restricted).with_reason(Reason::TrialRestricted);
+    let row = json!(result);
+    assert_eq!(row["reason"], "trialRestricted");
+    assert!((before..=now()).contains(&row["recordedAt"].as_u64().unwrap()));
+    assert_eq!(json!(result), row);
+    for other in [
+        TaskResult::trial(false),
+        TaskResult::skipped(model::SkipReason::LoginRequired),
+        TaskResult::error(TaskFailure::Cancelled),
+    ] {
+        assert!(json!(other).get("recordedAt").is_none());
+    }
+}
+
+#[test]
 fn report_finalizes_by_actual_outcomes_and_progress_matches_final_row() {
     let row = ReportRow {
         id: "a".into(),

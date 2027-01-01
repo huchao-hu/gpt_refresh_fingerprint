@@ -33,9 +33,14 @@
   const loginOnly = a => a?.status === "retired" || a?.status === "officialDisabled";
   const invalidSession = a => !!a && (a.retirementUnsaved || (a.hasSession && a.token?.value === false));
   const selectable = a => !!a && !a.damaged && !loginOnly(a) && !invalidSession(a) && !a.logoutUnsaved;
+  const isSelected = (a,state) => selectable(a) && (state.scope ?
+    !state.scope.excluded.has(a.id) : state.selected.has(a.id));
+  const failureCount = report => report?.scope ? report.counts.failed : report?.failures.length || 0;
   const awaitingLogin = a => a.status === "pending" && !a.hasSession && (a.logoutUnsaved || validStamp(a.loginAt));
+  // 汇总先于列表返回，旧卡片在状态确认前仍然只读。
+  const actionsLocked = state => !!(state.busy || state.syncingBatch || state.sessionBusy || state.readOnly);
   const canManageSessions = (a,state) => canCheck(a,"token") &&
-    !state.busy && !state.sessionBusy && !state.readOnly && !state.loading && !state.error;
+    !actionsLocked(state) && !state.loading && !state.error;
   // 复制本地资料与账号是否允许检查、编辑无关。隔离和隐私保护始终优先。
   function canCopy(a, field, state) {
     if (!a || a.damaged || state.privacy) return false;
@@ -43,6 +48,7 @@
     return !state.readOnly && (field === "password" ? !!a.hasPassword : field === "mfa" && !!a.hasMfa);
   }
   const official = row => row?.reason === "officialDisabled" || row?.reason === "officialUnsaved";
+  const issueRow = row => row?.outcome === "failed" || row?.outcome === "cancelled";
   const blocked = row => official(row) || ["retired","isolated","invalidSession","invalidSessionUnsaved"].includes(row?.reason);
   function officialLabel(code) {
     if (code === "account_deleted") return "官方已删除账号";
@@ -58,21 +64,42 @@
     if (kind === "trial") return value ? "有试用资格" : "无试用资格";
     return value ? "Token 有效" : "Token 失效";
   }
+  function reportFor(id,state) {
+    const current = state.report;
+    if (current && !current.batch && current.ids[0] === id) return current;
+    return state.batchReport || (current?.batch ? current : null);
+  }
+  // 索引的初值是等待中的原始序号。收到结果后就地替换，失败则移到 history。
+  const awaitingResult = (report,id) => typeof report?.byId?.get(id) === "number";
+  function completedRow(report,id) {
+    const value = report.byId.get(id);
+    return typeof value === "number" ? undefined : value;
+  }
+  function entryFor(r,id) {
+    const entry = r?.byId ? completedRow(r,id) || r.history?.get(id) : r?.rows.find(row=>row.id===id);
+    return entry?.superseded ? undefined : entry;
+  }
+  function reportEntry(id,state) {
+    return entryFor(reportFor(id,state),id);
+  }
   function resultContext(a, state) {
-    const r = state.report?.superseded?.has(a.id) ? null : state.report;
+    const r = reportFor(a.id,state);
     const stage = state.stageId !== a.id ? "" : state.stage === "trialAuth" ? "trial" : state.stage;
-    const report = r && !r.batch && r.ids[0] === a.id ? r : null;
-    const entry = r?.byId ? r.byId.get(a.id) :
-      r?.batch ? r.rows.find(row => row.id === a.id) : report?.rows[0];
-    const confirmed = !state.busy && !r?.syncing && (entry?.outcome === "yes" || entry?.outcome === "no") ? r.kind : "";
-    const activeKind = state.busy && state.stageId === a.id && r?.remaining?.has(a.id) ? r.kind : "";
-    return {stage,activeKind,report,row:report && entry,entry,kind:entry && r.kind,confirmed,privacy:state.privacy};
+    const report = r && !r.batch ? r : null;
+    const entry = entryFor(r,a.id);
+    const confirmed = !(state.busy && r===state.report) && !r?.syncing &&
+      (entry?.outcome === "yes" || entry?.outcome === "no") ? r.kind : "";
+    const pending = state.busy && r?.batch && r === state.report && !entry &&
+      (r.scope || awaitingResult(r,a.id));
+    const checking = pending && a[r.kind]?.interrupted && a[r.kind].attemptedAt >= r.startedAt;
+    const activeKind = state.busy && (checking || (state.stageId === a.id && awaitingResult(r,a.id))) ? r.kind : "";
+    return {stage:checking ? r.kind : stage,activeKind,report,row:report && entry,entry,kind:entry && r.kind,
+      issueReport:issueRow(entry) ? r : null,confirmed,privacy:state.privacy};
   }
   // 两项检查独立保留最近一次明确结论。失败时间只用于下方提示。
   function checkResult(a, kind, {stage,entry,kind:task,confirmed}) {
     const h = a[kind], token = kind === "token";
     const known = result(kind,h.value);
-    const failed = entry?.outcome === "failed" || entry?.outcome === "cancelled";
     const loginFailed = a.loginError && validStamp(a.loginAttemptedAt) && a.loginAttemptedAt > (h.checkedAt || 0);
     const earlierTrial = !token && validStamp(a.loginAt) && h.checkedAt < a.loginAt;
     const pending = a.dismissedIssue?.pending && a.dismissedIssue.kind;
@@ -82,8 +109,9 @@
     const previous = !invalid && (loginOnly(a) || loginFailed || earlierTrial || precheckFailed ||
       pending === kind || pending === "login" || !!h.error || h.restricted ||
       awaitingLogin(a) ||
-      stage === kind || (failed && (task === kind || task === "login")));
+      stage === kind || (issueRow(entry) && (task === kind || task === "login")));
     if (!known || !validStamp(h.checkedAt)) {
+      if (stage === kind && h.interrupted) return latest(a,kind,stage);
       const text = previous || h.checkedAt ? (token ? "Token 未确认" : "试用未确认") : latest(a,kind,"").text;
       return {text,tone:""};
     }
@@ -94,9 +122,9 @@
   // 报告先于列表返回时，只使用本次报告的结论，不挪用旧的尝试时间。
   function lastIssue(a,{entry,kind,report,activeKind}) {
     if (entry && blocked(entry)) return null;
-    if (entry?.outcome === "failed" || entry?.outcome === "cancelled") {
+    if (issueRow(entry)) {
       const stamp = kind === "login" ? a.loginAttemptedAt : a[kind].attemptedAt;
-      return {kind,stamp:report?.syncing || entry.local ? 0 : stamp,error:entry.text,
+      return {kind,stamp:entry.recordedAt || (report?.syncing || entry.local ? 0 : stamp),error:entry.text,
         cancelled:entry.outcome === "cancelled",restricted:entry.reason === "trialRestricted"};
     }
     // 活动项已预写中断恢复记录。只有任务结束或退出后才能把它作为失败提示。
@@ -123,9 +151,10 @@
   }
   function reportState(report) {
     const {counts} = report;
-    const pending = Math.max(0, report.total - report.rows.length);
+    const processed = report.processed ?? report.rows.length;
+    const pending = Math.max(0, report.total - processed);
     const cancelled = !(pending && report.error) && (!!counts.cancelled || (pending > 0 && !!report.cancelled));
-    return {counts, pending, cancelled};
+    return {counts, processed, pending, cancelled};
   }
   // 表单已有列名，短文案与卡片使用同一套结果判断。
   function latest(a, kind, stage, compact = false) {
@@ -154,55 +183,123 @@
     } catch { return false; }
   }
   function emptyTotals() {
-    return { counts:{yes:0,no:0,skip:0,failed:0}, plans:{token:0,missing:0,renewed:0},
-      skipped:{retired:0,officialDisabled:0,isolated:0}, retryable:0 };
+    return { counts:{yes:0,no:0,invalid:0,official:0,skip:0,failed:0}, plans:{token:0,missing:0,renewed:0},
+      skipped:{login:0,retired:0,officialDisabled:0,isolated:0}, failures:[], history:new Map() };
   }
-  function reportData(rows = []) {
+  // 两种检查沿用原始结果。先判断是否实际执行，同一个原因不会重复计入失败。
+  function reportBucket(kind,row) {
+    if (row.outcome === "skip" || row.outcome === "cancelled") return row.outcome;
+    if (official(row)) return "official";
+    if (row.reason === "invalidSession" || row.reason === "invalidSessionUnsaved" ||
+        (kind === "token" && row.outcome === "no")) return "invalid";
+    return row.outcome;
+  }
+  function reportData(rows = [], expectedIds = []) {
     const data = { rows:[], byId:new Map(), ...emptyTotals() };
+    expectedIds.forEach((id,position)=>data.byId.set(id,position));
     for (const row of rows) addResult(data,row);
     return data;
   }
-  // 完成后明细仅需邮箱。可重选的失败项保留按钮条件，其他快照和未开始的编号立即释放。
-  function compactReport(report) {
-    report.remaining = null;
+  // 汇总只需统计和失败历史。当前页保留少量结果，防止列表尚未同步时丢失状态。
+  function compactReport(report, visible = []) {
+    report.positions = null;
     if (!report.batch) return;
+    const summary = new Map();
+    report.processed = report.rows.length;
     report.ids = [];
-    if (report.retryable === report.total) return;
-    const retry = new Map();
-    for (const row of report.rows) {
-      const item = report.people.get(row.id);
-      if (!item) continue;
-      if (row.outcome === "failed" && !blocked(row)) retry.set(row.id,item);
-      else row.email = item.email;
+    report.rows = [];
+    for (const {id} of visible) {
+      const row = completedRow(report,id);
+      if (row) summary.set(id,blocked(row) ? row : {outcome:row.outcome});
     }
-    report.people = retry;
+    report.byId = summary;
   }
-  // 完成事件和最终回复通常完全相同。只补缺失的尾部，顺序或内容变化时以最终回复为准。
+  function supersedeResult(batch,id,recovery,confirmed = false) {
+    batch?.byId.delete(id);
+    const history = batch?.history.get(id);
+    // 仅原失败名单中的账号需要跨页保留变更。
+    if (!history && !(batch?.scope && (confirmed || batch.historyEdits.has(id)))) return;
+    const edit = {superseded:true,...recovery};
+    if (batch.scope) batch.historyEdits.set(id,edit);
+    if (history) {
+      delete history.recoveredAt;
+      delete history.ineligible;
+      delete history.dismissed;
+      Object.assign(history,edit);
+    }
+    return history;
+  }
+  function sameResult(seen,row) {
+    return row && seen.id === row.id && seen.outcome === row.outcome && seen.text === row.text &&
+      seen.planSource === row.planSource && seen.renewed === row.renewed && seen.reason === row.reason &&
+      seen.officialReason === row.officialReason && seen.officialAt === row.officialAt &&
+      seen.invalidAt === row.invalidAt && seen.recordedAt === row.recordedAt;
+  }
+  // 进度按送达顺序展示，最终回复按原顺序返回。只有真实更正才重建统计。
   function finishReport(data,rows = []) {
-    const matched = data.rows.length <= rows.length && data.rows.every((seen,i) => {
-      const row = rows[i];
-      return row && seen.id === row.id && seen.outcome === row.outcome && seen.text === row.text &&
-        seen.planSource === row.planSource && seen.renewed === row.renewed && seen.reason === row.reason &&
-        seen.officialReason === row.officialReason && seen.officialAt === row.officialAt && seen.invalidAt === row.invalidAt;
-    });
+    const {positions} = data;
+    data.positions = null;
+    const matched = data.rows.length <= rows.length && data.rows.every((seen,i) =>
+      sameResult(seen,rows[positions?.[i] ? positions[i]-1 : i]));
     if (!matched) {
       data.rows.length = 0;
       data.byId.clear();
       Object.assign(data,emptyTotals());
     }
-    for (let i = data.rows.length; i < rows.length; i++) addResult(data,rows[i]);
+    const firstNew = data.rows.length;
+    // 乱序时漏报的可能是中间一项，按编号去重，只把缺项追加到末尾。
+    if (firstNew < rows.length) {
+      for (let i = positions ? 0 : firstNew; i < rows.length; i++) addResult(data,rows[i]);
+    }
+    return firstNew;
+  }
+  function addProgress(data,row) {
+    const next = data.rows.length;
+    const position = data.byId.get(row.id);
+    if (typeof position !== "number") return false;
+    // 顺序一致时零分配。仅发生换位才分配位置表，0 表示原位。
+    if (position !== next) {
+      data.positions ??= new Uint32Array(data.total);
+      data.positions[next] = position + 1;
+    }
+    // 事件反序列化会重复创建相同的编号和提示。只复用字符串，不修改外部事件。
+    if (data.batch && (row.outcome === "yes" || row.outcome === "no")) {
+      const last = data.rows[next-1]?.text;
+      row = {...row,id:data.ids[position],text:last === row.text ? last : row.text};
+    }
+    appendResult(data,row);
+    return true;
   }
   function addResult(data, row) {
-    if (!row || data.byId.has(row.id)) return;
+    if (!row || completedRow(data,row.id) || data.history.has(row.id)) return;
+    appendResult(data,row);
+  }
+  function appendResult(data,row) {
     const {counts, plans} = data;
-    data.byId.set(row.id,row);
-    data.rows.push(row);
-    if (row.outcome === "cancelled" || Object.hasOwn(counts,row.outcome)) {
-      counts[row.outcome] = (counts[row.outcome] || 0) + 1;
+    const bucket = reportBucket(data.kind,row);
+    // 本批失败从收到结果时就只存一份必要字段。结束时无需再遍历或复制整批失败记录。
+    if (bucket === "failed") {
+      const {id,outcome,reason,recordedAt} = row;
+      if (!row.local) {
+        const last = data.rows.at(-1)?.text;
+        const text = last === row.text ? last : row.text;
+        row = reason ? {id,outcome,reason,text,recordedAt} : {id,outcome,text,recordedAt};
+      }
+      data.failures.push(id);
+      data.byId.delete(id);
+      data.history.set(id,row);
+    } else {
+      data.byId.set(row.id,row);
     }
-    if (row.outcome === "skip" && Object.hasOwn(data.skipped,row.reason)) data.skipped[row.reason]++;
-    if (row.outcome === "failed" && !blocked(row)) data.retryable++;
-    if (row.outcome !== "yes") return;
+    data.rows.push(row);
+    if (bucket === "cancelled" || Object.hasOwn(counts,bucket)) {
+      counts[bucket] = (counts[bucket] || 0) + 1;
+    }
+    if (bucket === "skip") {
+      const why = row.reason || "login";
+      if (Object.hasOwn(data.skipped,why)) data.skipped[why]++;
+    }
+    if (bucket !== "yes") return;
     if (row.planSource === "token" || row.planSource === "missing") plans[row.planSource]++;
     if (row.renewed) plans.renewed++;
   }
@@ -210,7 +307,8 @@
     return [plans.renewed && "已续期 "+plans.renewed, plans.token && "登录会话返回套餐 "+plans.token,
       plans.missing && "套餐未获取 "+plans.missing].filter(Boolean).join("　");
   }
-  window.GptModel = Object.freeze({ key, labels, associations, picked, reportPage, selectable, loginOnly, official,
-    officialLabel, blocked, awaitingLogin, canManageSessions, canCheck, canCopy, checkResult, lastIssue, validStamp,
-    resultContext, previousFailure, reportState, latest, result, validProxy, reportData, finishReport, compactReport, addResult, planSummary });
+  window.GptModel = Object.freeze({ key, labels, associations, picked, reportPage, selectable, isSelected, failureCount, loginOnly, official,
+    officialLabel, blocked, issueRow, awaitingLogin, actionsLocked, canManageSessions, canCheck, canCopy, checkResult, lastIssue, validStamp,
+    resultContext, reportEntry, previousFailure, reportState, latest, result, validProxy, reportData, finishReport, compactReport,
+    supersedeResult, awaitingResult, addProgress, addResult, planSummary });
 })();

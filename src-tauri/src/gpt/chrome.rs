@@ -171,11 +171,33 @@ impl CookieStore for CurlCookies {
 pub(super) struct Client {
     http: wreq::Client,
     cookies: Arc<Jar>,
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl Client {
+    pub fn runtime() -> R<tokio::runtime::Runtime> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "无法初始化浏览器指纹请求".into())
+    }
+
     pub fn new(proxy: &str, device: &str, fingerprint: Fingerprint, cookie: &str) -> R<Self> {
+        let runtime = Self::runtime()?;
+        let mut client = {
+            let _entered = runtime.enter();
+            Self::on_runtime(proxy, device, fingerprint, cookie)?
+        };
+        client.runtime = Some(runtime);
+        Ok(client)
+    }
+
+    pub fn on_runtime(
+        proxy: &str,
+        device: &str,
+        fingerprint: Fingerprint,
+        cookie: &str,
+    ) -> R<Self> {
         let _stage = metrics::start(metrics::Stage::ClientPrepare);
         let cookies = Arc::new(Jar::default());
         for (origin, domain) in [
@@ -207,12 +229,7 @@ impl Client {
             };
             cookies.add(format!("{name}={value}; Path=/; Secure{domain}"), CHAT);
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "无法初始化浏览器指纹请求")?;
         let http = {
-            let _entered = runtime.enter();
             let mut builder = wreq::Client::builder()
                 .emulation(emulation(&fingerprint)?)
                 .cookie_provider(CurlCookies(Arc::clone(&cookies)))
@@ -239,7 +256,7 @@ impl Client {
         Ok(Self {
             http,
             cookies,
-            runtime,
+            runtime: None,
         })
     }
 
@@ -279,39 +296,37 @@ impl Client {
         Ok(outgoing)
     }
 
-    fn execute(&self, request: RequestBuilder<'_>) -> Result<Response, SendError> {
+    async fn execute(&self, request: RequestBuilder<'_>) -> Result<Response, SendError> {
         let url = Url::parse(&request.url).map_err(|_| SendError::Other("请求地址无效".into()))?;
         if !allowed(&url) || request.body.len() > MAX_BODY {
             return Err(SendError::Other("浏览器指纹请求超出允许范围".into()));
         }
         let outgoing = self.outgoing(request).map_err(SendError::Other)?;
-        self.runtime.block_on(async {
-            let response = {
-                let _stage = metrics::start(metrics::Stage::Request);
-                outgoing.send().await?
-            };
-            let status = response.status();
-            let headers = response.headers().clone();
-            let _stage = metrics::start(metrics::Stage::ResponseRead);
-            let mut body = Vec::with_capacity(
-                response
-                    .content_length()
-                    .unwrap_or(4096)
-                    .min(MAX_BODY as u64) as usize,
-            );
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
-                    return Err(SendError::Other("浏览器指纹响应内容过大".into()));
-                }
-                body.extend_from_slice(&chunk);
+        let response = {
+            let _stage = metrics::start(metrics::Stage::Request);
+            outgoing.send().await?
+        };
+        let status = response.status();
+        let headers = response.headers().clone();
+        let _stage = metrics::start(metrics::Stage::ResponseRead);
+        let mut body = Vec::with_capacity(
+            response
+                .content_length()
+                .unwrap_or(4096)
+                .min(MAX_BODY as u64) as usize,
+        );
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if chunk.len() > MAX_BODY.saturating_sub(body.len()) {
+                return Err(SendError::Other("浏览器指纹响应内容过大".into()));
             }
-            Ok(Response {
-                status,
-                headers,
-                body: Cursor::new(body),
-            })
+            body.extend_from_slice(&chunk);
+        }
+        Ok(Response {
+            status,
+            headers,
+            body: Cursor::new(body),
         })
     }
 }
@@ -368,7 +383,16 @@ impl<'a> RequestBuilder<'a> {
     }
     pub fn send_classified(self) -> Result<Response, SendError> {
         let client = self.client;
-        client.execute(self)
+        let runtime = client
+            .runtime
+            .as_ref()
+            .ok_or_else(|| SendError::Other("同步请求缺少执行环境".into()))?;
+        runtime.block_on(client.execute(self))
+    }
+    pub async fn send_async(self) -> R<Response> {
+        self.client.execute(self).await.map_err(|err| match err {
+            SendError::Timeout(message) | SendError::Other(message) => message,
+        })
     }
 }
 

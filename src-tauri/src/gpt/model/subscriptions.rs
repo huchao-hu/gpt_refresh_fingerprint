@@ -38,7 +38,7 @@ pub(in crate::gpt) use schedule::scan;
 #[cfg(test)]
 use schedule::{due, select};
 use settings::Config;
-pub(in crate::gpt) use settings::{limits, save_settings, Limits, Settings};
+pub(in crate::gpt) use settings::{check_concurrency, limits, save_settings, Limits, Settings};
 
 const ACCOUNT_TRIGGER: &str = include_str!("subscriptions/account_changed.sql");
 const SCHEMA: &str = concat!(

@@ -1,7 +1,7 @@
 use super::*;
 use tauri::ipc::{InvokeBody, Request, Response};
 
-const KEYS: [&str; 15] = [
+const KEYS: [&str; 16] = [
     "cg_privacy",
     "cg_view_mode",
     "cg_retired_view_mode",
@@ -15,6 +15,7 @@ const KEYS: [&str; 15] = [
     "cg_mail_master_order_v1",
     "cg_plan_interval_minutes",
     "cg_plan_badges_v1",
+    "cg_gpt_dismissed_v1",
     "aegis.update",
     "aegis.pendingReleaseNotes",
 ];

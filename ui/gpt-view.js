@@ -6,6 +6,10 @@
     add: "M5 12h14M12 5v14",
     hand: "M8 11V4a1.5 1.5 0 013 0v6-3a1.5 1.5 0 013 0v3-2a1.5 1.5 0 013 0v3-1a1.5 1.5 0 013 0v4a7 7 0 01-12.5 4.3L3.7 13a1.6 1.6 0 012.4-2.1L8 13v-2",
     down: "M6 9l6 6 6-6",
+    funnel: "M3 5h18l-7 8v5l-4 2v-7z",
+    ban: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M5.7 5.7l12.6 12.6",
+    minus: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M8 12h8",
+    alert: "M10.3 4a2 2 0 013.4 0l8 14a2 2 0 01-1.7 3H4a2 2 0 01-1.7-3zM12 9v4M12 17v.2",
     power: "M12 2v10M6 5a9 9 0 1012 0",
     globe: "M21 12a9 9 0 11-18 0 9 9 0 0118 0M3 12h18M12 3a15 15 0 000 18 15 15 0 000-18",
     speed: "M3 18a10 10 0 1118 0M6 13H4M7 7l1.5 1.5M12 4v2M12 15l5-6M20 13h-2M13.5 15a1.5 1.5 0 11-3 0 1.5 1.5 0 013 0",
@@ -167,7 +171,7 @@
     const buttons = actionEntries.map(([kind,action]) => {
       const running = active === kind;
       const again = kind === "login" && (M.loginOnly(a) || a.hasSession || a.loginAt);
-      const disabled = state.readOnly || state.busy || state.sessionBusy || (kind !== "login" && !M.canCheck(a,kind));
+      const disabled = M.actionsLocked(state) || (kind !== "login" && !M.canCheck(a,kind));
       return btn(kind, running ? action.busy : again ? "重新登录" : action.label,
         running ? "spinner" : action.icon, "gp-task" + (kind === "login" && (!a.hasSession || M.loginOnly(a)) ? " gp-first" : ""),
         disabled, running ? 'aria-busy="true"' : "");
@@ -227,7 +231,7 @@
   function notice(title, reason, {tone="error",stamp,close=""} = {}) {
     const at = time(stamp);
     return `<div class="gp-alert" data-tone="${tone}" role="status">
-      ${icon(tone === "error" ? "warn" : "info")}<div><strong>${esc(title)}</strong>${at === "—" ? "" : `<time>${at}</time>`}
+      ${icon(tone === "error" ? "warn" : tone === "success" ? "done" : "info")}<div><strong>${esc(title)}</strong>${at === "—" ? "" : `<time>${at}</time>`}
       ${reason ? `<p>${esc(reason)}</p>` : ""}</div>${close ? tool(close,"关闭结果","close") : ""}</div>`;
   }
   // 不复用正常账号的交互模板。即使字段存在，隔离行也没有可操作的编号或房卡关系。
@@ -273,33 +277,54 @@
     }
     return notice("已手动停用","重新登录并通过校验后可恢复使用。",{tone:"warn"});
   }
+  function historyText(kind,history,privacy) {
+    const stamp = time(history.recordedAt);
+    return "本批记录 · "+(stamp === "—" ? "" : stamp+" · ")+rowText(kind,history,privacy);
+  }
   function accountNotice(a, state, context) {
     const {report,row,confirmed,privacy} = context;
     const persistent = restriction(a,context);
     if (state.sessionBusy === a.id) return persistent + notice("处理活动会话中","完成后将自动更新。",{tone:"info"});
     if (report && (state.busy || !row)) return persistent + feedback(state);
+    const batch = state.batchReport;
+    const history = state.failureView && batch?.history.get(a.id);
+    const showHistory = history && !history.dismissed && !state.notices?.historyHidden(a.id,batch);
+    if (!persistent && history?.recoveredAt && !history.dismissed &&
+        (!report || (confirmed === batch.kind && !M.blocked(row)))) {
+      const title = history.ineligible ? "已确认无资格" : "单独检查已通过";
+      return notice(title,showHistory ? historyText(batch.kind,history,privacy) : "",
+        {tone:"success",stamp:history.recoveredAt,close:"dismiss-recovery"});
+    }
+    if (!persistent && context.entry?.outcome === "skip" && !context.entry.reason && !report) {
+      return notice("需登录，已跳过","本次未执行检查，请先登录。",{tone:"warn"});
+    }
     const issue = M.lastIssue(a,context);
     let message = "";
-    if (issue && !a.dismissedIssue) {
+    if (issue && !state.notices?.hidden(a,context,issue)) {
       const {kind,stamp,cancelled,restricted} = issue;
       const historical = kind !== "login" && M.previousFailure(a,kind,confirmed);
       const name = kind === "trial" && a.trial.precheckFailed && !report?.syncing ? "试用前 Token 校验" : actions[kind].name;
       const title = restricted ? "试用查询受限" : name + (cancelled ? "已取消" : "失败");
-      const reason = cancelled ? "" : restricted ? "本次未能确认试用资格。" : safeText(issue.error,privacy);
+      const reason = cancelled ? "" : restricted ? "本次未能确认试用资格。" : safeText(issue.error,privacy,"已隐藏错误详情");
       const tone = cancelled ? "info" : restricted ? "warn" : "error";
-      const close = report && !confirmed ? "dismiss-report" : "dismiss-issue";
+      const close = context.issueReport && report ? "dismiss-report" : "dismiss-issue";
       message = notice((historical ? "上次 " : "") + title,reason,{tone,stamp,close});
     }
     if (report && !M.blocked(row) && (confirmed || (!issue && row))) message += feedback(state);
+    // 查看失败名单时，后续操作有自己的结论，不能把它误当成本批的原始错误。
+    if (showHistory && context.entry !== history &&
+        !(issue?.kind === batch.kind && issue.stamp === history.recordedAt && issue.error === history.text)) {
+      message += `<small class="gp-batch-history">${esc(historyText(batch.kind,history,privacy))}</small>`;
+    }
     return persistent + message;
   }
   function card(a, state) {
-    const { privacy, readOnly, busy, selected } = state;
+    const { privacy } = state;
     if (a.damaged) return isolatedCard(a,privacy);
     const context = M.resultContext(a,state);
     const {stage,row} = context;
     const email = address(a,privacy), link = linked(state,a.email);
-    const locked = M.loginOnly(a) || a.logoutUnsaved, noAction = readOnly || busy || !M.selectable(a);
+    const locked = M.loginOnly(a) || a.logoutUnsaved, noAction = M.actionsLocked(state) || !M.selectable(a);
     const planNote = a.planError && !stage ? [
       row?.planSource === "missing" ? "" : safeText(a.planError,privacy,"套餐未获取"),
       a.planAt ? "套餐确认时间 " + time(a.planAt) : ""
@@ -307,7 +332,7 @@
     const id = esc(a.id);
     return `<article class="gp-card" data-id="${id}">
       <header>
-        ${locked ? "" : `<input type="checkbox" data-pick="${id}" aria-label="选择 ${esc(email)}" ${selected.has(a.id) ? "checked" : ""} ${noAction ? "disabled" : ""}>`}
+        <input type="checkbox" ${locked ? "" : `data-pick="${id}"`} aria-label="选择 ${esc(email)}" ${M.isSelected(a,state) ? "checked" : ""} ${noAction ? "disabled" : ""}>
         ${avatar(email)}
         <div class="gp-title">
           <div class="gp-mail">${locked ? `<strong title="${esc(email)}">${esc(email)}</strong>` : `<button type="button" data-act="details" title="${esc(email)}">${esc(email)}</button>`}

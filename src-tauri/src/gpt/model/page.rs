@@ -1,39 +1,114 @@
 //! 页码、数量与摘要来自同一个只读快照。查询词始终作为字面量绑定。
-use super::{open, record::SummaryColumns, sql_error, start, Database, OpenMode, Row, Stage, R};
+use super::{
+    open, record::SummaryColumns, sql_error, start, task, Database, Kind, OpenMode, Row,
+    SkipReason, Stage, R,
+};
 use crate::gpt::model::{restrictions::Changes, AccountList, PageQuery, Status};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
-pub(super) const PAGE_SIZE: usize = 20;
+pub(in crate::gpt) const PAGE_SIZE: usize = 20;
 
-// 仅保存最近一次多页搜索的摘要和命中数。翻页始终重新读取当前页的账号。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::gpt) struct BatchScope {
+    #[serde(default)]
+    query: String,
+    filter: Option<Status>,
+    #[serde(default)]
+    excluded: Vec<String>,
+}
+
+pub(in crate::gpt) struct ScopeSelection {
+    pub total: usize,
+    pub needs_login: usize,
+    pub revision: String,
+    pub ids: Vec<String>,
+}
+
+// 报告只传当前页编号。固定小表为外层，按账号唯一索引读取公开摘要。
+const REPORT_PAGE_SQL: &str = "SELECT a.* FROM json_each(?1) AS p
+    CROSS JOIN account_list AS a ON a.id=p.value ORDER BY p.key";
+
+#[test]
+fn report_page_reads_only_the_requested_summaries_in_order() {
+    use rusqlite::StatementStatus;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(super::SCHEMA).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<2000)
+         INSERT INTO accounts(id,email,note_key) SELECT i, i || '@example.test','' FROM ids;",
+    )
+    .unwrap();
+    let mut stmt = conn.prepare(REPORT_PAGE_SQL).unwrap();
+    let columns = SummaryColumns::bind(&stmt).unwrap();
+    let ids = stmt
+        .query_map([r#"["200","2","missing","51"]"#], |row| {
+            columns.summary(row)?;
+            row.get::<_, String>("id")
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(ids, ["200", "2", "51"]);
+    assert!(stmt.get_status(StatementStatus::FullscanStep) < 20);
+    for secret in ["password", "mfa", "session"] {
+        assert!(stmt.column_index(secret).is_err());
+    }
+}
+
+// 只留最近一次搜索的版本摘要、命中数与最多一页主键。账号展示字段每次都从快照重读。
 #[derive(Default)]
-pub(in crate::gpt::model) struct SearchCount(std::sync::Mutex<Option<([u8; 32], usize)>>);
+pub(in crate::gpt::model) struct SearchCount(std::sync::Mutex<Option<SearchHit>>);
+
+struct SearchHit {
+    key: [u8; 32],
+    matched: usize,
+    first: Option<Vec<i64>>,
+}
 
 impl SearchCount {
-    fn get_or_count(
+    fn get_or_read(
         &self,
         conn: &Connection,
         word: &str,
         filter: Option<&str>,
-        count: impl FnOnce() -> rusqlite::Result<usize>,
-    ) -> rusqlite::Result<usize> {
+        first: bool,
+        read: impl FnOnce(Option<usize>) -> rusqlite::Result<(usize, Vec<i64>)>,
+    ) -> rusqlite::Result<(usize, Vec<i64>)> {
         let Some(key) = super::count_key(
             conn,
             super::CountScope::Search,
             &[filter.unwrap_or_default(), word],
         ) else {
-            return count();
+            return read(None);
         };
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, n)) = last.filter(|(previous, _)| *previous == key) {
-            return Ok(n);
-        }
-        let n = count()?;
-        *last = Some((key, n));
-        Ok(n)
+        let known = {
+            let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = guard.as_ref().filter(|entry| entry.key == key);
+            if let Some(hit) = hit {
+                if !first {
+                    return Ok((hit.matched, Vec::new()));
+                }
+                if let Some(keys) = &hit.first {
+                    return Ok((hit.matched, keys.clone()));
+                }
+            }
+            hit.map(|entry| entry.matched)
+        };
+        // 从其他页返回第一页时只补主键。扫描期间不持有缓存锁。
+        let (matched, keys) = read(known)?;
+        let hit = SearchHit {
+            key,
+            matched,
+            first: first.then(|| keys.clone()),
+        };
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(hit);
+        Ok((matched, keys))
     }
 }
 
@@ -108,6 +183,38 @@ fn first_keys_sql(scope: &str) -> String {
         "SELECT seq {scope} ORDER BY seq DESC LIMIT {}",
         PAGE_SIZE + 1
     )
+}
+
+fn search_page(
+    conn: &Connection,
+    scope: &str,
+    args: &[&dyn ToSql],
+    first: bool,
+    known: Option<usize>,
+) -> rusqlite::Result<(usize, Vec<i64>)> {
+    let mut keys = Vec::new();
+    if first {
+        keys.reserve_exact(PAGE_SIZE + 1);
+        let mut stmt = conn.prepare(&first_keys_sql(scope))?;
+        let mut rows = stmt.query(params_from_iter(args))?;
+        while let Some(row) = rows.next()? {
+            keys.push(row.get(0)?);
+        }
+        // 多取一个主键即可确认单页命中总数，包括零命中。
+        if keys.len() <= PAGE_SIZE {
+            return Ok((keys.len(), keys));
+        }
+        keys.truncate(PAGE_SIZE);
+    }
+    let matched = match known {
+        Some(n) => n,
+        None => conn.query_row(
+            &format!("SELECT count(*) {scope}"),
+            params_from_iter(args),
+            |row| row.get(0),
+        )?,
+    };
+    Ok((matched, keys))
 }
 
 fn append_pending_filter(scope: &mut String, added: bool, removed: bool, search: bool) {
@@ -193,15 +300,16 @@ fn search_count_reuses_only_the_same_snapshot_and_scope() {
         txn.query_row("SELECT n FROM account_counts LIMIT 1", [], |_| Ok(()))
             .unwrap();
         cached
-            .get_or_count(&txn, word, filter, || {
+            .get_or_read(&txn, word, filter, false, |_| {
                 calls.set(calls.get() + 1);
                 txn.query_row(
                     "SELECT count(*) FROM accounts WHERE note_key=?1 AND (?2 IS NULL OR state=?2)",
                     params![word, filter],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, Vec::new())),
                 )
             })
             .unwrap()
+            .0
     };
     assert_eq!(read("office", None), 1);
     assert_eq!(read("office", None), 1);
@@ -260,6 +368,83 @@ fn state_filter_reduces_substring_work_without_losing_unsaved_rows() {
     s.added = Some("[1,2,3]".into());
     s.removed = Some("[20]".into());
     assert_eq!(count(&s).0, 101);
+}
+
+#[test]
+fn repeated_search_reuses_empty_and_short_pages_but_reloads_visible_fields() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(super::SCHEMA).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<2000)
+         INSERT INTO accounts(id,email,note_key)
+         SELECT n,n||'@example.test',CASE WHEN n<=10 THEN 'needle' ELSE '' END FROM x",
+    )
+    .unwrap();
+    db.execute_batch(include_str!("subscriptions.sql")).unwrap();
+    db.execute_batch(include_str!("subscriptions/account_changed.sql"))
+        .unwrap();
+    let cache = SearchCount::default();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    db.progress_handler(
+        1000,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    let read = |query: &str, page, filter| {
+        let request = PageQuery {
+            query: query.into(),
+            page,
+            filter,
+            ..Default::default()
+        };
+        let mut list = AccountList {
+            timing: None,
+            logout_count: 0,
+            read_only: false,
+            subscriptions: None,
+            accounts: Vec::new(),
+            total: 0,
+            matched: 0,
+            damaged: 0,
+            page: 1,
+            pages: 1,
+        };
+        steps.store(0, Ordering::Relaxed);
+        list.load(&db, request, None, Some(&cache)).unwrap();
+        (list, steps.load(Ordering::Relaxed))
+    };
+    for (query, n) in [("absent", 0), ("needle", 10), ("example", 2000)] {
+        let (old, cold) = read(query, 1, None);
+        let (new, warm) = read(query, 1, None);
+        assert_eq!((old.matched, new.matched), (n, n));
+        assert_eq!(new.accounts.len(), n.min(PAGE_SIZE));
+        assert!(cold > warm + 5, "{query} cold={cold} warm={warm}");
+    }
+    assert_eq!(read("needle", 1, None).0.matched, 10);
+    db.execute_batch("UPDATE accounts SET note='Fresh' WHERE seq=10")
+        .unwrap();
+    let (fresh, _) = read("needle", 1, None);
+    assert!(matches!(&fresh.accounts[0],Row::Normal{info,..} if info.note=="Fresh"));
+    db.execute_batch("UPDATE accounts SET note_key='different' WHERE seq=10")
+        .unwrap();
+    assert_eq!(read("needle", 1, None).0.matched, 9);
+    assert_eq!(read("needle", 1, Some(Status::Retired)).0.matched, 0);
+    db.execute_batch("UPDATE accounts SET status='retired' WHERE seq=1")
+        .unwrap();
+    assert_eq!(read("needle", 1, Some(Status::Retired)).0.matched, 1);
+    assert_eq!(read("example", 2, None).0.page, 2);
+    assert_eq!(read("example", 1, None).0.accounts.len(), PAGE_SIZE);
+    db.execute_batch("DELETE FROM accounts WHERE seq=2000")
+        .unwrap();
+    let (last, _) = read("example", 1, None);
+    assert_eq!(last.matched, 1999);
+    assert!(matches!(&last.accounts[0],Row::Normal{info,..} if info.id=="1999"));
 }
 
 #[test]
@@ -339,6 +524,85 @@ fn outer_page_lookup_does_not_rescan_the_directory() {
 }
 
 impl Database {
+    /// 使用列表的筛选语句，只读取编号和任务预检字段。
+    pub(in crate::gpt::model) fn batch_selection(
+        path: &Path,
+        scope: BatchScope,
+        kind: Kind,
+        changes: &Changes,
+        collect: bool,
+    ) -> R<ScopeSelection> {
+        let _stage = start(Stage::Selection);
+        let mut digest = Sha256::new();
+        let mut result = ScopeSelection {
+            total: 0,
+            needs_login: 0,
+            revision: String::new(),
+            ids: Vec::new(),
+        };
+        if kind == Kind::Login
+            || scope
+                .excluded
+                .iter()
+                .any(|id| id.is_empty() || id.len() > 128)
+        {
+            return Err("批量检查范围无效".into());
+        }
+        if let Some(db) = open(path, OpenMode::ReadOnly)? {
+            let excluded: HashSet<&str> = scope
+                .excluded
+                .iter()
+                .map(String::as_str)
+                .chain(changes.targets().map(|(id, _)| id))
+                .collect();
+            let query = scope.query.trim().to_lowercase();
+            let predicate = PageScope {
+                query: &query,
+                filter: scope.filter.map(Status::key),
+                ..Default::default()
+            };
+            let (source, args) = predicate.bind();
+            let conjunction = if args.is_empty() { "WHERE" } else { "AND" };
+            let sql = format!(
+                "SELECT {} {source} {conjunction} state IN ('pending','available') ORDER BY seq DESC",
+                task::CHECK_FIELDS,
+            );
+            let mut stmt = db.prepare(&sql).map_err(sql_error)?;
+            let mut rows = stmt.query(params_from_iter(args)).map_err(sql_error)?;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                let Some(id) = row.get_ref("id").ok().and_then(|id| id.as_str().ok()) else {
+                    continue;
+                };
+                if id.is_empty()
+                    || id.len() > 128
+                    || excluded.contains(id)
+                    || (row.get::<_, bool>("has_session").map_err(sql_error)?
+                        && row
+                            .get::<_, Option<bool>>("token_value")
+                            .map_err(sql_error)?
+                            == Some(false))
+                {
+                    continue;
+                }
+                let skip = match task::selection(row, kind).map_err(sql_error)? {
+                    None => false,
+                    Some(SkipReason::LoginRequired) => true,
+                    Some(_) => continue,
+                };
+                result.total += 1;
+                result.needs_login += usize::from(skip);
+                digest.update((id.len() as u64).to_le_bytes());
+                digest.update(id.as_bytes());
+                digest.update([u8::from(skip)]);
+                if collect && !skip {
+                    result.ids.push(id.to_owned());
+                }
+            }
+        }
+        result.revision = format!("{:x}", digest.finalize());
+        Ok(result)
+    }
+
     pub(in crate::gpt) fn page(path: &Path, request: PageQuery, read_only: bool) -> R<AccountList> {
         Self::page_in_scope(path, request, read_only, None, None)
     }
@@ -350,6 +614,21 @@ impl Database {
         mut pending: Option<&mut Changes>,
         search: Option<&SearchCount>,
     ) -> R<AccountList> {
+        if let Some(ids) = &request.report_ids {
+            if ids.is_empty()
+                || ids.len() > PAGE_SIZE
+                || request.page > 1
+                || request.filter.is_some()
+                || request.locate.is_some()
+                || !request.query.is_empty()
+                || ids
+                    .iter()
+                    .enumerate()
+                    .any(|(i, id)| id.is_empty() || id.len() > 128 || ids[..i].contains(id))
+            {
+                return Err("报告分页条件无效".into());
+            }
+        }
         let mut result = AccountList {
             timing: request.timing.take(),
             logout_count: 0,
@@ -387,6 +666,69 @@ impl Database {
     }
 }
 
+#[test]
+fn batch_scope_crosses_pages_and_detects_replacement_at_the_same_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite3");
+    let db = open(&path, OpenMode::CreateIfMissing).unwrap().unwrap();
+    for n in 0..25 {
+        db.execute(
+            "INSERT INTO accounts(id,email,note_key,status,session,token_value,renewable)
+             VALUES (?1,?2,'office','available','AAAA',1,1)",
+            params![format!("a{n}"), format!("account{n}@example.test")],
+        )
+        .unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO accounts(id,email,note_key,status) VALUES
+         ('retired','retired@example.test','office','retired'),
+         ('disabled','disabled@example.test','office','officialDisabled'),
+         ('pending','pending@example.test','office','pending'),
+         ('other','other@example.test','home','pending'),
+         ('damaged','invalid-address','office','pending');
+         INSERT INTO accounts(id,email,note_key,session,token_value)
+         VALUES ('invalid','invalid@example.test','office','AAAA',0);",
+    )
+    .unwrap();
+    let read = |kind, filter, collect| {
+        Database::batch_selection(
+            &path,
+            BatchScope {
+                query: " OFFICE  ".into(),
+                filter,
+                excluded: vec!["a24".into()],
+            },
+            kind,
+            &Changes::default(),
+            collect,
+        )
+        .unwrap()
+    };
+    let trial = read(Kind::Trial, None, true);
+    assert_eq!(
+        (trial.total, trial.needs_login, trial.ids.len()),
+        (25, 1, 24)
+    );
+    assert_eq!(trial.ids.first().map(String::as_str), Some("a23"));
+    assert_eq!(trial.ids.last().map(String::as_str), Some("a0"));
+    let preview = read(Kind::Trial, None, false);
+    assert!(preview.ids.is_empty());
+    assert_eq!(trial.revision, preview.revision);
+    let available = read(Kind::Token, Some(Status::Available), false);
+    assert_eq!((available.total, available.needs_login), (24, 0));
+    db.execute("UPDATE accounts SET renewable=0 WHERE id='a0'", [])
+        .unwrap();
+    let expired = read(Kind::Trial, None, false);
+    assert_eq!(expired.total, preview.total);
+    assert_eq!(expired.needs_login, 2);
+    assert_ne!(expired.revision, preview.revision);
+    db.execute("UPDATE accounts SET id='different' WHERE id='a0'", [])
+        .unwrap();
+    let replacement = read(Kind::Trial, None, false);
+    assert_eq!(replacement.total, preview.total);
+    assert_ne!(replacement.revision, expired.revision);
+}
+
 impl AccountList {
     fn load(
         &mut self,
@@ -417,6 +759,26 @@ impl AccountList {
         if self.total == 0 {
             return Ok(());
         }
+        if let Some(ids) = request.report_ids {
+            let keys = serde_json::to_string(&ids).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut stmt = conn.prepare(REPORT_PAGE_SQL)?;
+            let columns = SummaryColumns::bind(&stmt)?;
+            let mut rows = stmt.query([keys])?;
+            drop(stage);
+            let _stage = start(Stage::BuildList);
+            self.accounts.reserve_exact(ids.len());
+            while let Some(row) = rows.next()? {
+                let id = row.get_ref("id")?.as_str()?;
+                let isolated = pending.is_some_and(|changes| changes.isolated.contains(id));
+                if isolated && row.get_ref("state")?.as_str()? != "damaged" {
+                    self.damaged += 1;
+                }
+                self.push_summary(&columns, row, isolated)?;
+            }
+            // 报告中的个别记录可能已经不存在。保持原顺序，不用其他账号补位。
+            self.matched = self.accounts.len();
+            return Ok(());
+        }
         let delta = Adjustments::read(conn, pending, request.filter)?;
         self.damaged += delta.isolated.len();
         if filter.is_some() {
@@ -435,36 +797,19 @@ impl AccountList {
             removed: Adjustments::json(&delta.removed)?,
         };
         let (scope, mut args) = predicate.bind();
-        // 首屏用额外一个编号判断是否还有下一页。少量命中时不再重复扫描搜索索引。
         let first_search = !query.is_empty() && request.page <= 1;
-        let mut keys = Vec::new();
-        if first_search {
-            keys.reserve_exact(PAGE_SIZE + 1);
-            let mut stmt = conn.prepare(&first_keys_sql(&scope))?;
-            let mut rows = stmt.query(params_from_iter(&args))?;
-            while let Some(row) = rows.next()? {
-                keys.push(row.get::<_, i64>(0)?);
-            }
-        }
-        self.matched = if args.is_empty() {
-            self.total
+        let (matched, keys) = if args.is_empty() {
+            (self.total, Vec::new())
         } else if query.is_empty() {
-            filtered
-        } else if first_search && keys.len() <= PAGE_SIZE {
-            keys.len()
+            (filtered, Vec::new())
         } else {
-            let count = || {
-                conn.query_row(
-                    &format!("SELECT count(*) {scope}"),
-                    params_from_iter(&args),
-                    |row| row.get(0),
-                )
-            };
+            let read = |known| search_page(conn, &scope, &args, first_search, known);
             match search {
-                Some(cache) => cache.get_or_count(conn, &query, filter, count)?,
-                None => count()?,
+                Some(cache) => cache.get_or_read(conn, &query, filter, first_search, read)?,
+                None => read(None)?,
             }
         };
+        self.matched = matched;
         if self.matched == 0 {
             return Ok(());
         }
@@ -513,23 +858,35 @@ impl AccountList {
         let mut rows = stmt.query(params_from_iter(&args))?;
         self.accounts = Vec::with_capacity(limit);
         while let Some(row) = rows.next()? {
-            if !delta.isolated.is_empty() && delta.isolated.contains(&row.get::<_, i64>("seq")?) {
-                self.accounts
-                    .push(Row::Isolated(Box::new(super::record::isolated_summary(
-                        row,
-                    )?)));
-                continue;
-            }
-            let decoded = columns.summary(row)?;
-            // 补计只有解码时才发现的异常，避免把已在状态计数中的隔离行计算两次。
-            if matches!(decoded, Row::Isolated(_)) && row.get_ref("state")?.as_str()? != "damaged" {
-                self.damaged += 1;
-            }
-            self.accounts.push(decoded);
+            let isolated =
+                !delta.isolated.is_empty() && delta.isolated.contains(&row.get::<_, i64>("seq")?);
+            self.push_summary(&columns, row, isolated)?;
         }
         if self.accounts.len() != limit {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
+        Ok(())
+    }
+
+    fn push_summary(
+        &mut self,
+        columns: &SummaryColumns,
+        row: &rusqlite::Row<'_>,
+        isolated: bool,
+    ) -> rusqlite::Result<()> {
+        let decoded = if isolated {
+            Row::Isolated(Box::new(super::record::isolated_summary(row)?))
+        } else {
+            columns.summary(row)?
+        };
+        // 已知隔离项由调用方计数，这里只补计解码时才发现的异常。
+        if matches!(decoded, Row::Isolated(_))
+            && !isolated
+            && row.get_ref("state")?.as_str()? != "damaged"
+        {
+            self.damaged += 1;
+        }
+        self.accounts.push(decoded);
         Ok(())
     }
 }

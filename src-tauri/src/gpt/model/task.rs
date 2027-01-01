@@ -35,16 +35,20 @@ pub(in crate::gpt) struct Prepared<T> {
 }
 
 // 预检只借用资料文本检查 UTF-8，不构造摘要，不取凭据。缺少编号仍须在整批开始前报错。
-const CHECK: &str = "SELECT state,has_session,token_value,renewable,expires_at,
+pub(super) const CHECK_FIELDS: &str = "id,state,has_session,token_value,renewable,expires_at,
     email,note,method,sms,payment,login_error,token_error,trial_error,official_reason,
-    plan,plan_source,plan_error FROM accounts WHERE id=?1";
+    plan,plan_source,plan_error";
+
+fn prepare_check(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
+    db.prepare(&format!("SELECT {CHECK_FIELDS} FROM accounts WHERE id=?1"))
+}
 const TASK: &str = "SELECT id,email,state,revision,has_session,note,method,sms,payment,
     expires_at,renewable,token_value,session,login_error,token_error,trial_error,official_reason,
     plan,plan_source,plan_error,plan_at,
     CASE WHEN ?2 THEN password END AS password, CASE WHEN ?2 THEN mfa END AS mfa
     FROM accounts WHERE id=?1";
 
-fn selection(row: &Row<'_>, kind: Kind) -> rusqlite::Result<Option<SkipReason>> {
+pub(super) fn selection(row: &Row<'_>, kind: Kind) -> rusqlite::Result<Option<SkipReason>> {
     let status = record::status(row)?;
     if status.is_none() || !record::readable_details(row)? {
         return Ok(Some(SkipReason::Damaged));
@@ -137,7 +141,7 @@ impl Database {
         let mut conn = open(path, OpenMode::ReadOnly)?.ok_or(NOT_FOUND)?;
         let _stage = start(Stage::Selection);
         let txn = conn.transaction().map_err(sql_error)?;
-        let mut stmt = txn.prepare(CHECK).map_err(sql_error)?;
+        let mut stmt = prepare_check(&txn).map_err(sql_error)?;
         ids.iter()
             .map(|id| {
                 metrics::preflight();
@@ -264,7 +268,7 @@ fn task_queries_use_the_id_index_and_limit_their_columns() {
          SELECT i,i||'@example.test','','AAAA','BBBB' FROM ids;",
     )
     .unwrap();
-    let mut check = conn.prepare(CHECK).unwrap();
+    let mut check = prepare_check(&conn).unwrap();
     let mut task = conn.prepare(TASK).unwrap();
     for name in ["password", "mfa", "session"] {
         assert!(check.column_index(name).is_err());

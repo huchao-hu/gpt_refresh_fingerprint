@@ -155,6 +155,7 @@ pub(super) enum Source {
 }
 
 pub(super) struct Archive<'a> {
+    pub job_id: Option<&'a str>,
     pub account: &'a str,
     pub alias: &'a str,
     pub folder: &'a str,
@@ -331,9 +332,9 @@ impl Archive<'_> {
         let mut insert = tx.prepare_cached(
             "INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
             received_at,size_bytes,has_attachment,content_state,created_at,updated_at,qq_key,qq_uidl,summary_date,
-            archive_alias_id,merged_into,delivery_digest,ingest_route_id,receipt_login)
+            archive_alias_id,merged_into,delivery_digest,ingest_route_id,receipt_login,receive_job_id)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13,?14,?15,?16,?17,?18,?19,
-              (SELECT max(route_id) FROM mail_receive_route),(SELECT trim(imap_login) FROM mail_account WHERE id=?2))
+              (SELECT max(route_id) FROM mail_receive_route),(SELECT trim(imap_login) FROM mail_account WHERE id=?2),?20)
             ON CONFLICT(account_id,folder,uid_validity,uid) DO NOTHING RETURNING gpt_related",
         )?;
         let stored = insert
@@ -357,7 +358,9 @@ impl Archive<'_> {
                     summary_date,
                     cross.then_some(self.alias),
                     duplicate,
-                    original.digest
+                    original.digest,
+                    // 合并的投递副本不计入本次新增，也不改写主记录的任务归属。
+                    self.job_id.filter(|_| duplicate.is_none())
                 ],
                 |r| r.get::<_, bool>(0),
             )
@@ -385,6 +388,7 @@ mod tests {
         for pop_first in [false, true] {
             let (_dir, m, account, alias) = setup();
             let archive = Archive {
+                job_id: None,
                 account: &account,
                 alias: &alias,
                 folder: "INBOX",
@@ -446,6 +450,7 @@ mod tests {
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
         let archive = Archive {
+            job_id: None,
             account: &account,
             alias: &alias,
             folder: "INBOX",
@@ -498,6 +503,7 @@ mod tests {
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
         let archive = Archive {
+            job_id: None,
             account: &account,
             alias: &alias,
             folder: "INBOX",
@@ -541,6 +547,7 @@ mod tests {
         let mut db = m.db().unwrap();
         let tx = db.transaction().unwrap();
         let archive = Archive {
+            job_id: None,
             account: &account,
             alias: &alias,
             folder: "INBOX",
@@ -591,6 +598,7 @@ mod tests {
                 let mut db = mailbox.db().unwrap();
                 let tx = db.transaction().unwrap();
                 let archive = Archive {
+                    job_id: None,
                     account: &account,
                     alias: &alias,
                     folder: "INBOX",

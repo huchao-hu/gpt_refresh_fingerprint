@@ -100,11 +100,11 @@ fn result(me: &Value, accounts: &Value, email: &str, workspace: &str) -> R<bool>
     trial(entry)
 }
 
-pub(super) fn check(
+pub(super) async fn check(
     proxy: &str,
     email: &str,
     session: &Session,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: impl Fn() -> bool,
 ) -> Result<bool, TrialError> {
     if session.access.is_empty() {
         return Err("账号缺少 Access Token，请先登录".into());
@@ -115,7 +115,7 @@ pub(super) fn check(
         session.chat_device_id.clone()
     };
     let fingerprint = &session.chat_fingerprint;
-    let http = Client::new(proxy, &device, fingerprint.clone(), &session.chat_cookie)?;
+    let http = Client::on_runtime(proxy, &device, fingerprint.clone(), &session.chat_cookie)?;
     let timezone = fingerprint
         .timezone
         .parse::<chrono_tz::Tz>()
@@ -126,7 +126,7 @@ pub(super) fn check(
         .fix()
         .local_minus_utc();
     let check_url = format!("{CHECK}?timezone_offset_min={}", -offset / 60);
-    let fetch = |url: &str, endpoint: Endpoint| -> Result<Value, TrialError> {
+    let fetch = async |url: &str, endpoint: Endpoint| -> Result<Value, TrialError> {
         if cancelled() {
             return Err(super::CANCELED.into());
         }
@@ -144,7 +144,8 @@ pub(super) fn check(
             .header("referer", "https://chatgpt.com/")
             .header("x-openai-target-path", &path)
             .header("x-openai-target-route", &path)
-            .send()
+            .send_async()
+            .await
             .map_err(|e| format!("{} {e}", endpoint.label()))?;
         let value = read(response, endpoint)?;
         if cancelled() {
@@ -152,8 +153,8 @@ pub(super) fn check(
         }
         Ok(value)
     };
-    let me = fetch(ME, Endpoint::Identity)?;
+    let me = fetch(ME, Endpoint::Identity).await?;
     identity(&me, email)?;
-    let accounts = fetch(&check_url, Endpoint::Trial)?;
+    let accounts = fetch(&check_url, Endpoint::Trial).await?;
     result(&me, &accounts, email, &session.workspace).map_err(TrialError::Other)
 }

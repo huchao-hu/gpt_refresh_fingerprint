@@ -3,6 +3,9 @@ use super::*;
 pub(super) fn strip_routes(db: &Connection) {
     db.execute_batch(
         "PRAGMA foreign_keys=OFF;
+        DROP INDEX receipt_messages;
+        ALTER TABLE mail_message DROP COLUMN receive_job_id;
+        ALTER TABLE mail_job DROP COLUMN receipt_scope_version;
         DROP TRIGGER account_identity_update;
         DROP TRIGGER account_service_insert;
         ALTER TABLE mail_account DROP COLUMN imap_login_state;
@@ -57,7 +60,7 @@ fn repeated_failed_upgrade_keeps_one_verified_backup() {
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("mail.before-v11-")
+                .starts_with("mail.before-v12-")
         })
         .collect::<Vec<_>>();
     assert_eq!(backups.len(), 1);

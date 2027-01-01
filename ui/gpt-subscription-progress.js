@@ -10,7 +10,7 @@
     return rounded === 100 ? ">99.99%" : n && !rounded ? "<0.01%" : rounded + "%";
   };
   const {positive:limit,field} = window.GptSubscriptionMenu;
-  function form({concurrency,manualConcurrency}) {
+  function form({concurrency,manualConcurrency,batchCheckConcurrency=3}) {
     const row = (id,title,glyph,value,description) => `
       <div class="gs-pair gs-limit-row">
         <div><h3 id="${id}-title">${icon(glyph)}${title}</h3><p>${description}</p></div>
@@ -19,6 +19,7 @@
     return `<div class="gs-setting" id="gs-limit-setting" data-search="并发 上限 同时 运行 进度 成功 确认 积压 逾期 排队 剩余任务 待写入 写入保护 内存">
       ${row("gs-limit","自动刷新并发数","speed",concurrency,"跟随全局和单独设置间隔的账号共用。")}
       ${row("gs-manual-limit","手动刷新并发数","hand",manualConcurrency,"与自动刷新分开计算，满额后按点击顺序排队。")}
+      ${row("gs-batch-check-limit","批量检查并发数","safe",batchCheckConcurrency,"批量检查 Token 和试用资格共用。")}
       <div class="gs-monitor">
         <div class="gs-pair gs-status-line">
           <div id="gs-running" role="status">${header(null,{saved:concurrency,manualSaved:manualConcurrency},"正在读取")}</div>
@@ -148,9 +149,10 @@
         return n;
       };
       const concurrency=read("#gs-limit"), manualConcurrency=read("#gs-manual-limit");
-      const valid=!!concurrency && !!manualConcurrency;
+      const batchCheckConcurrency=read("#gs-batch-check-limit");
+      const valid=!!concurrency && !!manualConcurrency && !!batchCheckConcurrency;
       $(".gp-dialog button[type=submit]").disabled=!valid;
-      return valid ? {concurrency,manualConcurrency} : null;
+      return valid ? {concurrency,manualConcurrency,batchCheckConcurrency} : null;
     }
     function renderOverview(ctx) {
       const html=overview(ctx);

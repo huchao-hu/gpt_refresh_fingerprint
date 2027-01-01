@@ -26,7 +26,9 @@ pub(super) use restrictions::Restrictions;
 pub(super) use status::{plan_result, History, Kind, OfficialRejection, Status, TokenCheck};
 pub(super) use storage::logout::Receipt;
 pub(super) use storage::subscriptions;
-pub(super) use storage::{PendingTask, SkipReason};
+pub(super) use storage::{
+    BatchScope, PendingTask, Prepared, ScopeSelection, SkipReason, PAGE_SIZE,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +39,8 @@ pub(super) struct PageQuery {
     filter: Option<Status>,
     page: u32,
     locate: Option<String>,
+    #[serde(rename = "reportIds")]
+    report_ids: Option<Vec<String>>,
     recheck: bool,
 }
 

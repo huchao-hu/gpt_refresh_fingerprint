@@ -561,6 +561,14 @@ pub(super) fn profile(
     email: &str,
     session: &mut Session,
 ) -> Result<(Option<Value>, Option<&'static str>, bool), LoginError> {
+    Client::runtime()?.block_on(profile_async(proxy, email, session))
+}
+
+pub(super) async fn profile_async(
+    proxy: &str,
+    email: &str,
+    session: &mut Session,
+) -> Result<(Option<Value>, Option<&'static str>, bool), LoginError> {
     if session.chat_cookie.is_empty() {
         return Err("不是 ChatGPT 登录会话".into());
     }
@@ -569,7 +577,7 @@ pub(super) fn profile(
     } else {
         session.chat_device_id.clone()
     };
-    let http = Client::new(
+    let http = Client::on_runtime(
         proxy,
         &device,
         session.chat_fingerprint.clone(),
@@ -579,7 +587,8 @@ pub(super) fn profile(
         .get("https://chatgpt.com/api/auth/session")
         .headers(session.chat_fingerprint.common_headers(CHAT))
         .header("content-type", "application/json")
-        .send()?;
+        .send_async()
+        .await?;
     if rejected_session(response.status().as_u16(), &mut response)? {
         return Ok((None, None, false));
     }
@@ -607,7 +616,8 @@ pub(super) fn profile(
         .header("oai-session-id", task_session)
         .header("x-openai-target-path", ME_PATH)
         .header("x-openai-target-route", ME_PATH)
-        .send()?;
+        .send_async()
+        .await?;
     if rejected_session(me.status().as_u16(), &mut me)? {
         return Ok((None, None, false));
     }

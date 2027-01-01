@@ -18,8 +18,9 @@ pub(in crate::gpt) mod subscriptions;
 #[path = "task.rs"]
 mod task;
 pub(super) use page::SearchCount;
+pub(in crate::gpt) use page::{BatchScope, ScopeSelection, PAGE_SIZE};
 use record::{record, write};
-pub(in crate::gpt) use task::{PendingTask, SkipReason};
+pub(in crate::gpt) use task::{PendingTask, Prepared, SkipReason};
 
 const INVALID: &str = "GPT 账号库格式异常或版本不受支持，请恢复完整资料库";
 pub(in crate::gpt) const DATABASE_BUSY: &str = "账号库正忙，请稍后重试";

@@ -15,7 +15,7 @@ const scripts = Array.from(readFileSync(join(__dirname,"..","ui","index.html"),"
 test("桌面页面先装载 GPT 依赖，再启动入口，各模块只装载一次", () => {
   assert.equal(scripts.at(-1),"gpt.js");
   assert.equal(new Set(scripts).size,scripts.length);
-  for (const dep of ["gpt-model","gpt-view","gpt-page","gpt-tasks","gpt-session-view","gpt-sessions",
+  for (const dep of ["gpt-model","gpt-view","gpt-report","gpt-notices","gpt-page","gpt-tasks","gpt-session-view","gpt-sessions",
     "gpt-subscription-menu","gpt-subscription-progress","gpt-subscription-view","gpt-subscription-updates","gpt-subscription-settings","gpt-subscriptions","gpt-dialogs"]) {
     assert.ok(scripts.includes(dep+".js"),dep);
   }
@@ -34,7 +34,7 @@ test("仅浏览账号不会注册任务监听，切换视图和取消勾选复�
   p.click("list");
   assert.equal(records.className,"gp-list");
   assert.match(p.count,/已选 1/);
-  p.click("clear");
+  p.events.change({target:{id:"gp-all",checked:false,matches:()=>false}});
   assert.doesNotMatch(p.count,/已选/);
   p.click("grid");
   assert.equal(records.className,"gp-grid");
@@ -45,14 +45,14 @@ test("仅浏览账号不会注册任务监听，切换视图和取消勾选复�
   assert.equal(p.events.progress,undefined);
 });
 
-async function page(size = 41, { listen } = {}) {
+async function page(size = 41, { listen, preferences = new Map() } = {}) {
   const nodes = new Map(), events = {}, calls = [], toasts = [];
   function node(key) {
     if (!nodes.has(key)) nodes.set(key, {
       dataset: {}, value: "", open: false, innerHTML: "", textContent: "",
       addEventListener(type, fn) { if (key === "root") events[type] = fn; },
       querySelector: node, querySelectorAll: () => [], closest: () => ({}),
-      showModal() { this.open = true; }, close() { this.open = false; },
+      showModal() { this.open = true; }, close() { this.open = false; }, hidePopover() {},
       replaceChildren() { this.innerHTML = ""; }, focus() {}, removeAttribute() {}, setAttribute() {},
       classList: { toggle() {} },
     });
@@ -65,7 +65,16 @@ async function page(size = 41, { listen } = {}) {
   const queries = [];
   const api = {
     subscriptionActivity:()=>lanes(0,0,0,0,{},0),
-    list({query="",filter=null,page=1,locate}={}) {
+    list({query="",filter=null,page=1,locate,reportIds}={}) {
+      if (reportIds) {
+        assert.ok(reportIds.length>0 && reportIds.length<=20);
+        assert.equal(query,"");
+        assert.equal(filter,null);
+        assert.equal(page,1);
+        const accounts = reportIds.map(id=>rows.find(a=>a.id===id)).filter(Boolean);
+        return {accounts:structuredClone(accounts),total:rows.length,matched:accounts.length,
+          damaged:rows.filter(a=>a.damaged).length,page:1,pages:1,readOnly:false};
+      }
       const term = query.trim().toLowerCase();
       const all = rows.filter(a => (!filter || a.status === filter) &&
         (!term || [a.email,a.note].some(value => value?.toLowerCase().includes(term)))).reverse();
@@ -88,7 +97,8 @@ async function page(size = 41, { listen } = {}) {
   }};
   const document = { getElementById: () => node("root"), addEventListener() {} };
   const sandbox = vm.createContext({ window,document,URL,clearTimeout,setTimeout,
-    displayStore: { getItem: () => null }, saveDisplayPref() {}, showToast(text) { toasts.push(text); },
+    displayStore: { getItem: key => preferences.get(key) ?? null },
+    saveDisplayPref(key,value) { preferences.set(key,value); }, showToast(text) { toasts.push(text); },
     FormData: class { constructor(form) { return Object.entries(form.fields); } }
   });
   for (const file of ["mail-model.js",...scripts]) {
@@ -102,6 +112,7 @@ async function page(size = 41, { listen } = {}) {
     get count() {return node("#gp-count").textContent;},
     get pager() {return node("#gp-pager").innerHTML;},
     get report() {return node("#gp-report").innerHTML;},
+    get totals() {return this.report.replace(/<[^>]*>/g,"").replace(/\s+/g," ");},
     get notice() {return node("#gp-task-notice").innerHTML;},
     get records() {return node("#gp-records").innerHTML;},
     card(id) { return this.records.split(`data-id="${id}"`)[1]?.split("</article>")[0] || ""; },
@@ -332,6 +343,9 @@ test("订阅并发 · 迟到进度不覆盖输入，切换周期、越界与保�
   p.click("close");
   await open();
   assert.equal(field.value,"1");
+  const check=p.node("#gs-batch-check-limit");
+  check.id="gs-batch-check-limit";
+  assert.equal(check.value,"3");
   field.value="1.5";
   p.events.input({target:field});
   assert.equal(p.node(".gp-dialog button[type=submit]").disabled,true);
@@ -359,14 +373,22 @@ test("订阅并发 · 迟到进度不覆盖输入，切换周期、越界与保�
   manual.id="gs-manual-limit";
   manual.value="12";
   p.events.input({target:manual});
+  check.value="0";
+  p.events.input({target:check});
+  assert.equal(p.node(".gp-dialog button[type=submit]").disabled,true);
+  check.value="64";
+  p.events.input({target:check});
+  assert.equal(p.node(".gp-dialog button[type=submit]").disabled,false);
   p.submit();
   await tick();
   assert.equal(sent.concurrency,256);
   assert.equal(sent.manualConcurrency,12);
+  assert.equal(sent.batchCheckConcurrency,64);
   assert.equal(sent.enabled,false);
   assert.equal(sent.version,5);
   assert.equal(field.value,"256");
   assert.equal(manual.value,"12");
+  assert.equal(check.value,"64");
   assert.match(p.node("#gp-error").textContent,/保存失败/);
   p.click("close");
   p.gp.close();
@@ -870,6 +892,117 @@ test("订阅排队 · 窗口通知中断时按位置恢复并只补读完成账�
   assert.match(markup,/无付费订阅 · 已确认/);
   assert.deepEqual(seen,[[a.id]]);
   assert.equal(p.calls.filter(cmd=>cmd==="refreshSubscription").length,1);
+  p.gp.close();
+});
+
+async function closeSubscriptionError(p,id) {
+  const issue=p.card(id).match(/data-act="subscription-dismiss"[^>]*data-issue="([^"]+)"/)?.[1];
+  assert.ok(issue);
+  let removed=false;
+  const button={dataset:{act:"subscription-dismiss",issue},closest:selector=>
+    selector==="[data-id]" ? {dataset:{id}} : {remove(){removed=true;}}};
+  p.events.click({target:{closest:()=>button}});
+  await tick();
+  assert.ok(removed);
+}
+
+test("订阅错误关闭 · 只隐藏本账号本次提示，保留 Token 错误、订阅日期和重试计划", async () => {
+  const p=await page(2), list=p.api.list, now=Math.floor(Date.now()/1000);
+  const item={failure:"network",attemptedAt:now-10,confirmedAt:now-60,until:now+86400,
+    schedule:{mode:"follow"},nextAt:now+600,retrying:true};
+  for (const a of p.rows) Object.assign(a,{status:"available",hasSession:true,
+    token:{value:true,checkedAt:now-30,attemptedAt:now-5,error:"请求超时"}});
+  p.api.list=args=>({...list(args),subscriptions:{minutes:60,items:{a0:{...item},a1:{...item}}}});
+  await p.gp.refresh();
+  await tick();
+  const before=p.calls.length;
+  await closeSubscriptionError(p,"a0");
+  assert.equal(p.calls.length,before);
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card("a0"),/网络连接失败|subscription-dismiss/);
+  for (const label of ["Token 检查失败","请求超时","本次未确认","原到期","自动重试"]) {
+    assert.ok(p.card("a0").includes(label),label);
+  }
+  assert.match(p.card("a1"),/网络连接失败/);
+  item.attemptedAt++;
+  await p.gp.refresh();
+  assert.match(p.card("a0"),/网络连接失败.*关闭订阅错误提示/s);
+  p.gp.close();
+});
+
+test("关闭错误 · Token、试用与订阅按账号独立记忆，翻页、离页和重开窗口均不重弹",async()=>{
+  const preferences=new Map(), at=Math.floor(Date.now()/1000);
+  const sub={failure:"network",attemptedAt:at-30,schedule:{mode:"off"}};
+  async function fixture() {
+    const p=await page(21,{preferences}), list=p.api.list;
+    for(const a of p.rows.slice(1,3)) Object.assign(a,{status:"available",hasSession:true,
+      token:{value:true,checkedAt:at-100,attemptedAt:at-40,error:"检查报错原文"},
+      trial:{value:false,checkedAt:at-100}});
+    p.api.list=args=>({...list(args),subscriptions:{minutes:60,items:{a1:{...sub},a2:{...sub}}}});
+    await p.gp.refresh();
+    return p;
+  }
+  const p=await fixture(), a=p.rows[1];
+  assert.match(p.card(a.id),/检查报错原文/);
+  p.click("dismiss-issue",a.id);
+  assert.match(p.card(a.id),/网络连接失败/);
+  await closeSubscriptionError(p,a.id);
+  p.click("next");await tick();p.click("prev");await tick();
+  assert.doesNotMatch(p.card(a.id),/检查报错原文|网络连接失败/);
+  assert.match(p.card("a2"),/检查报错原文[\s\S]*网络连接失败/);
+  Object.assign(a.trial,{attemptedAt:at-20,error:"试用报错原文"});
+  await p.gp.refresh();
+  assert.match(p.card(a.id),/试用报错原文/);
+  p.click("dismiss-issue",a.id);
+  p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/报错原文|网络连接失败/);
+  assert.match(p.card(a.id),/Token 有效[\s\S]*无试用资格[\s\S]*本次未确认/);
+  p.gp.close();
+  assert.doesNotMatch(JSON.stringify([...preferences]),/@example|报错原文|网络连接失败/);
+  const q=await fixture(), b=q.rows[1];
+  assert.doesNotMatch(q.card(b.id),/检查报错原文|网络连接失败/);
+  b.trial={...a.trial};
+  await q.gp.refresh();
+  assert.doesNotMatch(q.card(b.id),/试用报错原文|网络连接失败/);
+  b.trial.attemptedAt++;
+  await q.gp.refresh();
+  assert.match(q.card(b.id),/试用报错原文/);
+  assert.doesNotMatch(q.card(b.id),/网络连接失败/);
+  q.click("dismiss-issue",b.id);
+  b.token.attemptedAt=at-5;sub.attemptedAt++;
+  await q.gp.refresh();
+  assert.match(q.card(b.id),/检查报错原文[\s\S]*网络连接失败/);
+  q.gp.close();
+});
+
+test("关闭错误 · 订阅迟到通知和跳过不重弹，新的同秒失败与临时错误可以再关闭",async()=>{
+  const p=await page(1),list=p.api.list,id="a0";
+  const item={failure:"network",attemptedAt:90,schedule:{mode:"off"}};
+  const panel=()=>({minutes:60,items:{[id]:{...item}}});
+  Object.assign(p.rows[0],{hasSession:true,status:"available",token:{value:true}});
+  p.api.list=args=>({...list(args),subscriptions:panel()});
+  p.api.subscriptionRows=panel;
+  await p.gp.refresh();
+  await closeSubscriptionError(p,id);
+  p.gp.close();await p.open();
+  const event=async data=>{p.events.progress({payload:{id,...data}});await tick();};
+  await event({running:false,result:{operation:1,change:"account"}});
+  await event({running:false,result:{operation:2,change:"skipped"}});
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card(id),/网络连接失败/);
+  await event({running:true,revision:3});
+  await event({running:false,revision:4,result:{operation:3,change:"account"}});
+  await p.gp.refresh();
+  assert.match(p.card(id),/网络连接失败/);
+  await closeSubscriptionError(p,id);
+  for(const operation of [4,5]){
+    await event({running:false,issue:"storage",result:{operation,change:"skipped"}});
+    await p.gp.refresh();
+    assert.match(p.card(id),/存储恢复/);
+    await closeSubscriptionError(p,id);
+    p.gp.close();await p.open();
+    assert.doesNotMatch(p.card(id),/网络连接失败|存储恢复/);
+  }
   p.gp.close();
 });
 
@@ -2093,11 +2226,12 @@ test("手动停用和授权失效都不允许旧操作、跨页全选和失败�
   p.click("batch-token");await tick();
   assert.equal(sent.length,19);
   assert.ok(!sent.includes("a21")&&!sent.includes("a20"));
-  assert.match(p.report,/已停用 1/);
-  assert.match(p.report,/已隔离 17/);
-  assert.match(p.report,/已执行 1\s+跳过 18/);
+  assert.match(p.totals,/Token 失效 1/);
+  assert.match(p.totals,/已跳过 18/);
+  assert.match(p.totals,/失败 0/);
+  assert.match(p.report,/data-act="batch-failures"[^>]*disabled/);
   assert.doesNotMatch(p.report,/选中失败项/);
-  p.click("retry");await tick();
+  p.click("batch-failures");await tick();
   assert.doesNotMatch(p.count,/已选/);
   assert.ok(!p.calls.includes("retire")&&!p.calls.includes("reveal"));
 });
@@ -2234,9 +2368,11 @@ test("活动任务刷新时不在批量卡片或详情展示预写的中断提�
     p.select("a0"); p.select("a1"); p.click("batch-"+kind); p.submit(); await tick();
     const stage = kind === "trial" ? "trialAuth" : kind;
     p.events.progress({payload:{taskId,id:"a0",stage}});
-    Object.assign(p.rows[0][kind],{attemptedAt:200,error:"上次检查中断，请重新检查"});
+    Object.assign(p.rows[0][kind],{attemptedAt:Math.floor(Date.now()/1000),interrupted:true,error:"上次检查中断，请重新检查"});
+    Object.assign(p.rows[1][kind],{attemptedAt:200,error:"早前的错误"});
     await p.gp.refresh();
     assert.doesNotMatch(p.card("a0"),/上次检查中断|检查失败|查询失败/);
+    assert.match(p.card("a1"),/早前的错误/);
     p.click("details","a0");
     assert.doesNotMatch(p.node(".gp-dialog").innerHTML,/上次检查中断/);
     p.click("close");
@@ -2364,13 +2500,13 @@ test("从批量入口只选一个账号仍显示顶部报告，包含跳过和�
   p.select("a0");
   p.api.run = () => ({rows:[{id:"a0",outcome:"skip",text:"需登录"}]});
   p.click("batch-token"); await tick();
-  assert.match(p.report,/需登录 1/);
+  assert.match(p.totals,/已跳过 1（其中需登录 1）/);
   assert.doesNotMatch(p.records,/gp-feedback/);
   Object.assign(p.rows[0],{hasSession:true,renewable:true});
   await p.gp.refresh();
   p.api.run = () => ({rows:[{id:"a0",outcome:"no",text:"无资格"}]});
   p.click("batch-trial"); p.submit(); await tick();
-  assert.match(p.report,/无资格 1/);
+  assert.match(p.totals,/无资格 1/);
   assert.doesNotMatch(p.records,/gp-feedback/);
 });
 
@@ -2414,8 +2550,8 @@ test("重复与旧任务通知不会推高计数，取消后单列未开始项",
   finish({cancelled:true,rows:[result,{id:"a1",outcome:"no",text:"已完成"},
     {id:"a2",outcome:"cancelled",text:"已取消"}]});
   await tick();
-  assert.match(p.report,/已取消 1/);
-  assert.match(p.report,/未开始 2/);
+  assert.match(p.totals,/已取消 1/);
+  assert.match(p.totals,/未开始 2/);
   assert.doesNotMatch(p.report,/选中失败项/);
 });
 
@@ -2587,6 +2723,83 @@ test("列表返回前关闭本次失败，刷新和切换视图不重弹，后�
   assert.match(p.card(a.id),/单次超时/);
 });
 
+test("关闭错误 · 同卡成功提示与旧错误分别关闭，下一次同秒同文案的失败仍提示",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{hasSession:true,renewable:true,status:"available",
+    trial:{attemptedAt:120,error:"试用查询网络异常"}});
+  await p.gp.refresh();
+  p.api.run=()=>{
+    Object.assign(a.token,{value:true,checkedAt:180,attemptedAt:180});
+    return {rows:[{id:a.id,outcome:"yes",text:"检查成功"}]};
+  };
+  p.click("token",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/试用查询网络异常/);
+  p.click("dismiss-report",a.id);
+  assert.match(p.card(a.id),/试用查询网络异常/);
+  p.click("dismiss-issue",a.id);
+  p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/试用查询网络异常/);
+  p.api.run=()=>({rows:[{id:a.id,outcome:"failed",text:a.trial.error,recordedAt:120}]});
+  p.click("trial",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/试用查询网络异常/);
+  p.click("dismiss-report",a.id);p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/试用查询网络异常/);
+  p.gp.close();
+});
+
+test("关闭错误 · 批量失败保留统计和筛选，关闭汇总不让原错误重弹或隐藏下一批",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{hasSession:true,renewable:true,status:"available"});
+  await p.gp.refresh();
+  p.api.run=()=>{
+    Object.assign(a.token,{attemptedAt:300,error:"批量超时"});
+    return {rows:[{id:a.id,outcome:"failed",text:a.token.error,recordedAt:301}]};
+  };
+  p.select(a.id);p.click("batch-token");p.submit();await tick();
+  assert.match(p.card(a.id),/批量超时/);
+  p.click("dismiss-issue",a.id);
+  p.click("batch-failures");await tick();
+  assert.match(p.totals,/失败 1/);
+  assert.doesNotMatch(p.card(a.id),/批量超时/);
+  p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/批量超时/);
+  p.click("dismiss-batch");await tick();
+  assert.doesNotMatch(p.card(a.id),/批量超时/);
+  p.select(a.id);p.click("batch-token");p.submit();await tick();
+  assert.match(p.card(a.id),/批量超时/);
+  p.click("dismiss-batch");await tick();
+  assert.match(p.card(a.id),/批量超时/);
+  p.gp.close();
+});
+
+test("关闭错误 · 报告先返回时关闭后立刻离页，重新进入与单项恢复均不回显已关闭的原因",async()=>{
+  const p=await page(1),a=p.rows[0],list=p.api.list;
+  Object.assign(a,{hasSession:true,renewable:true,status:"available"});
+  await p.gp.refresh();
+  let release;
+  p.api.list=()=>new Promise(resolve=>{release=()=>resolve(list());});
+  p.api.run=()=>{
+    Object.assign(a.trial,{attemptedAt:410,error:"已关闭的原因"});
+    return {rows:[{id:a.id,outcome:"failed",text:a.trial.error,recordedAt:411}]};
+  };
+  p.select(a.id);p.click("batch-trial");p.submit();await tick();
+  assert.match(p.card(a.id),/已关闭的原因/);
+  p.click("dismiss-issue",a.id);
+  p.gp.close();p.api.list=list;await p.open();
+  release();await tick();
+  assert.doesNotMatch(p.card(a.id),/已关闭的原因/);
+  p.click("batch-failures");await tick();
+  p.api.run=()=>{
+    a.trial={value:true,checkedAt:500,attemptedAt:500};
+    return {rows:[{id:a.id,outcome:"yes"}]};
+  };
+  p.click("trial",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/单独检查已通过/);
+  assert.doesNotMatch(p.card(a.id),/已关闭的原因/);
+  assert.match(p.totals,/失败 1/);
+  p.gp.close();
+});
+
 test("批量报告分开统计官方跳过和本次官方拒绝，失败重选排除两种受限结果",async()=>{
   const p=await page(4);
   p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
@@ -2597,17 +2810,23 @@ test("批量报告分开统计官方跳过和本次官方拒绝，失败重选�
     {id:"a3",outcome:"failed",text:"本次超时"}
   ]});
   p.click("batch-token");await tick();
-  assert.match(p.report,/官方禁用 1/);
-  assert.match(p.report,/需登录 0/);
-  assert.match(p.report,/跳过 1/);
-  assert.match(p.report,/失败 3/);
-  p.click("expand");
-  assert.match(p.report,/官方已删除账号/);
-  assert.match(p.report,/官方已禁用账号.*未保存/);
-  p.click("retry");await tick();
+  assert.match(p.totals,/官方禁用 2/);
+  assert.match(p.totals,/已跳过 1/);
+  assert.match(p.totals,/失败 1/);
+  assert.match(p.card("a1"),/官方已删除账号/);
+  assert.match(p.card("a2"),/官方已禁用账号[\s\S]*未保存/);
+  for(const id of ["a0","a1","a2"]) {
+    assert.doesNotMatch(p.card(id),/data-pick/);
+    assert.match(p.card(id),/type="checkbox"[^>]*disabled/);
+  }
+  p.click("batch-failures");await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],["a3"]);
+  assert.equal(p.node("#gp-all").checked,false);
+  p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
   assert.match(p.count,/已选 1/);
-  assert.match(p.card("a3"),/data-pick="a3".*checked/);
-  for(const id of ["a0","a1","a2"])assert.doesNotMatch(p.card(id),/data-pick/);
+  assert.equal(p.node("#gp-all").checked,true);
+  assert.match(p.card("a3"),/本次超时/);
+  for(const id of ["a0","a1","a2"])assert.equal(p.card(id),"");
 });
 
 test("已确认授权失效的结果先于列表到达时，立即关闭旧窗口并停用检查", async () => {
@@ -2688,13 +2907,13 @@ test("整批均已完成后才返回的取消标记不能把报告改成已取�
     {id:"a0",outcome:"skip",text:"跳过"}, {id:"a1",outcome:"failed",text:"未完成检查"}
   ]});
   p.click("batch-token"); await tick();
-  assert.match(p.report,/已完成\s*2\/2/);
-  assert.doesNotMatch(p.report,/已取消|未开始/);
+  assert.match(p.totals,/已完成\s*2\/2/);
+  assert.doesNotMatch(p.totals,/已取消|未开始/);
   p.api.run = () => ({cancelled:false,rows:[
     {id:"a0",outcome:"skip"},{id:"a1",outcome:"cancelled"}
   ]});
   p.click("batch-token"); await tick();
-  assert.match(p.report,/已取消 1/);
+  assert.match(p.totals,/已取消 1/);
 });
 
 test("批量中断保留已送达结果，其余标为待确认，跳过事件不反复读取列表", async () => {
@@ -2711,11 +2930,11 @@ test("批量中断保留已送达结果，其余标为待确认，跳过事件�
   for (let i=0;i<8;i++) await tick();
   assert.deepEqual(p.calls,["list","run","list"]);
   assert.match(p.report,/5\/6/);
-  assert.match(p.report,/需登录 5/);
-  assert.match(p.report,/待确认 1/);
+  assert.match(p.totals,/需登录 5/);
+  assert.match(p.totals,/待确认 1/);
   assert.doesNotMatch(p.report,/未开始|已取消/);
-  p.click("expand");
-  assert.match(p.report,/跳过此项/);
+  assert.doesNotMatch(p.report,/跳过此项|查看明细|example.test/);
+  assert.match(p.card("a0"),/需登录，已跳过/);
 });
 
 test("无状态筛选时跨页进度不触发多余读取，本页仍刷新，结束统一核对", async () => {
@@ -2740,7 +2959,7 @@ test("无状态筛选时跨页进度不触发多余读取，本页仍刷新，�
   assert.equal(p.queries.length,before+1);
   finish({rows:rows.concat({id:"a2",outcome:"skip"})}); await tick();
   assert.equal(p.queries.length,before+2);
-  assert.match(p.report,/已完成\s*3\/3/);
+  assert.match(p.totals,/已完成\s*3\/3/);
 });
 
 test("收到个别取消结果后通信中断，无法确认剩余项是否开始", async () => {
@@ -2752,39 +2971,958 @@ test("收到个别取消结果后通信中断，无法确认剩余项是否开�
     throw "模拟通信中断";
   };
   p.click("batch-token"); await tick();
-  assert.match(p.report,/已取消 1/);
-  assert.match(p.report,/待确认 1/);
+  assert.match(p.totals,/已取消 1/);
+  assert.match(p.totals,/待确认 1/);
   assert.doesNotMatch(p.report,/未开始/);
   assert.deepEqual(p.calls,["list","run","list"]);
 });
 
-test("明细每页 20 条，跨页统计和选中失败项与账号分页相互独立", async () => {
-  const p = await page(80);
+test("本批失败直接分页，原列表页码、选择和报告各自独立", async () => {
+  const p=await page(80);
+  const pickPage=()=>p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
   for (let i=0;i<4;i++) {
-    p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+    pickPage();
     if (i<3) { p.click("next"); await tick(); }
   }
-  p.api.run = ({ids}) => ({rows:ids.map((id,i) => ({
-    id,outcome:i%20 ? "skip":"failed",text:"明细编号-"+i+"-结束"
-  }))});
-  p.click("batch-token"); await tick();
-  assert.doesNotMatch(p.report,/明细编号/);
-  p.click("expand");
-  assert.equal((p.report.match(/明细编号/g)||[]).length,20);
-  assert.match(p.report,/明细编号-0-结束/);
-  assert.match(p.report,/1 \/ 4/);
-  assert.match(p.report,/失败 4/);
-  p.click("report-next");
-  assert.doesNotMatch(p.report,/明细编号-0-结束/);
-  assert.match(p.report,/明细编号-20-结束/);
+  const failed=[];
+  p.api.run=({ids})=>({rows:ids.map((id,i)=>{
+    if(i%2 || i===0) failed.push(id);
+    return {id,outcome:i%2||i===0?"failed":"skip",text:"明细编号-"+i+"-结束",recordedAt:300};
+  })});
+  p.click("batch-token");await tick();
+  const stats=p.totals;
+  assert.match(stats,/失败 41/);
+  assert.doesNotMatch(p.report,/明细编号|example.test|全部失败|查看明细|选中失败项/);
   assert.match(p.pager,/4 \/ 4/);
-  p.click("report-next"); p.click("report-next");
-  assert.match(p.report,/明细编号-79-结束/);
-  p.click("report-prev");
-  assert.match(p.report,/3 \/ 4/);
-  assert.deepEqual(p.calls,["list","list","list","list","run","list"]);
-  p.click("retry"); await tick();
-  assert.match(p.count,/已选 4/);
+  p.click("batch-failures");await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],failed.slice(0,20));
+  assert.equal((p.records.match(/gp-card"/g)||[]).length,20);
+  assert.match(p.pager,/1 \/ 3/);
+  assert.equal(p.totals,stats);
+  assert.match(p.card(failed[0]),/明细编号-0-结束/);
+  assert.match(p.count,/本页可选 20 · 已选 0/);
+  p.select(failed[0]);assert.equal(p.node("#gp-all").indeterminate,true);
+  pickPage();assert.match(p.count,/已选 20/);
+  p.click("next");await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],failed.slice(20,40));
+  assert.match(p.count,/含其他页 20/);
+  p.click("next");await tick();
+  assert.match(p.pager,/3 \/ 3/);
+  assert.equal((p.records.match(/gp-card"/g)||[]).length,1);
+  assert.match(p.card(failed[40]),/明细编号-79-结束/);
+  assert.equal(p.totals,stats);
+  p.click("batch-back");await tick();
+  assert.match(p.pager,/4 \/ 4/);
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.totals,stats);
+  assert.equal(p.calls.filter(a=>a==="run").length,1);
+  assert.ok(!p.queries.at(-1).reportIds);
+});
+
+test("本批 Token 失败 168 条和试用失败 222 条逐页各出现一次，关闭汇总返回原列表第 3 页",async()=>{
+  for(const [kind,count,pages,last] of [["token",168,9,8],["trial",222,12,2]]){
+    const p=await page(240);
+    const pick=()=>p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+    for(let n=1;n<=12;n++){
+      pick();
+      if(n<12){p.click("next");await tick();}
+    }
+    for(let n=12;n>3;n--){p.click("prev");await tick();}
+    let ids;
+    p.api.run=r=>{
+      ids=Array.from(r.ids).slice(0,count);
+      return {rows:r.ids.map((id,i)=>i>=count?{id,outcome:"yes"}:{
+        id,outcome:"failed",text:"信息不完整",recordedAt:300+i,
+        reason:kind==="trial"&&i<54?"trialRestricted":undefined})};
+    };
+    p.click("batch-"+kind);await tick();
+    const summary=p.totals;
+    assert.ok(summary.includes("失败 "+count));
+    p.click("batch-failures");await tick();
+    const seen=[];
+    for(let n=1;n<=pages;n++){
+      if(n>1){p.click("next");await tick();}
+      assert.ok(p.pager.includes(n+" / "+pages));
+      assert.equal(p.totals,summary);
+      const visible=[...p.queries.at(-1).reportIds];
+      assert.equal(visible.length,n===pages?last:20);
+      assert.equal((p.records.match(/class="gp-card"/g)||[]).length,visible.length);
+      seen.push(...visible);
+      if(n===1)pick();
+    }
+    assert.deepEqual(seen,ids);
+    p.gp.close();await p.open();
+    assert.equal(p.totals,summary);
+    assert.match(p.count,/已选 0/);
+    assert.ok(p.pager.includes(pages+" / "+pages));
+    p.click("dismiss-batch");await tick();
+    assert.match(p.pager,/3 \/ 12/);
+    assert.equal(p.report,"");
+    assert.equal(p.calls.filter(a=>a==="run").length,1);
+  }
+});
+
+test("批量按钮常驻，未选择时禁用，试用结论并列且只按失败数字筛选",async()=>{
+  const p=await page(7);
+  const buttons=["batch-token","batch-trial"].map(name=>p.node("#gp-actions [data-act="+name+"]"));
+  assert.match(p.node("root").innerHTML,/gp-toolbar[\s\S]*批量检查 Token[\s\S]*批量检查试用/);
+  assert.ok(buttons.every(b=>b.disabled));
+  p.click("batch-trial");
+  assert.equal(p.calls.includes("run"),false);
+  p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  assert.ok(buttons.every(b=>!b.disabled));
+  p.api.run=()=>({rows:[
+    {id:"a0",outcome:"yes"},{id:"a1",outcome:"no"},
+    {id:"a2",outcome:"failed",reason:"invalidSession",invalidAt:202},
+    {id:"a3",outcome:"failed",reason:"officialDisabled",officialReason:"account_deleted",officialAt:203},
+    {id:"a4",outcome:"skip"},
+    {id:"a5",outcome:"failed",reason:"trialRestricted",recordedAt:205},
+    {id:"a6",outcome:"failed",text:"请求超时",recordedAt:206}
+  ]});
+  p.click("batch-trial");await tick();
+  assert.match(p.totals,/有资格 1\s*无资格 1\s*Token 失效 1\s*官方禁用 1\s*失败 2\s*已跳过 1（其中需登录 1）/);
+  assert.doesNotMatch(p.report,/试用查询受限|请求超时|其他异常|明细|example.test/);
+  assert.match(p.card("a2"),/已停用/);
+  assert.match(p.card("a3"),/官方已删除账号/);
+  p.click("batch-failures");await tick();
+  assert.ok(buttons.every(b=>b.disabled));
+  assert.deepEqual([...p.queries.at(-1).reportIds],["a5","a6"]);
+  assert.match(p.card("a5"),/试用查询受限/);
+  assert.match(p.card("a6"),/请求超时/);
+  assert.equal(p.node(".gp-search input").disabled,true);
+  assert.equal(p.node(".gp-toolbar select").disabled,true);
+  p.select("a5");assert.ok(buttons.every(b=>!b.disabled));
+  p.events.change({target:{id:"gp-all",checked:false,matches:()=>false}});assert.ok(buttons.every(b=>b.disabled));
+  p.click("batch-failures");await tick();
+  assert.equal(p.node(".gp-search input").disabled,false);
+  assert.equal(p.node(".gp-toolbar select").disabled,false);
+  assert.equal(p.calls.filter(a=>a==="run").length,1);
+});
+
+test("跨页全选区分筛选和全库，取消表头复选框清空所有页",async()=>{
+  const p=await page(42);
+  for (const row of p.rows.slice(0,21)) Object.assign(row,{status:"available",hasSession:true,renewable:true});
+  const previews=[];
+  p.api.batchPreview=({kind,scope})=>{
+    previews.push(JSON.parse(JSON.stringify({kind,scope})));
+    return {total:scope.filter ? 21:42,needsLogin:0,revision:"snapshot",concurrency:64};
+  };
+  p.events.change({target:{value:"available",matches:()=>true}});await tick();
+  p.click("scope-filtered");await tick();
+  assert.match(p.count,/已选 21 个/);
+  assert.equal(p.node("#gp-all-label").textContent,"全选当前筛选结果");
+  p.click("next");await tick();
+  assert.match(p.card("a0"),/data-pick="a0"[^>]* checked/);
+  p.events.change({target:{id:"gp-all",checked:false,matches:()=>false}});
+  assert.doesNotMatch(p.count,/已选/);
+  p.click("prev");await tick();
+  assert.doesNotMatch(p.card("a20"),/data-pick="a20"[^>]* checked/);
+  p.click("scope-all");await tick();
+  assert.equal(p.node("#gp-all-label").textContent,"全选全部账号");
+  assert.match(p.count,/已选 42 个/);
+  assert.deepEqual(previews.map(p=>p.scope),[{query:"",filter:"available"},{}]);
+  assert.doesNotMatch(p.node("root").innerHTML,/取消选择/);
+  p.gp.close();
+});
+
+test("跨页检查提交范围快照，使用全局汇总并分开读取失败账号分页",async()=>{
+  const p=await page(43);
+  let revision="snapshot";
+  p.api.batchPreview=({scope})=>({
+    total:43-(scope.excluded?.length || 0), needsLogin:2, revision, concurrency:64
+  });
+  let request,finish;
+  p.api.runScope=args=>{
+    if (args.revision==="snapshot") {
+      revision="updated";
+      throw "batch_scope_changed";
+    }
+    return new Promise(resolve=>{ request=args; finish=resolve; });
+  };
+  p.api.scopeFailures=({taskId,page})=>{
+    assert.equal(taskId,request.taskId);
+    assert.equal(page,1);
+    return {rows:[{id:"a0",outcome:"failed",text:"本批连接超时"}],total:1,page:1,pages:1};
+  };
+  p.api.dismissScopeReport=()=>null;
+  p.click("scope-all");await tick();
+  p.events.change({target:{dataset:{pick:"a42"},checked:false,matches:()=>false}});
+  p.click("batch-trial");await tick();
+  const dialog=p.node(".gp-dialog").innerHTML;
+  assert.match(dialog,/全部账号 · 跨所有页/);
+  assert.match(dialog,/预计检查<\/span><b>40/);
+  assert.match(dialog,/需登录，计入跳过<\/span><b>2/);
+  p.submit();await tick();
+  assert.equal(p.calls.filter(a=>a==="runScope").length,1);
+  assert.match(p.node("#gp-error").textContent,/已变化，请核对后重新确认/);
+  p.submit();await tick();
+  assert.equal(request.kind,"trial");
+  assert.equal(request.revision,"updated");
+  assert.equal(request.ids,undefined);
+  assert.deepEqual(Array.from(request.scope.excluded),["a42"]);
+  const summary={total:42,processed:3,counts:{yes:0,no:0,invalid:0,official:0,skip:2,failed:1,cancelled:0},
+    plans:{token:0,missing:0,renewed:0},skipped:{login:2}};
+  p.events.progress({payload:{taskId:request.taskId,stage:"summary",summary}});
+  assert.match(p.totals,/3\/42/);
+  assert.doesNotMatch(p.records,/等待开始|正在核对 Plus 试用|正在校验 Token/);
+  p.click("batch-failures");await tick();
+  assert.deepEqual(Array.from(p.queries.at(-1).reportIds),["a0"]);
+  assert.match(p.card("a0"),/本批连接超时/);
+  finish({summary,cancelled:true});await tick();
+  p.click("dismiss-batch");await tick();
+  assert.ok(p.calls.includes("dismissScopeReport"));
+  p.gp.close();
+});
+
+// 桌面端只返回合成的汇总和当前页。通过实际页面入口切换视图，不访问真实账号。
+async function scopePage(size,kind="token") {
+  const p=await page(size);
+  for (const a of p.rows) Object.assign(a,{status:"available",hasSession:true,renewable:true});
+  await p.gp.refresh();
+  let taskId,finish;
+  const failures=[];
+  p.api.batchPreview=()=>({total:size,needsLogin:0,revision:"fixture",concurrency:2});
+  p.api.runScope=r=>new Promise(resolve=>{taskId=r.taskId;finish=resolve;});
+  p.api.dismissScopeReport=()=>null;
+  p.api.scopeFailureMember=({id})=>failures.includes(id);
+  p.api.scopeFailures=({page})=>({
+    total:failures.length,page,pages:Math.ceil(failures.length/20),
+    rows:failures.slice((page-1)*20,page*20).map(id=>({id,outcome:"failed",text:"原始错误-"+id,recordedAt:10000}))
+  });
+  p.click("scope-all");await tick();p.click("batch-"+kind);await tick();p.submit();await tick();
+  assert.ok(taskId);
+  function summary(changes) {
+    const counts={yes:0,no:0,invalid:0,official:0,skip:0,cancelled:0,failed:failures.length,...changes};
+    return {total:size,processed:Object.values(counts).reduce((n,x)=>n+x,0),counts,
+      plans:{token:0,missing:0,renewed:0},skipped:{login:0}};
+  }
+  p.failures=failures;
+  p.advance=(counts,changedIds)=>p.events.progress({payload:{taskId,stage:"summary",summary:summary(counts),changedIds}});
+  p.finish=async counts=>{finish({summary:summary(counts),cancelled:false});await tick();};
+  return p;
+}
+
+test("范围报告 · 完成先显示汇总，慢列表确认前即使关闭汇总也不能操作旧卡片",async()=>{
+  for(const kind of ["token","trial"]){
+    const p=await scopePage(3,kind),list=p.api.list;
+    let release;
+    p.api.list=req=>new Promise(resolve=>{release=()=>resolve(list(req));});
+    p.rows[0].status="retired";
+    p.rows[1].status="officialDisabled";
+    await p.finish({invalid:1,official:1,yes:1});
+    assert.match(p.report,/已完成/);
+    assert.doesNotMatch(p.report,/data-act="cancel"/);
+    const locked=()=>{
+      for (const action of ["token","trial","sessions"]) {
+        assert.match(p.card("a0"),new RegExp('data-act="'+action+'"[^>]*disabled'));
+      }
+      assert.match(p.card("a1"),/data-pick="a1"[^>]*disabled/);
+      assert.equal(p.node("#gp-all").disabled,true);
+      assert.equal(p.node("#gp-actions [data-act=batch-trial]").disabled,true);
+    };
+    locked();
+    p.click("dismiss-batch");await tick();locked();
+    p.click("token","a0");await tick();
+    assert.ok(!p.node(".gp-dialog").open);
+    release();await tick();
+    assert.doesNotMatch(p.card("a0"),/data-pick=/);
+    assert.doesNotMatch(p.card("a1"),/data-pick=/);
+    assert.doesNotMatch(p.card("a2"),/data-act="token"[^>]*disabled/);
+    assert.equal(p.node("#gp-all").disabled,false);
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 最后一次回读出错后重试和重进都能恢复正常操作",async()=>{
+  const p=await scopePage(2),list=p.api.list;
+  p.api.list=()=>{throw "列表失败";};
+  await p.finish({yes:2});
+  assert.match(p.report,/已完成/);
+  assert.match(p.records,/列表失败/);
+  p.api.list=list;
+  await p.gp.refresh();
+  assert.equal(p.node("#gp-all").disabled,false);
+  p.gp.close();await p.open();
+  assert.doesNotMatch(p.card("a1"),/data-act="token"[^>]*disabled/);
+  p.gp.close();
+});
+
+test("范围报告 · 全选全部账号后回读时撤销已不能选择的项目",async()=>{
+  const p=await page(3);
+  p.api.batchPreview=()=>({total:3,needsLogin:3,revision:"fixture",concurrency:2});
+  p.click("scope-all");await tick();
+  p.rows[0].status="retired";await p.gp.refresh();
+  assert.match(p.count,/已选 2 个/);
+  p.rows[1].status=p.rows[2].status="officialDisabled";await p.gp.refresh();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node("#gp-all").checked,false);
+  assert.equal(p.node("#gp-actions [data-act=batch-token]").disabled,true);
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,1);
+  p.gp.close();
+});
+
+test("范围报告 · 跨页筛选单项移出后计数正确且不重复扣减手动排除或受限项",async()=>{
+  for (const retired of [false,true]) {
+    const p=await page(52);
+    for(const a of p.rows) Object.assign(a,{status:"pending",hasSession:true,renewable:true});
+    p.api.batchPreview=()=>({total:52,needsLogin:0,revision:"fixture",concurrency:2});
+    p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+    p.click("scope-filtered");await tick();
+    p.events.change({target:{dataset:{pick:"a50"},checked:false,matches:()=>false}});
+    p.api.run=()=>{
+      p.rows[51].status=retired?"retired":"available";
+      return {rows:[{id:"a51",outcome:retired?"no":"yes",reason:retired?"invalidSession":undefined}]};
+    };
+    p.click("token","a51");p.submit();await tick();
+    assert.match(p.count,/已选 50 个/);
+    p.click("next");await tick();
+    assert.match(p.count,/已选 50 个/);
+    assert.equal(p.calls.filter(c=>c==="batchPreview").length,1);
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 被手动排除的账号离开多页筛选时不再重复扣减",async()=>{
+  const p=await page(52);
+  for(const a of p.rows) Object.assign(a,{hasSession:true,renewable:true});
+  p.api.batchPreview=()=>({total:52,needsLogin:0,revision:"fixture",concurrency:2});
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  p.click("scope-filtered");await tick();
+  p.events.change({target:{dataset:{pick:"a51"},checked:false,matches:()=>false}});
+  assert.match(p.count,/已选 51 个/);
+  p.api.run=()=>{
+    p.rows[51].status="available";
+    return {rows:[{id:"a51",outcome:"yes"}]};
+  };
+  p.click("token","a51");p.submit();await tick();
+  assert.match(p.count,/已选 51 个/);
+  p.click("next");await tick();
+  assert.match(p.count,/已选 51 个/);
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,1);
+  p.gp.close();
+});
+
+test("范围报告 · 后台完成重新安排一次离页回收，重进可撤销且不丢汇总",async()=>{
+  for(const reopen of [false,true]){
+    const {p,advance,calls,timers}=await idlePage();
+    let finish;
+    p.api.batchPreview=()=>({total:41,needsLogin:0,revision:"fixture",concurrency:2});
+    p.api.runScope=()=>new Promise(resolve=>{finish=resolve;});
+    p.click("scope-all");await tick();p.click("batch-token");await tick();p.submit();await tick();
+    p.gp.close();advance(65000);
+    assert.deepEqual(calls,[]);
+    finish({summary:{total:41,processed:41,counts:{yes:41,no:0,failed:0,invalid:0,official:0,skip:0},
+      plans:{renewed:0,token:0,missing:0},skipped:{login:0}}});
+    await tick();advance(1000);
+    if(reopen) await p.open();
+    advance(59000);advance(60000);
+    assert.deepEqual(calls,reopen?[]:["release_idle_gpt_view"]);
+    assert.equal(timers.size,0);
+    if(!reopen) await p.open();
+    assert.match(p.report,/41\/41/);
+    assert.doesNotMatch(p.count,/已选/);
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 等待结果不会遮住旧错误，正在处理只认中断标记和本批时间",async()=>{
+  const p=await scopePage(3,"trial");
+  const now=Math.floor(Date.now()/1000);
+  p.rows[0].trial={attemptedAt:now,interrupted:true,error:"恢复提示已改名"};
+  p.rows[1].trial={attemptedAt:now,error:"上次检查中断，请重新检查"};
+  p.rows[2].trial={attemptedAt:10,interrupted:true,error:"旧中断记录"};
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card("a0"),/恢复提示已改名/);
+  assert.match(p.card("a0"),/试用查询中/);
+  assert.match(p.card("a1"),/上次检查中断/);
+  assert.match(p.card("a2"),/旧中断记录/);
+  await p.finish({cancelled:3});
+  assert.match(p.card("a0"),/恢复提示已改名/);
+  p.gp.close();
+});
+
+test("范围报告 · 全部被停用或官方禁用时不保留虚假勾选",async()=>{
+  for (const kind of ["token","trial"]) {
+    const p=await scopePage(2,kind);
+    p.rows[0].status="retired";
+    p.rows[1].status="officialDisabled";
+    await p.finish({invalid:1,official:1});
+    assert.doesNotMatch(p.count,/已选/);
+    assert.equal(p.node("#gp-all").checked,false);
+    for (const action of ["batch-token","batch-trial"]) {
+      assert.equal(p.node("#gp-actions [data-act="+action+"]").disabled,true);
+    }
+    assert.equal(p.calls.filter(c=>c==="batchPreview").length,2);
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 跨页受限不重复扣减，保留其他可选账号",async()=>{
+  const p=await scopePage(23);
+  p.rows[0].status="retired";p.rows[22].status="officialDisabled";
+  p.advance({invalid:1,official:1});p.advance({invalid:1,official:1});
+  assert.match(p.count,/已选 21 个/);
+  await p.finish({invalid:1,official:1,yes:21});
+  assert.match(p.count,/已选 21 个/);
+  p.click("next");await tick();
+  assert.match(p.count,/已选 21 个/);
+  assert.match(p.card("a1"),/data-pick="a1"[^>]* checked/);
+  assert.doesNotMatch(p.card("a0"),/data-pick/);
+  p.gp.close();
+});
+
+test("范围报告 · 手动处理单张卡片后不继续计算已停用项，重复通知不多扣",async()=>{
+  const p=await page(2);
+  for (const a of p.rows) Object.assign(a,{status:"available",hasSession:true,renewable:true});
+  await p.gp.refresh();
+  p.api.batchPreview=()=>({total:2,needsLogin:0,revision:"fixture",concurrency:2});
+  p.click("scope-all");await tick();
+  p.api.run=({taskId,ids:[id]})=>{
+    const row={id,outcome:"failed",reason:"invalidSession",invalidAt:200};
+    p.rows.find(a=>a.id===id).status="retired";
+    p.events.progress({payload:{taskId,id,stage:"done",result:row}});
+    p.events.progress({payload:{taskId,id,stage:"done",result:row}});
+    return {rows:[row]};
+  };
+  p.click("trial","a0");p.submit();await tick();
+  assert.match(p.count,/已选 1 个/);
+  assert.doesNotMatch(p.card("a0"),/data-pick/);
+  p.click("trial","a1");p.submit();await tick();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node("#gp-all").checked,false);
+  p.gp.close();
+});
+
+test("范围报告 · 当前筛选不再有匹配项时清空范围，全库选择不受可见筛选影响",async()=>{
+  for(const mode of ["filtered","all"]){
+    const p=await page(3);
+    for(const a of p.rows)Object.assign(a,{status:"available",hasSession:true,renewable:true});
+    p.rows[0].status="pending";
+    p.api.batchPreview=({scope})=>({total:scope.filter?1:3,needsLogin:0,revision:"fixture",concurrency:2});
+    p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+    p.click("scope-"+mode);await tick();
+    p.rows[0].status="available";await p.gp.refresh();
+    if(mode==="filtered") assert.doesNotMatch(p.count,/已选/);
+    else assert.match(p.count,/已选 3 个/);
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 部分记录离开当前筛选后仅统计仍可选的记录，排除项不重复扣除",async()=>{
+  const p=await page(4);
+  for(const a of p.rows) Object.assign(a,{status:"pending",hasSession:true,renewable:true});
+  p.api.batchPreview=()=>({total:4,needsLogin:0,revision:"fixture",concurrency:2});
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  p.click("scope-filtered");await tick();
+  p.events.change({target:{dataset:{pick:"a0"},checked:false,matches:()=>false}});
+  assert.match(p.count,/已选 3 个/);
+  p.rows[0].status=p.rows[1].status="available";
+  await p.gp.refresh();
+  assert.match(p.count,/已选 2 个/);
+  p.rows[2].status="available";
+  await p.gp.refresh();
+  assert.match(p.count,/已选 1 个/);
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,1);
+  p.gp.close();
+});
+
+test("范围报告 · 数量收缩后仍有多页，表头按筛选和原有排除项收敛",async()=>{
+  const p=await page(52);
+  for(const a of p.rows) Object.assign(a,{status:"pending",hasSession:true,renewable:true});
+  p.rows[50].token={value:false,checkedAt:500};
+  p.api.batchPreview=({scope})=>({total:51-(scope.excluded?.length||0),needsLogin:0,revision:"fixture",concurrency:2});
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  p.click("scope-filtered");await tick();
+  p.events.change({target:{dataset:{pick:"a51"},checked:false,matches:()=>false}});
+  assert.match(p.count,/已选 50 个/);
+  p.api.runScope=()=>{
+    for (const a of p.rows.slice(0,24)) a.status="available";
+    return {summary:{total:50,processed:50,counts:{yes:24,no:0,failed:0,skip:26,invalid:0,official:0,cancelled:0},
+      plans:{token:0,renewed:0,missing:0},skipped:{login:26}},cancelled:false};
+  };
+  p.click("batch-token");await tick();p.submit();await tick();
+  assert.match(p.count,/已选 26 个/);
+  p.click("next");await tick();
+  assert.match(p.count,/已选 26 个/);
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,2);
+  p.gp.close();
+});
+
+test("范围报告 · 确认时范围已空或逐项取消到零，表头都取消全选",async()=>{
+  const p=await page(2);
+  p.api.batchPreview=()=>({total:2,needsLogin:0,revision:"fixture",concurrency:2});
+  p.click("scope-all");await tick();
+  for (const id of ["a0","a1"]) p.events.change({target:{dataset:{pick:id},checked:false,matches:()=>false}});
+  assert.equal(p.node("#gp-all").checked,false);
+  p.click("scope-all");await tick();
+  p.api.batchPreview=()=>({total:0,needsLogin:0});
+  p.click("batch-trial");await tick();
+  assert.equal(p.node("#gp-all").checked,false);
+  assert.doesNotMatch(p.count,/已选/);
+  assert.ok(!p.calls.includes("runScope"));
+  p.gp.close();
+});
+
+test("范围报告 · 普通列表单独恢复后切到失败页仍保留原始记录和最新提示",async()=>{
+  for (const [kind,outcome,label] of [["token","yes","单独检查已通过"],["trial","no","已确认无资格"]]) {
+    const p=await scopePage(2,kind);
+    p.failures.push("a0");await p.finish({yes:1});
+    const totals=p.totals;
+    for (const id of ["a0","a1"]) {
+      p.api.run=()=>({rows:[{id,outcome}]});
+      p.click(kind,id);p.submit();await tick();
+    }
+    p.click("batch-failures");await tick();
+    assert.ok(p.card("a0").includes(label));
+    assert.match(p.card("a0"),/本批记录.*原始错误-a0/);
+    assert.equal(p.totals,totals);
+    p.click("dismiss-recovery","a0");
+    p.click("batch-back");await tick();
+    p.click("batch-failures");await tick();
+    assert.ok(!p.card("a0").includes(label));
+    p.gp.close();
+  }
+});
+
+test("范围报告 · 仅其他页变更时不重复读列表，当前页变化和遗漏通知仍会同步",async()=>{
+  const p=await scopePage(60);
+  const timers=new Set(),fallback=p.sandbox.setTimeout;
+  p.sandbox.setTimeout=(fn,ms)=>ms===1000?(timers.add(fn),fn):fallback(fn,ms);
+  const flush=async()=>{for(const fn of timers) fn();timers.clear();await tick();};
+  const start=p.calls.length;
+  for(let n=1;n<=3;n++){p.advance({yes:n},["a"+n]);await flush();}
+  assert.deepEqual(p.calls.slice(start),[]);
+  p.rows[59].note="页面更新";
+  p.advance({yes:4},["a59"]);await flush();
+  assert.match(p.card("a59"),/页面更新/);
+  p.advance({yes:6},["a1"]);await flush();
+  p.advance({yes:7});await flush();
+  p.advance({yes:28},Array.from({length:21},(_,i)=>"a"+i));await flush();
+  assert.equal(p.calls.slice(start).filter(c=>c==="list").length,4);
+  await p.finish({yes:60});
+  assert.equal(p.calls.slice(start).filter(c=>c==="list").length,5);
+  p.gp.close();
+});
+
+test("范围报告 · 搜索没有命中时不反复查询，按状态筛选仍刷新可能移入的账号",async()=>{
+  const p=await scopePage(45);
+  await p.search("no-such-row");
+  const timers=[],fallback=p.sandbox.setTimeout;
+  p.sandbox.setTimeout=(fn,ms)=>ms===1000?(timers.push(fn),fn):fallback(fn,ms);
+  const flush=async()=>{while(timers.length) timers.shift()();await tick();};
+  const n=p.queries.length;
+  p.advance({yes:1});await flush();
+  assert.equal(p.queries.length,n);
+  await p.search("");
+  p.events.change({target:{value:"retired",matches:()=>true}});await tick();
+  p.rows[1].status="retired";
+  p.advance({yes:1,invalid:1},["a1"]);await flush();
+  assert.match(p.card("a1"),/已停用/);
+  await p.finish({yes:44,invalid:1});
+  p.gp.close();
+});
+
+test("范围报告 · 单项结果只记入原失败名单，已知成员无需反复核对",async()=>{
+  const p=await scopePage(4);
+  p.failures.push("a0","a2");await p.finish({yes:2});
+  const seen=[];
+  p.api.scopeFailureMember=({id})=>{seen.push(id);return id==="a0";};
+  for(const id of ["a0","a0","a1"]){
+    p.api.run=()=>({rows:[{id,outcome:"yes"}]});
+    p.click("token",id);p.submit();await tick();
+  }
+  assert.deepEqual(seen,["a0","a1"]);
+  p.click("batch-failures");await tick();
+  assert.match(p.card("a0"),/单独检查已通过/);
+  assert.doesNotMatch(p.records,/data-id="a1"/);
+  p.gp.close();
+});
+
+test("范围报告 · 核对成员时离页或关闭报告不串批，后一次结果覆盖前一次",async()=>{
+  for(const close of [true,false]){
+    const p=await scopePage(4);
+    p.failures.push("a0");await p.finish({yes:3});
+    let done;
+    p.api.scopeFailureMember=()=>new Promise(resolve=>{done=resolve;});
+    for(const outcome of ["failed","yes"]){
+      p.api.run=()=>({rows:[{id:"a0",outcome}]});
+      p.click("token","a0");p.submit();await tick();
+    }
+    assert.equal(p.calls.filter(c=>c==="scopeFailureMember").length,1);
+    if(close) p.click("dismiss-batch");
+    p.gp.close();done(true);await tick();await p.open();
+    if(close) assert.equal(p.report,"");
+    else {
+      p.click("batch-failures");await tick();
+      assert.match(p.card("a0"),/单独检查已通过/);
+    }
+    p.gp.close();
+  }
+});
+
+test("批量报告 · 同帧多个进度只画一次，结束立即显示并丢弃旧帧",async()=>{
+  const p=await page(4);
+  for(const a of p.rows) Object.assign(a,{status:"available",hasSession:true,renewable:true});
+  await p.gp.refresh();
+  const frames=new Map();let frame=0,taskId,finish;
+  p.sandbox.window.requestAnimationFrame=fn=>{frames.set(++frame,fn);return frame;};
+  p.sandbox.window.cancelAnimationFrame=id=>frames.delete(id);
+  p.api.run=r=>new Promise(resolve=>{taskId=r.taskId;finish=resolve;});
+  for(const a of p.rows)p.select(a.id);
+  p.click("batch-trial");p.submit();await tick();
+  const rows=p.rows.map((a,i)=>({id:a.id,outcome:i%2?"no":"yes"}));
+  const send=result=>p.events.progress({payload:{taskId,stage:"done",id:result.id,result}});
+  send(rows[0]);send(rows[1]);
+  assert.equal(frames.size,1);
+  for(const fn of frames.values())fn();frames.clear();
+  assert.match(p.report,/2\/4/);
+  send(rows[2]);
+  const stale=[...frames.values()][0];
+  finish({rows});await tick();
+  assert.equal(frames.size,0);
+  assert.match(p.report,/已完成/);
+  assert.match(p.report,/4\/4/);
+  p.click("dismiss-batch");stale();
+  assert.equal(p.report,"");
+  p.gp.close();
+});
+
+test("范围报告 · 进度不会丢弃已经在读取的有效页面，同页变更只补读一次",async()=>{
+  const p=await scopePage(6);
+  const realList=p.api.list;
+  let complete;
+  p.api.list=req=>new Promise(resolve=>{complete=()=>resolve(realList(req));});
+  p.failures.push("a0");p.advance({});
+  p.click("batch-failures");await tick();
+  const timers=[];
+  const set=p.sandbox.setTimeout;
+  p.sandbox.setTimeout=(fn,ms)=>ms===250 ? timers.push(fn) : set(fn,ms);
+  p.failures.push("a1");p.advance({});p.advance({yes:1});
+  for(const fn of timers) fn();
+  complete();await tick();
+  assert.match(p.card("a0"),/原始错误-a0/);
+  assert.equal(p.calls.filter(c=>c==="scopeFailures").length,2);
+  complete();await tick();
+  assert.match(p.card("a1"),/原始错误-a1/);
+  p.api.list=realList;
+  await p.finish({yes:4});
+  p.gp.close();
+});
+
+test("范围报告 · 名单不变或仅下一页新增时不重读，当前页追加才刷新",async()=>{
+  const p=await scopePage(60);
+  p.failures.push(...p.rows.slice(0,20).map(a=>a.id));p.advance({});
+  p.click("batch-failures");await tick();
+  const before=p.calls.length;
+  const timers=[];
+  const set=p.sandbox.setTimeout;
+  p.sandbox.setTimeout=(fn,ms)=>ms===250 ? timers.push(fn) : set(fn,ms);
+  for(let i=1;i<=9;i++){
+    p.advance({yes:i});
+    while(timers.length) timers.shift()();
+    await tick();
+  }
+  p.failures.push("a20");p.advance({yes:9});
+  while(timers.length) timers.shift()();
+  await tick();
+  assert.match(p.pager,/1 \/ 2/);
+  assert.deepEqual(p.calls.slice(before).filter(c=>c==="list"||c==="scopeFailures"),[]);
+  p.click("next");await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],["a20"]);
+  p.failures.push("a21");p.advance({yes:9});p.advance({yes:10});
+  while(timers.length) timers.shift()();
+  await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],["a20","a21"]);
+  assert.equal(p.calls.slice(before).filter(c=>c==="scopeFailures").length,2);
+  await p.finish({yes:38});p.gp.close();
+});
+
+test("范围报告 · 新的普通报告开始即释放上批后端明细，结束不重复释放",async()=>{
+  const p=await scopePage(2);
+  p.failures.push("a0");await p.finish({yes:1});
+  p.click("batch-failures");await tick();p.select("a0");
+  let finish;
+  p.api.run=()=>new Promise(resolve=>{finish=resolve;});
+  p.click("batch-trial");p.submit();await tick();
+  assert.equal(p.calls.filter(c=>c==="dismissScopeReport").length,1);
+  finish({rows:[{id:"a0",outcome:"no"}]});await tick();
+  assert.equal(p.calls.filter(c=>c==="dismissScopeReport").length,1);
+  p.gp.close();
+});
+
+test("本批失败账号单项恢复后保留原始名单及时间，隐私模式不泄露历史，关闭恢复提示后不重弹",async()=>{
+  for(const [kind,outcome,title] of [["token","yes","单独检查已通过"],["trial","no","已确认无资格"]]){
+    const p=await page(2);
+    for(const row of p.rows)Object.assign(row,{hasSession:true,renewable:true,status:"available"});
+    await p.gp.refresh();
+    p.select("a0");p.select("a1");
+    p.api.run=()=>({rows:p.rows.map(({id})=>({id,outcome:"failed",text:"原始失败-"+id,recordedAt:10000}))});
+    p.click("batch-"+kind);p.submit();await tick();
+    const stats=p.totals;
+    p.click("batch-failures");await tick();
+    p.api.run=()=>({rows:[{id:"a0",outcome}]});
+    p.click(kind,"a0");p.submit();await tick();
+    assert.equal(p.totals,stats);
+    assert.match(p.card("a0"),/data-tone="success"/);
+    assert.ok(p.card("a0").includes(title));
+    assert.ok(p.card("a0").includes(p.sandbox.window.GptView.time(10000)));
+    assert.match(p.card("a0"),/本批记录.*原始失败-a0/);
+    assert.match(p.card("a1"),/原始失败-a1/);
+    p.gp.close();await p.open();
+    assert.equal(p.totals,stats);
+    assert.deepEqual([...p.queries.at(-1).reportIds],["a0","a1"]);
+    p.gp.context({...p.ctx,privacy:true});
+    assert.doesNotMatch(p.records+p.report,/原始失败|example.test/);
+    assert.ok(p.card("a0").includes(title));
+    p.click("dismiss-recovery","a0");await p.gp.refresh();
+    assert.ok(!p.card("a0").includes(title));
+    p.click("dismiss-batch");await tick();
+    assert.equal(p.report,"");
+    assert.ok(!p.queries.at(-1).reportIds);
+    assert.equal(p.calls.filter(a=>a==="run").length,2);
+  }
+});
+
+test("本批失败筛选保留原筛选和页码，取消下一批确认不清空，关闭后忽略迟到的读取",async()=>{
+  const p=await page(45);
+  for(const row of p.rows)Object.assign(row,{hasSession:true,renewable:true,status:"available"});
+  p.events.change({target:{value:"available",matches:()=>true}});
+  await tick();
+  await p.search("work");p.click("next");await tick();
+  p.select("a24");
+  p.api.run=()=>({rows:[{id:"a24",outcome:"failed",text:"本批失败原因"}]});
+  p.click("batch-token");p.submit();await tick();
+  const stats=p.totals;
+  p.click("batch-failures");await tick();
+  p.select("a24");p.click("batch-token");
+  assert.equal(p.node(".gp-dialog").open,true);
+  p.click("close");await tick();
+  assert.equal(p.totals,stats);
+  assert.equal(p.node("#gp-all").checked,true);
+  const list=p.api.list;let finish;
+  p.api.list=r=>r.reportIds?new Promise(resolve=>{finish=()=>resolve(list(r));}):list(r);
+  const pending=p.gp.refresh();
+  p.click("dismiss-batch");await tick();finish();await pending;
+  assert.equal(p.report,"");
+  assert.equal(p.queries.at(-1).page,2);
+  assert.equal(p.queries.at(-1).filter,"available");
+  assert.equal(p.queries.at(-1).query,"work");
+  assert.match(p.pager,/2 \/ 3/);
+  assert.equal(p.node("#gp-all").checked,false);
+  assert.doesNotMatch(p.records,/本批失败原因/);
+  assert.equal(p.calls.filter(a=>a==="run").length,1);
+});
+
+test("本批失败中新增第 21 项立即可翻页，不重复读取已满的第一页，最终更正为空恢复原列表",async()=>{
+  const p=await page(23);
+  const pick=()=>p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  pick();p.click("next");await tick();pick();
+  let finish,taskId;
+  p.api.run=r=>new Promise(resolve=>{finish=resolve;taskId=r.taskId;});
+  p.click("batch-token");await tick();
+  const progress=(id,actual=id)=>p.events.progress({payload:{id,taskId,stage:"done",
+    result:{id:actual,outcome:"failed",text:id+"未确认",recordedAt:200}}});
+  progress("a0","a1");
+  assert.match(p.totals,/0\/23/);
+  for(let i=0;i<20;i++)progress("a"+i);
+  p.click("batch-failures");await tick();
+  const before=p.queries.length;
+  progress("a20");await tick();
+  assert.match(p.pager,/1 \/ 2/);
+  assert.equal(p.node("#gp-scope").textContent,"本批失败 21");
+  assert.equal(p.queries.length,before);
+  p.click("next");await tick();
+  assert.deepEqual([...p.queries.at(-1).reportIds],["a20"]);
+  finish({rows:p.rows.map(({id})=>({id,outcome:"skip"}))});await tick();
+  assert.match(p.totals,/失败 0/);
+  assert.equal(p.node("#gp-scope").hidden,true);
+  assert.equal(p.queries.at(-1).page,2);
+  assert.ok(!p.queries.at(-1).reportIds);
+  assert.match(p.pager,/2 \/ 2/);
+});
+
+test("本批失败被停用、隔离、删除或禁止后保留计数，移除不可操作的旧选择，不拿其他账号补位",async()=>{
+  const p=await page(6);
+  const ids=["a0","a1","a2","a3","a4"];
+  for(const id of ids)p.select(id);
+  p.api.run=()=>({rows:ids.map(id=>({id,outcome:"failed",text:"本批未确认"+id,recordedAt:320}))});
+  p.click("batch-token");await tick();
+  p.click("batch-failures");await tick();
+  const pick=()=>p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  pick();
+  assert.match(p.count,/本页可选 5 · 已选 5/);
+  p.rows[0].status="retired";
+  p.rows[1].status="officialDisabled";
+  p.rows[2].damaged=true;
+  p.rows.splice(3,1);
+  await p.gp.refresh();
+  assert.match(p.totals,/失败 5/);
+  assert.match(p.count,/本页可选 1 · 已选 1/);
+  assert.equal(p.node("#gp-all").checked,true);
+  assert.doesNotMatch(p.records,/data-pick="a[01235]"|u5@example|u3@example/);
+  assert.match(p.records,/已隔离/);
+  p.events.change({target:{id:"gp-all",checked:false,matches:()=>false}});pick();assert.match(p.count,/本页可选 1 · 已选 1/);
+  p.rows.length=0;
+  await p.gp.refresh();
+  assert.match(p.totals,/失败 5/);
+  assert.match(p.records,/本页账号已不可用/);
+  assert.equal(p.node("#gp-all").disabled,true);
+  assert.equal(p.node("#gp-actions [data-act=batch-token]").disabled,true);
+  assert.equal(p.calls.filter(a=>a==="run").length,1);
+});
+
+test("本批全选仅选择可用项，禁用、删除和停用不参与，后来禁用的账号同步撤选",async()=>{
+  const p=await page(20);
+  const pick=()=>p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+  p.api.run=()=>({rows:p.rows.map(({id})=>({id,outcome:"failed",text:"本批未确认",recordedAt:50}))});
+  pick();p.click("batch-token");await tick();
+  Object.assign(p.rows[0],{status:"officialDisabled",officialReason:"account_deactivated"});
+  Object.assign(p.rows[1],{status:"officialDisabled",officialReason:"account_deleted"});
+  p.rows[2].status="retired";
+  p.click("batch-failures");await tick();
+  pick();assert.equal(p.count,"本页可选 17 · 已选 17");
+  Object.assign(p.rows[3],{status:"officialDisabled",officialReason:"account_deactivated"});
+  await p.gp.refresh();
+  assert.equal(p.count,"本页可选 16 · 已选 16");
+  assert.equal(p.node("#gp-all").checked,true);
+  assert.match(p.totals,/失败 20/);
+  p.click("list");p.click("dismiss-batch");await tick();
+  for(const id of ["a0","a1","a2","a3"]){
+    assert.doesNotMatch(p.card(id),/data-pick/);
+    assert.match(p.card(id),/type="checkbox"[^>]*disabled/);
+    for(const action of ["token","trial","sessions"]) assert.ok(p.card(id).includes('data-act="'+action+'" disabled'));
+  }
+});
+
+test("批量官方删除和禁用在当前页与其他页、已保存与未保存八种组合都只撤选一次",async()=>{
+  for(const officialReason of ["account_deleted","account_deactivated"]){
+    for(const saved of [true,false])for(const elsewhere of [true,false]){
+      const p=await page(21);
+      p.select("a20");p.click("next");await tick();p.select("a0");
+      if(!elsewhere){p.click("prev");await tick();}
+      let taskId,finish;
+      p.api.run=r=>new Promise(resolve=>{finish=resolve;taskId=r.taskId;});
+      p.click("batch-trial");await tick();
+      const row={id:"a20",outcome:"failed",reason:saved?"officialDisabled":"officialUnsaved",
+        officialReason,officialAt:650};
+      if(saved)Object.assign(p.rows[20],{status:"officialDisabled",officialReason,officialAt:650});
+      for(let repeat=0;repeat<2;repeat++){
+        p.events.progress({payload:{taskId,id:row.id,stage:"done",result:row}});
+        assert.match(p.totals,/官方禁用 1\s*失败 0/);
+        assert.match(p.count,/已选 1 个/);
+      }
+      finish({rows:[row,{id:"a0",outcome:"skip"}]});await tick();
+      p.click("dismiss-batch");await tick();
+      if(elsewhere){p.click("prev");await tick();}
+      assert.match(p.card("a20"),officialReason==="account_deleted"?/官方已删除账号/:/官方已禁用账号/);
+      assert.equal(p.card("a20").includes("状态未保存"),!saved);
+      assert.doesNotMatch(p.card("a20"),/data-pick/);
+      assert.match(p.count,/已选 1 个/);
+    }
+  }
+});
+
+test("本批试用失败后单独检查其他项目不误报恢复，后续授权失效优先保护卡片",async()=>{
+  const p=await page(1);
+  Object.assign(p.rows[0],{hasSession:true,renewable:true,status:"available"});
+  await p.gp.refresh();p.select("a0");
+  p.api.run=()=>({rows:[{id:"a0",outcome:"failed",text:"试用查询超时",recordedAt:230}]});
+  p.click("batch-trial");p.submit();await tick();
+  p.click("batch-failures");await tick();
+  p.api.run=()=>({rows:[{id:"a0",outcome:"yes",text:"Token 有效"}]});
+  p.click("token","a0");p.submit();await tick();
+  assert.match(p.card("a0"),/本批记录.*试用查询超时/);
+  assert.doesNotMatch(p.card("a0"),/单独检查已通过/);
+  p.api.run=()=>{
+    Object.assign(p.rows[0],{status:"retired",hasSession:false,token:{value:false,checkedAt:400}});
+    return {rows:[{id:"a0",outcome:"failed",reason:"invalidSession",invalidAt:400}]};
+  };
+  p.select("a0");p.click("trial","a0");p.submit();await tick();
+  assert.match(p.card("a0"),/Token 已失效/);
+  assert.match(p.card("a0"),/本批记录.*试用查询超时/);
+  assert.doesNotMatch(p.card("a0"),/单独检查已通过|data-pick/);
+  assert.match(p.count,/本页可选 0 · 已选 0/);
+  assert.match(p.totals,/失败 1/);
+  assert.equal(p.node("#gp-all").disabled,true);
+});
+
+test("本批视图收到顺序错误、重复或其他页账号时停止显示，重读成功后恢复本批",async()=>{
+  const p=await page(3);
+  p.select("a0");p.select("a1");
+  p.api.run=()=>({rows:["a0","a1"].map(id=>({id,outcome:"failed",text:"失败原因"}))});
+  p.click("batch-token");await tick();
+  const list=p.api.list;
+  for (const ids of [["a1","a0"],["a0","a0"],["a0","a2"]]){
+    p.api.list=()=>list({reportIds:ids});
+    if(p.node("#gp-scope").hidden){p.click("batch-failures");await tick();}
+    else await p.gp.refresh();
+    assert.doesNotMatch(p.records,/example.test|data-pick/);
+    assert.match(p.records,/本批失败记录读取异常/);
+    assert.match(p.totals,/失败 2/);
+  }
+  p.api.list=list;await p.gp.refresh();
+  assert.match(p.records,/u0@example[\s\S]*u1@example/);
+  assert.equal(p.calls.filter(a=>a==="run").length,1);
+});
+
+test("本批完成的最终更正在离页后到达，重进时只读一次原列表且不保留失效的筛选",async()=>{
+  const p=await page(2);
+  let finish,taskId;
+  p.api.run=r=>new Promise(resolve=>{finish=resolve;taskId=r.taskId;});
+  p.select("a0");p.select("a1");p.click("batch-token");await tick();
+  p.events.progress({payload:{id:"a0",taskId,stage:"done",result:{id:"a0",outcome:"failed",text:"临时原因"}}});
+  p.click("batch-failures");await tick();
+  p.gp.close();const before=p.queries.length;
+  finish({rows:[{id:"a0",outcome:"skip"},{id:"a1",outcome:"skip"}]});await tick();
+  assert.equal(p.queries.length,before);
+  await p.open();
+  assert.equal(p.queries.length,before+1);
+  assert.ok(!p.queries.at(-1).reportIds);
+  assert.match(p.totals,/失败 0/);
+  assert.equal(p.node("#gp-scope").hidden,true);
+  assert.doesNotMatch(p.records,/临时原因/);
+});
+
+test("批量失败筛选期间开启隐私模式，返回原列表不恢复已清除的邮箱搜索词",async()=>{
+  const p=await page(3);
+  const input=p.node(".gp-search input");
+  input.type="search";input.value=p.rows[0].email;
+  p.events.input({target:input,inputType:"insertFromPaste"});await tick();
+  p.select("a0");
+  p.api.run=()=>({rows:[{id:"a0",outcome:"failed",text:"原始错误"}]});
+  p.click("batch-token");await tick();p.click("batch-failures");await tick();
+  p.gp.context({...p.ctx,privacy:true});
+  p.click("batch-back");await tick();
+  assert.equal(p.queries.at(-1).query,"");
+  assert.equal(input.value,"");
+  assert.equal(input.disabled,true);
+  assert.doesNotMatch(p.records+p.report,/example.test|原始错误/);
+  p.gp.context(p.ctx);
+  assert.equal(input.value,"");
+  assert.equal(input.disabled,false);
+  assert.match(p.totals,/失败 1/);
+});
+
+test("下一批开始才覆盖本批失败筛选，迟到事件和清零的失败按钮不再切页",async()=>{
+  const p=await page(2);
+  let old;
+  p.api.run=r=>{old=r.taskId;return {rows:[{id:"a0",outcome:"failed",text:"旧错误"}]};};
+  p.select("a0");p.click("batch-token");await tick();
+  p.click("batch-failures");await tick();p.select("a0");
+  let finish;
+  p.api.run=()=>new Promise(resolve=>{finish=resolve;});
+  p.click("batch-trial");await tick();
+  assert.equal(p.node("#gp-scope").hidden,true);
+  assert.match(p.totals,/试用检查\s*检查中\s*0\/1/);
+  assert.doesNotMatch(p.records,/旧错误/);
+  p.events.progress({payload:{id:"a0",taskId:old,stage:"done",result:{id:"a0",outcome:"failed",text:"迟到错误"}}});
+  assert.match(p.totals,/失败 0/);
+  finish({rows:[{id:"a0",outcome:"no"}]});await tick();
+  const before=p.queries.length;
+  p.click("batch-failures");await tick();
+  assert.equal(p.queries.length,before);
+  assert.match(p.totals,/无资格 1/);
+  assert.doesNotMatch(p.records,/旧错误|迟到错误/);
 });
 
 test("隐私切换后批量明细、失败提示和刷新错误不外泄原文", async () => {
@@ -2792,11 +3930,12 @@ test("隐私切换后批量明细、失败提示和刷新错误不外泄原文",
   const raw = "PRIVATE-DETAIL <detail>";
   p.select("a0"); p.select("a1");
   p.api.run = () => ({rows:[{id:"a0",outcome:"failed",text:raw},{id:"a1",outcome:"skip",text:raw}]});
-  p.click("batch-token"); await tick(); p.click("expand");
-  assert.match(p.report,/PRIVATE-DETAIL &lt;detail&gt;/);
-  p.gp.context({...p.ctx,privacy:true});
+  p.click("batch-token"); await tick(); p.click("batch-failures"); await tick();
+  assert.match(p.card("a0"),/PRIVATE-DETAIL &lt;detail&gt;/);
   assert.doesNotMatch(p.report,/PRIVATE-DETAIL|example.test/);
-  assert.match(p.report,/失败 1/);
+  p.gp.context({...p.ctx,privacy:true});
+  assert.doesNotMatch(p.report+p.records,/PRIVATE-DETAIL|example.test/);
+  assert.match(p.totals,/失败 1/);
   p.api.list = () => Promise.reject(raw);
   await p.gp.refresh();
   assert.doesNotMatch(p.records+p.report,/PRIVATE-DETAIL/);

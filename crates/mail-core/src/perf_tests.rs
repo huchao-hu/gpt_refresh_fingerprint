@@ -358,7 +358,8 @@ fn optimized_pages_match_the_original_filters_for_every_provider() {
                     .unwrap();
                 let unread_count = rows.iter().filter(|(_, t)| *t == 0).count();
                 for offset in [0, 50, 150, 200] {
-                    let page = receive::messages(&db, alias, q, unread, gpt, offset, 50).unwrap();
+                    let page =
+                        receive::messages(&db, alias, None, q, unread, gpt, (offset, 50)).unwrap();
                     let ids: Vec<_> = page["items"]
                         .as_array()
                         .unwrap()
@@ -394,6 +395,140 @@ fn measure(name: &str, rounds: usize, mut action: impl FnMut() -> Value) {
         "{name} n={rounds} median_ms={:.3} p95_ms={:.3} bytes={bytes}",
         times[rounds / 2],
         times[(rounds * 95).div_ceil(100) - 1]
+    );
+}
+
+#[test]
+#[ignore = "isolated v11 upgrade and batch queries against 100k messages"]
+fn large_receipt_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mailbox = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+        let db = mailbox.db().unwrap();
+        seed(&db);
+        db.execute_batch(
+            "DROP INDEX receipt_messages;
+            ALTER TABLE mail_message DROP COLUMN receive_job_id;
+            ALTER TABLE mail_job DROP COLUMN receipt_scope_version;
+            PRAGMA user_version=11;",
+        )
+        .unwrap();
+        messages(&db, true);
+    }
+    let start = Instant::now();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    println!(
+        "v11 backup + upgrade + open: {:.1} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    {
+        let db = m.db().unwrap();
+        db.execute_batch("INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at,receipt_scope_version)
+            VALUES('small','box-00000001','RECEIVE','MANUAL','s','SUCCEEDED',1,1,1),
+                  ('paged','box-00000001','RECEIVE','MANUAL','p','SUCCEEDED',2,2,1);
+            UPDATE mail_message SET receive_job_id='small' WHERE id BETWEEN 'm-000001' AND 'm-000003';
+            UPDATE mail_message SET receive_job_id='paged' WHERE id BETWEEN 'm-000004' AND 'm-000054';
+            ANALYZE;").unwrap();
+        let plan: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT id FROM mail_message INDEXED BY receipt_messages
+            WHERE receive_job_id='small' AND display_alias_id='box-00000001' AND merged_into IS NULL
+            ORDER BY received_at DESC,id DESC LIMIT 50",
+                [],
+                |row| row.get(3),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("receipt_messages"),
+            "{plan}"
+        );
+        println!("{plan}");
+    }
+    let page = |job: &str, offset| {
+        call(
+            &m,
+            json!({"action":"messages","aliasId":"box-00000001",
+        "jobId":job,"offset":offset,"limit":50}),
+        )
+    };
+    let open = |job: &str| {
+        call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":job,"includeFirstPage":true}),
+        )
+    };
+    let start = Instant::now();
+    let result = open("small");
+    println!(
+        "first batch + list: {:.3} ms",
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    assert_eq!(result["available"], 3);
+    assert_eq!(result["firstPage"]["total"], 3);
+    assert_eq!(page("paged", 50)["items"].as_array().unwrap().len(), 1);
+    measure("batch + 3 summaries", 30, || open("small"));
+    measure("second page (1 of 51)", 30, || page("paged", 50));
+
+    // 历史邮件总量不变，对照单地址大批量、跨地址代收和大量主邮箱下的直收搜索。
+    m.db().unwrap().execute_batch(
+        "BEGIN;
+         INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at,receipt_scope_version)
+         VALUES('deep','box-00000001','RECEIVE','MANUAL','d','SUCCEEDED',3,3,1),
+               ('wide','box-00000071','RECEIVE','MANUAL','w','SUCCEEDED',4,4,1),
+               ('cloud','box-00000071','RECEIVE','MANUAL','c','SUCCEEDED',5,5,1);
+         UPDATE mail_message SET receive_job_id='deep' WHERE id BETWEEN 'm-000055' AND 'm-050000';
+         UPDATE mail_message SET receive_job_id='cloud' WHERE alias_id='box-00000071';
+         UPDATE mail_message SET receive_job_id='wide',archive_alias_id=alias_id,
+             account_id='box-00000071',alias_id='box-00000071' WHERE alias_id<>account_id;
+         INSERT INTO mail_address(id,kind,email,email_key,created_at,updated_at,account_service)
+             SELECT 'extra-'||id,'ACCOUNT',id||'@icloud.com',id||'@icloud.com',1,1,'ICLOUD'
+             FROM mail_address WHERE kind='ALIAS' ORDER BY id LIMIT 5000;
+         INSERT INTO mail_account(id,service,imap_host,imap_port,imap_login,folder,tls_enabled,created_at,updated_at)
+             SELECT id,'ICLOUD','imap.mail.me.com',993,email,'INBOX',1,1,1 FROM mail_address WHERE id LIKE 'extra-%';
+         COMMIT; ANALYZE;",
+    ).unwrap();
+    let batch = |job: &str, offset, query: &str| {
+        call(
+            &m,
+            json!({
+                "action":"receiptAddresses","jobId":job,"offset":offset,"query":query
+            }),
+        )
+    };
+    let release = || call(&m, json!({"action":"releaseJobDetail","jobId":"wide"}));
+    let temp_bytes = || {
+        let db = m.db().unwrap();
+        let read = |sql| db.query_row(sql, [], |r| r.get::<_, u64>(0)).unwrap();
+        (read("PRAGMA temp.page_count") - read("PRAGMA temp.freelist_count"))
+            * read("PRAGMA temp.page_size")
+    };
+    let initial = temp_bytes();
+    measure("9,900 addresses: reopen + 5 summaries", 15, || {
+        release();
+        open("wide")
+    });
+    println!(
+        "temp projection: {} bytes",
+        temp_bytes().saturating_sub(initial)
+    );
+    assert_eq!(batch("wide", 0, "")["totalAddresses"], 9900);
+    assert_eq!(batch("wide", 0, "")["items"].as_array().unwrap().len(), 50);
+    assert_eq!(batch("cloud", 0, "test00071")["totalAddresses"], 1);
+    assert_eq!(page("deep", 0)["total"], 49946);
+    measure("50k messages: first page", 30, || page("deep", 0));
+    measure("50k messages: page 901", 30, || page("deep", 45000));
+    measure("9,900 addresses: first page", 30, || batch("wide", 0, ""));
+    measure("9,900 addresses: page 191", 30, || batch("wide", 9500, ""));
+    measure("9,900 addresses: alias search", 30, || {
+        batch("wide", 0, "test01000")
+    });
+    measure("5,100 accounts: iCloud search", 30, || {
+        batch("cloud", 0, "test00071")
+    });
+    release();
+    println!(
+        "temp after release: {} bytes",
+        temp_bytes().saturating_sub(initial)
     );
 }
 

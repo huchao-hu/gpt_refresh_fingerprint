@@ -1,8 +1,8 @@
 //! 合并当前进程的限制和持久化的退出待办。无待办时分页不产生额外查询。
 use super::storage::logout::{self, Receipt};
 use super::{
-    Account, AccountList, CommitError, Database, Kind, OfficialRejection, PendingTask, Row,
-    SkipReason, Status, TokenCheck, R,
+    Account, AccountList, BatchScope, CommitError, Database, Kind, OfficialRejection, PendingTask,
+    Row, ScopeSelection, SkipReason, Status, TokenCheck, R,
 };
 use crate::gpt::TaskResult;
 use std::{
@@ -92,6 +92,16 @@ pub(in crate::gpt) struct Restrictions {
 impl Restrictions {
     fn changes(&self) -> MutexGuard<'_, Changes> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn batch_selection(
+        &self,
+        path: &Path,
+        scope: BatchScope,
+        kind: Kind,
+        collect: bool,
+    ) -> R<ScopeSelection> {
+        Database::batch_selection(path, scope, kind, &self.changes(), collect)
     }
 
     pub fn save(

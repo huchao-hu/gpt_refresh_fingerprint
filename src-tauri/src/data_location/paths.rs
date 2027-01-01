@@ -370,6 +370,7 @@ pub(super) fn allowed(kind: usize, p: &Path) -> bool {
             s == DB
                 || s.strip_prefix("mail.before-v10-")
                     .or_else(|| s.strip_prefix("mail.before-v11-"))
+                    .or_else(|| s.strip_prefix("mail.before-v12-"))
                     .and_then(|x| x.strip_suffix(".sqlite3"))
                     .is_some_and(|h| {
                         h.len() == 64
