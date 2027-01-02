@@ -27,6 +27,7 @@
     history: '<path d="M3 11a9 9 0 1 1 3 8M3 5v6h6M12 7v5l3.5 2"/>',
     prev: '<path d="m15 6-6 6 6 6"/>',
     next: '<path d="m9 6 6 6-6 6"/>',
+    chevronDown: '<path d="m6 9 6 6 6-6"/>',
     back: '<path d="M20 12H4m7-7-7 7 7 7"/>',
     edit: '<path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1Z M14 6l4 4"/>',
     copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/>',
@@ -57,7 +58,7 @@
   const pageSize = 50;
   const aliasBatchLimit = 500; // 与移除预览、移除及恢复接口的单批上限一致。
   const {
-    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
+    addressKey, uniqueKeys, linkedAddressIds, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
   } = window.MailModel;
   const $ = id => document.getElementById(id);
   const panel = () => $("panel-mail");
@@ -194,7 +195,7 @@
     (!a.deletedAt || (owner(a.accountId) && !owner(a.accountId).deletedAt));
   // 本次归档在数据库中分页，普通邮箱仍使用本机地址索引分页。
   const aliasPageRows = () => ui.archive ? ui.visible : pageItems(ui.visible, ui.aliasPage);
-  const visibleTotal = () => ui.archive?.total ?? ui.visible.length;
+  const visibleTotal = () => ui.archive?.loading ? 0 : ui.archive?.total ?? ui.visible.length;
   const removedView = () => ui.filters.status === "removed";
   const supports = m => !!m && !!ui.data.capabilities?.[m.service === "ICLOUD" ? "icloud" : "duck"];
   const serviceReady = m => m.serviceStatus === "READY";
@@ -229,7 +230,7 @@
   // 只核对双方唯一、未打码的收件地址。直收地址也参与匹配。
   function matched(a) {
     if (ui.mask || !enabled(a) || a.directIssue) return false;
-    return ui.aliasKeys.has(addressKey(a.email));
+    return ui.linkedIds.has(a.id);
   }
   function resetQuery() {
     ui.query = "";
@@ -490,7 +491,7 @@
     const changed = keys.size !== ui.accountKeys.size || [...keys].some(key => !ui.accountKeys.has(key));
     if (changed) {
       ui.accountKeys = keys;
-      if (ui.data) ui.aliasKeys = linkedKeys(ui.data.aliases, keys);
+      if (ui.data) ui.linkedIds = linkedAddressIds(ui.data.aliases, keys);
     }
     if (ui.mask === !!privacy) {
       if (changed && ui.data) {
@@ -511,16 +512,16 @@
     closeDialog();
     $("mailTip").replaceChildren();
     if (ui.mask) work().replaceChildren();
-    const resetPage = !!ui.filters.term.trim();
+    const resetPage = !!ui.filters.term.trim() || !!ui.filters.match;
     ui.filters.term = "";
     ui.filters.match = "";
     choose(ui.selected);
     if (ui.archive) {
       ui.archive.error = "";
       ui.panes = null;
-      render();
-      // 仅在移除地址搜索条件时回到首页，单纯切换打码不应换到另一个地址。
-      loadArchive(resetPage ? 0 : ui.aliasPage);
+      // 移除搜索词或账号匹配条件时回到首页，单纯切换打码应保留所在页。
+      if (!resetPage) render();
+      loadArchive(resetPage ? 0 : ui.aliasPage, resetPage);
       return;
     }
     // 清空筛选后若刷新失败，不能因隐藏旧错误详情而丢失重试入口。
@@ -702,7 +703,7 @@
     // An outstanding native file dialog or request may keep the session alive.
     ui.data = ui.read = ui.list = ui.visible = ui.panes = ui.masterRender = null;
     ui.aliases.clear();
-    ui.aliasKeys?.clear();
+    ui.linkedIds?.clear();
     ui.accounts.clear();
     ui.groups?.clear();
     ui.routeTasks?.clear();
@@ -720,7 +721,10 @@
   function turnAddressPage(page) {
     if (ui.tab !== "inbox" || ui.freshInbox || !Number.isInteger(page) ||
         page === ui.aliasPage || page < 0 || page * pageSize >= visibleTotal()) return;
-    if (ui.archive) return loadArchive(page, true);
+    if (ui.archive) {
+      if (ui.aliasDraft != null) return applyAliasSearch();
+      return loadArchive(page, true, ui.archive.pageKey);
+    }
     // 快速折返时只借用出发地址已有的首屏摘要，停止翻页后仍只读复核最终页。
     const first = !ui.offset && !ui.query && !ui.gptOnly && !ui.unread && !ui.read && ui.list?.items
       ? { id: ui.selected, list: ui.list } : null;
@@ -762,7 +766,7 @@
     else if (before.showList && list) ui.aliasScroll = list.scrollTop;
     // 缓存的只是空列表外框。正文、图片和邮件行不在此处留副本。
     const shell = showInbox && !reading ? inbox() : "";
-    const ownerEmail = owner(filters.owner)?.email;
+    const ownerEmail = owner(ui.archive?.accountId ?? filters.owner)?.email;
     ui.panes = { single, aliasId, aliasPage, filters, showList, showInbox, toolbar, shell, ownerEmail };
     const newList = !sameLayout || before.resetList || before.aliasPage !== aliasPage ||
       before.ownerEmail !== ownerEmail;
@@ -976,7 +980,7 @@
     return esc(user + "@" + domain + parts[3]);
   }
   function addressRow(a, i) {
-    const active = a.id === ui.selected && !ui.single;
+    const active = a.id === ui.selected && (!ui.single || !!ui.archive);
     const locked = isDirect(a);
     const actionable = canChangeAlias(a);
     const box = writable() && !ui.mask
@@ -996,21 +1000,39 @@
         )}</span><span class="mail-counter" id="mailBadge${i}">${addressCounter(a)}</span></span>
         <span class="alias-address clip">${aliasAddress(a)}</span></span></button>${action}</div>`;
   }
+  function addressFilterTags() {
+    const { status, service: provider, match } = ui.filters;
+    const source = owner(ui.archive?.accountId ?? ui.filters.owner);
+    const tags = [];
+    if (source) {
+      const email = masterAddress(source);
+      const action = ui.archive ? "filters" : "dropFilter:owner";
+      const title = (ui.archive ? "切换收件主邮箱 " : "取消主邮箱筛选 ") + email;
+      tags.push(`<button type="button" class="filter-source" data-mail="${action}" title="${title}" aria-label="${title}">
+        ${ico("letter", 14)}<span class="clip">${email}</span>${ico(ui.archive ? "chevronDown" : "x", 13)}</button>`);
+    }
+    function tag(key, label, title = "取消筛选 " + label) {
+      tags.push(`<button type="button" data-mail="dropFilter:${key}" title="${title}" aria-label="${title}">${label}${ico("x", 13)}</button>`);
+    }
+    if (ui.archive) tag("batch", "本次归档", "退出本次归档，仅保留收件主邮箱");
+    if (provider) tag("service", service({ service: provider }));
+    if (status !== "normal") tag("status", { ACTIVE: "已启用", DISABLED: "已停用", removed: "已移除" }[status]);
+    if (match) tag("match", match === "linked" ? "已匹配账号" : "未匹配账号");
+    return tags;
+  }
   function addresses() {
-    const { status, service: provider, owner: id, term, match } = ui.filters;
-    const tags = [
-      { ACTIVE: "已启用", DISABLED: "已停用", removed: "已移除" }[status],
-      provider ? service({ service: provider }) : "",
-      id ? masterAddress(owner(id)) : "",
-      match === "linked" ? "已匹配账号" : match === "other" ? "未匹配账号" : "",
-    ].filter(Boolean);
+    const { term } = ui.filters;
+    const tags = addressFilterTags();
+    const filtered = tags.length > 0 || !!term.trim();
     const list = ui.visible;
     const total = visibleTotal();
     const showCount = !ui.archive || (!ui.archive.loading && !ui.archive.error && (total || !ui.archive.legacy));
+    const count = ui.archive && filteringArchive() ? "匹配" : "共";
+    const messages = ui.archive?.matchedMessages;
     const empty = ui.archive ? (ui.single ? archiveEmpty() : "") : removedView() && !term && tags.length === 1
       ? blank("history", "没有已移除的地址", "移除的隐私地址会显示在这里。")
       : ui.data.aliases.length
-      ? blank("search", "没有匹配的地址", "检查筛选条件或搜索词。", link("清除筛选", "clearFilters"))
+      ? blank("search", "没有匹配的地址", "请调整上方筛选条件或搜索词。")
       : blank(
           "at",
           "还没有隐私地址",
@@ -1019,20 +1041,15 @@
         );
     return `<div class="paper">
       ${ui.archive?.legacy ? "" : `<div class="line alias-find">${search("aliasQuery", ui.archive ? "搜索本次地址或标签" : "搜索地址或标签", ui.aliasDraft ?? term)}
-      ${ui.archive ? "" : `<button class="icon-btn filter ${tags.length ? "focus" : ""}" data-mail="filters" aria-label="筛选隐私地址">${ico("filter")}</button>`}</div>`}
-      ${
-        !ui.archive && (tags.length || term)
-          ? `<div class="filter-chips">${tags.map(a => `<span class="tiny-pill clip">${a}</span>`).join("")}${link(
-              "清除",
-              "clearFilters"
-            )}</div>`
-          : ""
-      }
+      <button type="button" class="icon-btn filter${filtered ? " focus" : ""}" data-mail="filters" aria-label="筛选隐私地址" aria-haspopup="dialog">${ico("filter")}</button></div>`}
+      ${filtered ? `<div class="filter-chips" role="group" aria-label="已选筛选条件">${tags.join("")}
+        <button type="button" data-mail="clearFilters">全部清除</button></div>` : ""}
       ${writable() && !ui.mask ? '<div id="mailAliasSelection" class="alias-selection line" role="group" aria-label="选择隐私地址"></div>' : ""}
       <div class="alias-list list-scroll ${ui.single ? "wide-alias" : ""}" id="aliasList" tabindex="0">
         ${list.length ? aliasPageRows().map(addressRow).join("") : empty}
       </div>
-      <div class="panel-bottom"><span>${showCount ? `共 ${total} 个地址` : ""}</span>${pager(
+      <div class="panel-bottom"><span>${showCount ? `${count} ${total} 个地址` : ""}</span>
+      ${showCount && messages != null ? `<span>当前结果 ${messages} 封</span>` : ""}${pager(
         "aliasPage",
         ui.aliasPage,
         total
@@ -1177,7 +1194,8 @@
   }
   function inbox() {
     const a = selected();
-    if (ui.archive && !a) return `<article class="inbox paper">${archiveEmpty()}</article>`;
+    if (ui.archive && !a) return `<article class="inbox paper">
+      ${ui.single ? `<div class="narrow-strip">${link("地址列表", "aliases", "back")}</div>` : ""}${archiveEmpty()}</article>`;
     if (!a)
       return `<article class="inbox paper">${blank(
         "tray",
@@ -2047,6 +2065,10 @@
   }
   async function requestClose() {
     const modal = ui.modal;
+    if (modal?.kind === "filters") {
+      closeDialog();
+      return applyAliasSearch();
+    }
     if (modal?.draft) return returnToManage(modal.account, modal.draft);
     if (modal?.kind !== "verifyAccount") return closeDialog();
     if (!modal.jobId || modal.cancelling) return;
@@ -2129,40 +2151,61 @@
     ]);
   }
   function filtersDialog() {
-    const { owner, service, status, match } = ui.filters;
+    const { service, status, match } = ui.filters;
+    const source = ui.archive?.accountId ?? ui.filters.owner;
+    const states = [["normal", "未移除"], ["ACTIVE", "已启用"], ["DISABLED", "已停用"]];
+    if (!ui.archive) states.push(["removed", "已移除"]);
+    const fields = ui.archive?.legacy ? "" :
+      select(
+        "邮箱服务",
+        "mailService",
+        [
+          ["", "所有服务商"],
+          ["QQ", "QQ（主邮箱本身）"],
+          ["DUCK", "Duck"],
+          ["ICLOUD", "iCloud"],
+          ["NETEASE163", "网易 163（主邮箱本身）"],
+        ],
+        service
+      ) +
+      select("地址状态", "mailStatus", states, status) +
+      select("GPT 账号", "mailMatch", [["", "全部地址"], ["linked", "已匹配账号"], ["other", "未匹配账号"]], match);
     present(
-      { kind: "filters" },
+      { kind: "filters", source },
       "筛选隐私邮箱",
       "filter",
-      select("收件主邮箱", "mailOwner", [["", "所有主邮箱"], ...mainOptions(ui.data.accounts)], owner) +
-        select(
-          "邮箱服务",
-          "mailService",
-          [
-            ["", "所有服务商"],
-            ["QQ", "QQ（主邮箱本身）"],
-            ["DUCK", "Duck"],
-            ["ICLOUD", "iCloud"],
-            ["NETEASE163", "网易 163（主邮箱本身）"],
-          ],
-          service
-        ) +
-        select(
-          "地址状态",
-          "mailStatus",
-          [
-            ["normal", "未移除"],
-            ["ACTIVE", "已启用"],
-            ["DISABLED", "已停用"],
-            ["removed", "已移除"],
-          ],
-          status
-        ) +
-        select("GPT 账号", "mailMatch", [["", "全部地址"], ["linked", "已匹配账号"], ["other", "未匹配账号"]], match),
+      select("收件主邮箱", "mailOwner", [["", "所有主邮箱"], ...mainOptions(ui.data.accounts)], source) +
+        fields + (ui.archive ? '<div id="mailFilterScope" class="muted-t" role="status"></div>' : ""),
       cancel + primary("应用筛选", "applyFilters"),
-      "short",
-      link("清除条件", "clearFilters")
+      "short"
     );
+    if (ui.archive) updateFilterScope();
+  }
+  function updateFilterScope() {
+    const changed = $("mailOwner").value !== ui.modal.source;
+    for (const id of ["mailService", "mailStatus", "mailMatch"]) {
+      if ($(id)) $(id).disabled = changed;
+    }
+    $("mailFilterScope").textContent = changed
+      ? "应用后退出本次归档，显示所选范围内的全部未移除地址。"
+      : ui.archive.legacy ? "历史任务仅保留收件统计。" : "只筛选本次收到邮件的地址。";
+  }
+  function applyAddressFilters() {
+    const id = $("mailOwner").value;
+    if (ui.archive && id !== ui.modal.source) return navigate("inbox", { ...filterDefaults(), owner: id });
+    if (ui.archive?.legacy) return closeDialog();
+    const filters = {
+      ...ui.filters,
+      term: ui.aliasDraft ?? ui.filters.term,
+      owner: ui.archive ? "" : id,
+      service: $("mailService").value,
+      status: $("mailStatus").value,
+      match: $("mailMatch").value,
+    };
+    cancelAliasSearch();
+    closeDialog();
+    if (Object.keys(filters).every(key => filters[key] === ui.filters[key])) return;
+    return setFilters(filters);
   }
   const credentials = {
     DUCK: { name: "QQ 邮箱 IMAP 授权码", example: "name@qq.com",
@@ -2489,8 +2532,10 @@
       closeDialog();
       tip(results[0]?.message || "本机状态已更新。");
       ui.aliasPicked.clear();
-      if (operation === "restore" || operation === "enable") ui.filters = filterDefaults();
-      if (operation === "remove") ui.filters = { ...filterDefaults(), status: "removed" };
+      if (!ui.archive) {
+        if (operation === "restore" || operation === "enable") ui.filters = filterDefaults();
+        if (operation === "remove") ui.filters = { ...filterDefaults(), status: "removed" };
+      }
     }
     await refresh();
   }
@@ -3536,7 +3581,23 @@
     ui.detail = true;
     return loadArchive(0, true);
   }
-  async function loadArchive(page = ui.aliasPage, reset = false) {
+  // 主邮箱由收件任务确定。其余条件与搜索词一起交给本机查询，先筛选再分页。
+  function archiveFilters() {
+    const { service, status, match } = ui.filters;
+    const filters = {};
+    if (service) filters.service = service;
+    if (status !== "normal") filters.status = status;
+    if (match && !ui.mask) {
+      const linked = match === "linked";
+      // 本批全部地址能放进一页时，优先发送较小的集合，由后端校验覆盖范围。
+      const known = ui.archive.knownIds;
+      filters.match = known && known.length * 2 < ui.linkedIds.size
+        ? { linked, known, ids: known.filter(id => ui.linkedIds.has(id)) }
+        : { linked, ids: [...ui.linkedIds] };
+    }
+    return filters;
+  }
+  async function loadArchive(page = ui.aliasPage, reset = false, pageKey) {
     const batch = ui.archive;
     if (!batch) return;
     const ticket = ++batch.ticket;
@@ -3545,6 +3606,7 @@
     batch.dirty = false;
     batch.error = "";
     batch.missingAddress = false;
+    batch.pageKey = null;
     if (!reset) ui.aliasPicked.clear();
     if (reset) {
       choose();
@@ -3558,13 +3620,25 @@
     try {
       // 仅在即将打开新地址的邮件栏时预取，窄屏停在地址列表时无需读取邮件。
       const includeFirstPage = reset && (!ui.single || ui.detail);
-      let result = batch.legacy ? null : await call("receiptAddresses", {
-        jobId, query: ui.filters.term.trim(), offset, limit: pageSize, includeFirstPage,
+      // 只有同条件翻页才传页标识。数据变化后带完整条件重查一次，不能悄悄去掉筛选。
+      const lookup = key => call("receiptAddresses", {
+        jobId, offset, limit: pageSize, includeFirstPage,
+        query: key ? "" : ui.filters.term.trim(), filters: key ? { pageKey: key } : archiveFilters(),
       });
+      let result = batch.legacy ? null : await lookup(pageKey);
       if (!current()) return;
+      if (result?.scope === "expired") {
+        batch.knownIds = null;
+        result = await lookup();
+        if (!current()) return;
+        if (result.scope === "expired") throw Error("归档资料已变化，请重新读取本机记录。");
+      }
+      batch.accountId = result?.accountId ?? batch.accountId;
       // 旧任务只能按已有回执显示数量，绝不拿最近几封邮件补齐。
       if (batch.legacy || result.scope === "legacy") {
         batch.legacy = true;
+        cancelAliasSearch();
+        ui.filters = filterDefaults();
         const detail = await call("jobDetail", { jobId, offset });
         if (!current()) {
           if (detail.totalAddresses > pageSize && ui?.archive !== batch) releaseJobDetail(jobId);
@@ -3573,18 +3647,29 @@
         result = { totalAddresses: detail.totalAddresses,
           items: Object.entries(detail.counts).map(([aliasId, count]) => ({ aliasId, count })) };
       }
-      if (page && !result.items.length) return loadArchive(0, true);
+      if (page && !result.items.length) {
+        if (result.totalAddresses) return loadArchive(0, true, result.pageKey);
+        page = 0;
+      }
       const rows = result.items.map(item => ui.aliases.get(item.aliasId));
       batch.missingAddress = rows.some(a => !a);
       if (batch.missingAddress) throw Error("地址资料已变化，请重新读取本机记录。");
       batch.total = result.totalAddresses;
+      batch.pageKey = result.pageKey;
+      batch.batchAddresses = result.batchAddresses ?? result.totalAddresses;
+      batch.matchedMessages = result.matchedMessages;
       batch.available = result.available;
       batch.counts = new Map(result.items.map(item => [item.aliasId, item.count]));
+      if (result.batchAddresses === rows.length) batch.knownIds = [...batch.counts.keys()];
+      // 结果缩至一页时能核实全部勾选；多页时不能根据当前页删除其他页的选择。
+      if (batch.total === rows.length && ui.aliasPicked.size) {
+        for (const id of ui.aliasPicked) if (!batch.counts.has(id)) ui.aliasPicked.delete(id);
+      }
       batch.loading = false;
       ui.visible = rows;
       ui.aliasPage = page;
       if (!batch.counts.has(ui.selected)) {
-        if (!reset && page && ui.selected) return loadArchive(0, true);
+        if (!reset && page && ui.selected) return loadArchive(0, true, result.pageKey);
         choose(rows[0]?.id);
       }
       if (!rows.length) ui.detail = false;
@@ -3611,32 +3696,34 @@
       render();
     }
   }
+  function filteringArchive() {
+    const { term, service, status, match } = ui.filters;
+    return !!(term.trim() || service || status !== "normal" || match);
+  }
   function archiveSummary() {
     const batch = ui.archive;
     if (!batch) return "";
-    const { original, available, total, legacy, createdAt } = batch;
-    const searching = !!ui.filters.term.trim();
+    const { original, available, batchAddresses, legacy, createdAt } = batch;
     const count = original != null && original !== available && !legacy
       ? `本次归档 ${original} 封 · 当前可查看 ${available} 封`
-      : `${searching ? "本次共 " : ""}${legacy ? original ?? 0 : available} 封`;
-    let text = `${total} 个地址 · ${count}`;
-    if (batch.loading) text = "正在读取本机记录…";
-    else if (batch.error) text = "读取失败";
-    else if (legacy && !total) text = count;
-    else if (searching) text = `${count} · 匹配 ${total} 个地址`;
+      : `${legacy ? original ?? 0 : available} 封`;
+    let text = `${batchAddresses} 个地址 · ${count}`;
+    if (batchAddresses == null) text = batch.error ? "读取失败" : "正在读取本机记录…";
+    else if (legacy && !batchAddresses) text = count;
     return `<div class="archive-summary line" role="status">${ico("tray", 16)}
       <strong>${legacy ? "历史收件统计" : "本次收件"}</strong><span class="grow">${esc(text)}</span>
-      ${createdAt ? `<time>${fullDate(createdAt)}</time>` : ""}${link("清除筛选", "clearFilters", "x")}</div>`;
+      ${createdAt ? `<time>${fullDate(createdAt)}</time>` : ""}</div>`;
   }
   function archiveEmpty() {
     const batch = ui.archive;
     if (batch.loading) return blank("tray", "正在读取本次归档", "");
     if (batch.error) return blank("warn", "无法读取本次归档", batch.error, link("重试", "archiveRetry"));
     if (batch.legacy) return blank("history", "仅保存了归档总数", "这次收件没有地址明细，无法定位当时归档的邮件。");
-    if (ui.filters.term.trim() && batch.available) return blank("search", "没有匹配的地址", "请修改搜索词，或清空搜索查看本次所有地址。");
+    if (filteringArchive() && batch.available) return blank("search", "没有匹配的地址", "请调整上方筛选条件或搜索词。");
     return blank("tray", "本次暂无可查看的邮件", "本次归档的邮件可能已删除或合并。");
   }
   function navigate(tab, filters) {
+    const fromArchive = !!ui.archive;
     closeDialog();
     leaveArchive();
     cancelAliasSearch();
@@ -3645,9 +3732,18 @@
     if (filters) ui.filters = filters;
     choose();
     reconcile();
-    ui.detail = !!filters?.owner && ui.visible.length === 1 && isDirect(selected());
+    ui.detail = !fromArchive && !!filters?.owner && ui.visible.length === 1 && isDirect(selected());
     render();
     return loadMessages();
+  }
+  function dropFilter(key) {
+    if (key === "batch" && ui.archive) {
+      return navigate("inbox", { ...filterDefaults(), owner: ui.archive.accountId || "" });
+    }
+    if (!["owner", "service", "status", "match"].includes(key)) return;
+    const term = ui.aliasDraft ?? ui.filters.term;
+    cancelAliasSearch();
+    return setFilters({ ...ui.filters, term, [key]: filterDefaults()[key] });
   }
   function clearFilters() {
     closeDialog();
@@ -3678,6 +3774,10 @@
     ui.pages.reset();
     ui.aliasPicked.clear();
     ui.filters = filters;
+    if (ui.archive) {
+      ui.archive.all = false;
+      return loadArchive(0, true);
+    }
     const previous = ui.selected;
     reconcile();
     render();
@@ -3691,11 +3791,6 @@
     if (ui.aliasDraft == null) return;
     const term = ui.aliasDraft;
     cancelAliasSearch();
-    if (ui.archive) {
-      ui.aliasPicked.clear();
-      ui.filters = { ...ui.filters, term };
-      return loadArchive(0, true);
-    }
     return setFilters({ ...ui.filters, term });
   }
   function searchMessages(offset = 0, delay = 0) {
@@ -3769,6 +3864,7 @@
     if (id === "mailSelectAll") updateBulk(checked);
     if (e.target.hasAttribute("data-bulk")) updateBulk();
     if (id === "mailOwner" && ui.modal.kind === "newAlias") updateAliasForm();
+    if (id === "mailOwner" && ui.modal.kind === "filters" && ui.archive) updateFilterScope();
     if (id === "mailActive" && ui.modal.kind === "editAlias")
       e.target.previousElementSibling.textContent = checked ? "已启用" : "已停用";
     if (id === "mailConfirm") {
@@ -3888,18 +3984,14 @@
         ui.detailVersion++;
         return render();
       case "filters":
-        applyAliasSearch();
+        // 暂停本次归档的搜索，应用时合并查询，取消弹窗时只提交已输入的搜索词。
+        if (ui.archive) clearTimeout(ui.aliasTimer);
+        else applyAliasSearch();
         return filtersDialog();
       case "applyFilters":
-        ui.filters = {
-          ...ui.filters,
-          owner: $("mailOwner").value,
-          service: $("mailService").value,
-          status: $("mailStatus").value,
-          match: $("mailMatch").value,
-        };
-        closeDialog();
-        return setFilters(ui.filters);
+        return applyAddressFilters();
+      case "dropFilter":
+        return dropFilter(param);
       case "clearFilters":
         return clearFilters();
       case "clearQuery":
@@ -4178,6 +4270,7 @@
         "archiveAll",
         "archiveRetry",
         "removed",
+        "dropFilter",
         "clearFilters",
         "clearQuery",
         "nextPage",

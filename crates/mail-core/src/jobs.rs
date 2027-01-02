@@ -638,7 +638,6 @@ const DROP_RECEIPT: &str = "DROP TABLE IF EXISTS temp.receipt_key;
      DROP TABLE IF EXISTS temp.receipt_gpt;";
 
 pub fn release_detail(db: &Connection, job: &str) -> Result<Value> {
-    crate::receive::release_receipt(db, job)?;
     if cached_count(db, job)?.is_some() {
         db.execute_batch(DROP_RECEIPT)?;
     }

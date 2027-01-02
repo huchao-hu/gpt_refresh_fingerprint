@@ -16,7 +16,7 @@ mod delivery;
 mod rearchive;
 mod receipt;
 use delivery::{Address, AddressBook, Delivery};
-pub(crate) use receipt::{receipt_addresses, release as release_receipt};
+pub(crate) use receipt::{ReceiptPages, ReceiptQuery};
 #[cfg(all(test, windows))]
 mod bench;
 pub(crate) mod delete;

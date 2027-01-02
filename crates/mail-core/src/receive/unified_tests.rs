@@ -268,6 +268,51 @@ fn receipt_scope_only_returns_the_selected_delivery_and_current_addresses() {
 }
 
 #[test]
+fn receipt_scope_filters_by_alias_service_without_changing_the_receiving_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = Mailbox::open(dir.path(), true, |_| {}).unwrap();
+    let cloud = account(&m, "ICLOUD", "main@icloud.com");
+    let net = account(&m, storage::NETEASE, "registration@163.com");
+    let child = alias(&m, &cloud, "private@icloud.com");
+    let duck = alias(&m, &net, "news@duck.com");
+    route(&m, &cloud, &net);
+    let job = reserve(
+        &m,
+        Work::Receive {
+            alias_id: child.clone(),
+        },
+    );
+    let recipients = [
+        "registration@163.com",
+        "private@icloud.com",
+        "news@duck.com",
+    ]
+    .map(|to| (to.to_owned(), true));
+    let (session, _) = imap::tests::open_at(57, &bench::transcript(54, &recipients));
+    let mut report = Report::default();
+    m.receive_with(&job, &mut report, |_, _, _, _| Ok(session))
+        .unwrap();
+    assert_eq!(report.added, 3);
+    m.finish(&job, report, Ok(())).unwrap();
+    for (service, id) in [
+        ("ICLOUD", &child),
+        ("DUCK", &duck),
+        (storage::NETEASE, &net),
+    ] {
+        let result = call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":job.id,
+            "filters":{"service":service},"includeFirstPage":true}),
+        );
+        assert_eq!(result["accountId"], net);
+        assert_eq!(result["batchAddresses"], 3);
+        assert_eq!(result["totalAddresses"], 1);
+        assert_eq!(result["firstPage"]["aliasId"], *id);
+        assert_eq!(result["firstPage"]["total"], 1);
+    }
+}
+
+#[test]
 fn receipt_scope_search_respects_direct_login_conflicts_and_unicode() {
     let (_dir, m, other, _) = crate::tests::setup();
     let cloud = account(&m, "ICLOUD", "studio@icloud.com");

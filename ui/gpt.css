@@ -49,10 +49,10 @@
   .gp-dialog h2, .gp-dialog h3, .gp-slot, .gp-profile, .gp-line) {
   display: flex; align-items: center; gap: 8px;
 }
-.gp-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.gp-toolbar { display: flex; align-items: center; gap: 8px; }
 .gp-toolbar select { width: 124px; }
 .gp-search {
-  flex: 1; min-width: 160px; max-width: 340px; padding: 0 10px;
+  flex: 1; min-width: 0; max-width: 340px; padding: 0 10px;
   border-radius: 8px; border: 1px solid var(--border-strong); color: var(--text-secondary);
   background: var(--gp-inset);
 }
@@ -75,7 +75,28 @@
 .gp-scope-counts span { font-size: 12px; color: var(--text-secondary); }
 .gp-scope-counts b { font-size: 16px; color: var(--text-primary); }
 #panel-gpt #gp-actions .gp-task { flex: 1 0 auto; padding-inline: 12px; }
-@container gpt (max-width: 910px) {
+/* 桌面最小窗口展开侧栏后仍保持一行。优先收窄搜索框和间距，保留所有按钮文字。 */
+@container gpt (635px < width <= 900px) {
+  .gp-toolbar { gap: 6px; }
+  #panel-gpt .gp-toolbar > :is(.gp-search, .gp-switch, #gp-actions, .gs-toolbar) { gap: inherit; }
+  .gp-toolbar select { width: 104px; }
+  #panel-gpt .gp-toolbar button:not(.gs-gear), #panel-gpt #gp-actions .gp-task { padding-inline: 8px; gap: 4px; }
+}
+@container gpt (635px < width <= 810px) {
+  .gp-toolbar { gap: 5px; }
+  #panel-gpt .gp-toolbar :is(.gp-search, select) { padding-inline: 6px; }
+  .gp-toolbar select { width: 90px; }
+  #panel-gpt .gp-toolbar button:not(.gs-gear), #panel-gpt #gp-actions .gp-task { font-size: 12px; padding-inline: 6px; }
+  #panel-gpt .gp-toolbar .gp-switch svg { display: none; }
+}
+@container gpt (635px < width <= 710px) {
+  .gp-toolbar { gap: 4px; }
+  #panel-gpt .gp-search svg { display: none; }
+  #panel-gpt #gp-actions .gp-task { padding-inline: 5px; gap: 3px; }
+  #panel-gpt .gp-toolbar button:not(.gs-gear) svg { width: 14px; height: 14px; }
+  #panel-gpt .gp-search input:placeholder-shown::-webkit-search-cancel-button { display: none; }
+}
+@container gpt (max-width: 635px) {
   .gp-toolbar {
     display: grid; grid-template-columns: minmax(0,1fr) auto auto;
     grid-template-areas: "search status view" "checks checks settings";
@@ -91,7 +112,7 @@
     grid-template-columns: minmax(0,1fr) auto;
     grid-template-areas: "search status" "view settings" "checks checks";
   }
-  .gp-toolbar .gp-switch { justify-self: start; margin-left: 0; }
+  #panel-gpt .gp-toolbar .gp-switch { justify-self: start; margin-left: 0; }
   #panel-gpt .gp-toolbar select[aria-label] { width: 100%; }
   .gp-toolbar #gp-actions { justify-self: stretch; }
 }
@@ -401,6 +422,7 @@
   #gp-actions { flex-wrap: wrap; }
 }
 @container gpt (max-width: 355px) {
+  #panel-gpt .gp-toolbar .gp-switch button { font-size: 0; gap: 0; }
   .gp-card .gp-avatar { display: none; }
   .gp-results .gp-result svg { display: none; }
   .gp-results .gp-result time { padding-left: 0; }

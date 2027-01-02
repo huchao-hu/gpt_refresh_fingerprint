@@ -18,17 +18,21 @@
     return found;
   }
 
-  // 账号一侧已经校验过完整邮箱。只保留能匹配的键，避免为每个隐私地址常驻一份小写副本。
-  function linkedKeys(rows, accountKeys) {
-    const keys = [];
-    if (accountKeys.size) {
-      for (const row of rows) {
-        if (row.deletedAt) continue;
-        const key = (row.email || "").trim().toLowerCase();
-        if (accountKeys.has(key)) keys.push(key);
-      }
+  // 两侧都要唯一。停用地址仍参与重名判断，只有可用的唯一地址才能标为已匹配。
+  // 只保留地址 ID，普通列表与归档筛选共享同一份结果。
+  function linkedAddressIds(rows, accountKeys) {
+    const ids = new Set();
+    if (!accountKeys.size) return ids;
+    const matches = new Map();
+    for (const row of rows) {
+      if (row.deletedAt) continue;
+      const key = (row.email || "").trim().toLowerCase();
+      if (accountKeys.has(key)) matches.set(key, matches.has(key) ? null : row);
     }
-    return uniqueKeys(keys);
+    for (const row of matches.values()) {
+      if (row?.state === "ACTIVE" && !row.directIssue) ids.add(row.id);
+    }
+    return ids;
   }
 
   function indexAddresses(rows, accountKeys) {
@@ -40,7 +44,7 @@
       aliasCounts.set(row.accountId, (aliasCounts.get(row.accountId) || 0) + 1);
       aliasCount++;
     }
-    return { aliases, aliasCounts, aliasCount, aliasKeys: linkedKeys(rows, accountKeys) };
+    return { aliases, aliasCounts, aliasCount, linkedIds: linkedAddressIds(rows, accountKeys) };
   }
 
   // 直收地址与主邮箱共用同一个 ID。QQ 的服务标识与其 Duck 子地址相同。
@@ -161,6 +165,6 @@
   }
 
   window.MailModel = Object.freeze({
-    addressKey, uniqueKeys, linkedKeys, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
+    addressKey, uniqueKeys, linkedAddressIds, indexAddresses, isDirect, addressService, receiveId, receiveGroups, filterAddresses, refreshQueue, pageReads,
   });
 })();

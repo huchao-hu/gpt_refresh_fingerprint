@@ -81,11 +81,11 @@
   border-radius: 10px; color: var(--text-info); font-size: 13px; font-variant-numeric: tabular-nums;
 }
 #panel-mail .archive-summary strong { color: var(--text-primary); }
-#panel-mail .archive-summary time { font-size: 12px; color: #a8bdd6; padding-inline: 8px; }
-#panel-mail .archive-summary .txtlink, #panel-mail .archive-switch .txtlink {
+#panel-mail .archive-summary time { margin-left: auto; font-size: 12px; color: #a8bdd6; }
+#panel-mail .archive-switch .txtlink {
   color: #b8dcff; font-weight: 600; padding: 4px 8px; border-radius: 6px;
 }
-#panel-mail :is(.archive-summary,.archive-switch) .txtlink:hover { background: var(--ct-hover); text-decoration: none; }
+#panel-mail .archive-switch .txtlink:hover { background: var(--ct-hover); text-decoration: none; }
 #panel-mail .archive-count {
   flex: none; border-radius: 6px; padding: 1px 6px; line-height: 17px;
   background: var(--ct-control); color: #c6ddfa; font-size: 11px; font-variant-numeric: tabular-nums;
@@ -97,7 +97,6 @@
 }
 @media (max-width: 620px) {
   #panel-mail .archive-summary { font-size: 12px; padding: 6px 9px; gap: 5px; }
-  #panel-mail .archive-summary time { display: none; }
 }
 #panel-mail .paper { min-width: 0; min-height: 0; background: var(--ct-card); border: 1px solid var(--ct-border); border-radius: var(--radius-md); box-shadow: var(--ct-shadow); }
 #panel-mail .split { display: grid; grid-template-columns: minmax(252px,31.7%) minmax(0,1fr); gap: 15px; min-height: 0; flex: 1; }
@@ -117,7 +116,24 @@
 #panel-mail .mail-search input { font-size: 12px; line-height: 18px; }
 #panel-mail input::placeholder { color: #9bacc2; }
 #panel-mail .filter { width: 34px; height: 34px; border-radius: 9px; flex: none; background: var(--ct-control); border-color: var(--ct-border); color: var(--text-primary); }
-#panel-mail .filter.focus { background: #203c61; border-color: #569de7; }
+#panel-mail .filter.focus { background: #203c61; border-color: #569de7; color: #bddbff; }
+#panel-mail .filter-chips {
+  display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 12px 10px;
+}
+#panel-mail .filter-chips:first-child { padding-top: 12px; }
+#panel-mail .filter-chips button {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-height: 24px; padding: 1px 6px;
+  font-size: 12px; line-height: 18px; white-space: nowrap; border-radius: 6px;
+  background: #303e53; color: #dae5f7; border: 1px solid #3c4b61;
+}
+#panel-mail .filter-chips .glyph { flex: none; opacity: .86; }
+#panel-mail .filter-chips .filter-source { background: #233b5b; color: #bddbff; border-color: #395a82; }
+#panel-mail .filter-chips [data-mail="dropFilter:batch"] { background: #183f42; color: #94ecdb; border-color: #287068; }
+#panel-mail .filter-chips [data-mail="clearFilters"] {
+  background: #24456b; color: #c1dfff; border-color: #345984; padding-inline: 8px; font-weight: 500;
+}
+#panel-mail .filter-chips button:hover { border-color: currentColor; }
+#panel-mail .filter-chips button:hover .glyph { opacity: 1; }
 /* 保留滚轮和触控板的小幅位移，按行吸附会让不足半行的滚动回弹。 */
 #panel-mail .list-scroll { overflow: auto; min-height: 0; flex: 1; overscroll-behavior: contain; }
 #panel-mail .alias-list { padding: 2px 8px 8px; }
@@ -205,7 +221,6 @@
 #panel-mail .wide-alias .blank { grid-column: 1/-1; }
 #panel-mail .content-head .line .address { overflow-wrap: anywhere; }
 #panel-mail .dialog-main * { overflow-wrap: anywhere; }
-#panel-mail .filter-chips>.tiny-pill { max-width: 160px; }
 #panel-mail .text-t { color: #dce6f7; }
 #panel-mail .paper .data-cell .stamp { font-size: 12px; }
 #panel-mail .alias-row.active .alias-name { color: #f1f5f9; }
@@ -451,8 +466,6 @@
 #panel-mail .dialog .muted-t { color: #acbad0; }
 #panel-mail .schedule-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; line-height: 1.55; }
 #panel-mail .narrow-strip { border-bottom: 1px solid var(--ct-border); padding: 8px 14px; display: flex; gap: 10px; align-items: center; justify-content: space-between; }
-#panel-mail .filter-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 0 13px 9px; }
-#panel-mail .filter-chips button { border: 0; color: #c3dbff; background: #244268; border-radius: 6px; font-size: 11px; padding: 4px 8px; }
 
 @media (max-width: 999px) {
 #panel-mail .mail-work { gap: 12px; }

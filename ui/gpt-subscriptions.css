@@ -61,15 +61,6 @@
   .gp-list .gp-card:not(.gp-isolated) footer, .gp-list .gp-card:has(.gp-alert) .gs-row { grid-column: 1 / -1; }
   .gp-list .gp-card:not(:has(.gp-alert)) .gs-row { margin: 0; padding: 0; border: none; }
 }
-@container gpt (max-width: 658px) {
-  #panel-gpt .gp-toolbar .gp-search { flex-basis: calc(100% - 145px); max-width: none; }
-  #panel-gpt .gp-toolbar .gp-switch { margin-left: 0; }
-  .gs-toolbar { margin-left: auto; }
-}
-@container gpt (max-width: 355px) {
-  #panel-gpt .gp-toolbar .gp-switch button { font-size: 0; gap: 0; }
-  #panel-gpt .gp-toolbar select { width: 106px; }
-}
 
 /* 自动刷新和代理共用一个表单。只滚动正文，底部始终保留统计和保存按钮。 */
 #panel-gpt .gp-dialog[data-type=settings] { width: min(704px,96vw); }

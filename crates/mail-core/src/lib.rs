@@ -105,6 +105,7 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Mailbox {
     db: Mutex<Connection>,
     import_reads: Mutex<Option<Connection>>,
+    receipt_pages: receive::ReceiptPages,
     _writer: Option<File>,
     read_only: bool,
     active: Mutex<usize>,
@@ -165,6 +166,7 @@ impl Mailbox {
         let mailbox = Arc::new(Self {
             db: Mutex::new(db),
             import_reads: Mutex::default(),
+            receipt_pages: receive::ReceiptPages::default(),
             _writer: writer,
             read_only,
             active: Mutex::new(0),

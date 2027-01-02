@@ -92,6 +92,160 @@ fn receipt_scope_large_pages_follow_commits_and_release_their_projection() {
 }
 
 #[test]
+fn receipt_scope_filters_before_paging_and_keeps_batch_totals() {
+    let (dir, m, account, alias) = setup();
+    let db = m.db().unwrap();
+    db.execute("INSERT INTO mail_job(id,account_id,kind,origin,request_id,state,created_at,updated_at,receipt_scope_version)
+        VALUES('filtered',?1,'RECEIVE','MANUAL','filtered','SUCCEEDED',1,1,1)", [&account]).unwrap();
+    db.execute_batch(
+        "CREATE TEMP TABLE nums AS WITH RECURSIVE n(i) AS
+        (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<262) SELECT i FROM n;
+        INSERT INTO mail_address(id,kind,email,email_key,label,state,created_at,updated_at)
+        SELECT printf('f%02d',i),'ALIAS',i||'@duck.com',i||'@duck.com','批量测试',
+            CASE WHEN i=51 THEN 'DISABLED' ELSE 'ACTIVE' END,1,1 FROM nums WHERE i<=52;",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO mail_alias(id,account_id,service,created_at,updated_at)
+        SELECT id,?,'DUCK',1,1 FROM mail_address WHERE label='批量测试'",
+        [&account],
+    )
+    .unwrap();
+    drop(db);
+    let insert = |start: i64, end: i64| {
+        m.db().unwrap().execute("INSERT INTO mail_message(id,account_id,alias_id,folder,uid_validity,uid,sender,subject,
+            received_at,read_at,size_bytes,has_attachment,content_state,created_at,updated_at,receive_job_id)
+            SELECT 'mail-'||i,?1,CASE WHEN i<=52 THEN printf('f%02d',i) ELSE ?1 END,
+            'INBOX',1,i,'team','filtered',i,0,1,0,'UNREADABLE',i,i,'filtered' FROM nums WHERE i BETWEEN ?2 AND ?3",
+            params![account,start,end]).unwrap();
+    };
+    let read = |filters: Value, query: &str, offset: u32| {
+        call(
+            &m,
+            json!({"action":"receiptAddresses","jobId":"filtered","filters":filters,
+            "offset":offset,"query":query,"includeFirstPage":true}),
+        )
+    };
+    for (start, n) in [(1, 53), (54, 262)] {
+        insert(start, n);
+        let linked = json!({"linked":true,"ids":["f52",account,alias]});
+        let hit = read(
+            json!({"service":"DUCK","status":"ACTIVE","match":linked}),
+            "批量",
+            0,
+        );
+        assert_eq!(hit["accountId"], account);
+        assert_eq!(hit["batchAddresses"], 53);
+        assert_eq!(hit["available"], n);
+        assert_eq!(hit["cached"], n > 256);
+        assert_eq!(hit["totalAddresses"], 1);
+        assert_eq!(hit["matchedMessages"], 1);
+        assert_eq!(hit["firstPage"]["aliasId"], "f52");
+        assert_eq!(hit["firstPage"]["items"][0]["id"], "mail-52");
+        let partial = json!({"match":{"linked":false, "ids":[], "known":["f51"]}});
+        assert_eq!(read(partial.clone(), "", 0)["scope"], "expired");
+        assert_eq!(read(partial, "51@duck", 0)["totalAddresses"], 1);
+        let other = read(
+            json!({"match":{"linked":false,"ids":["f52",account]}}),
+            "",
+            50,
+        );
+        assert_eq!(other["totalAddresses"], 51);
+        assert_eq!(other["firstPage"]["aliasId"], "f51");
+        if n > 256 {
+            let key = other["pageKey"].as_str().unwrap();
+            let first = read(json!({"pageKey":key}), "", 0);
+            assert_eq!(first["items"].as_array().unwrap().len(), 50);
+            assert_eq!(first["items"][0]["aliasId"], "f01");
+            assert_eq!(first["firstPage"]["aliasId"], "f01");
+            assert_eq!(first["matchedMessages"], 51);
+            assert_eq!(first["batchAddresses"], 53);
+            assert_eq!(read(json!({"pageKey":key}), "", 50), other);
+            assert_eq!(
+                read(json!({"pageKey":"expired"}), "", 0)["scope"],
+                "expired"
+            );
+        }
+        // 匹配列表可能远大于本次归档。第二页不应再依赖整份列表。
+        let ids = (0..500).map(|i| format!("outside-{i}")).collect::<Vec<_>>();
+        let medium = read(json!({"match":{"linked":false,"ids":ids}}), "", 0);
+        let page_key = medium["pageKey"].as_str().unwrap();
+        let last = read(json!({"pageKey":page_key}), "", 50);
+        assert_eq!(last["items"][2]["aliasId"], account);
+        assert_eq!(last["available"], n);
+        assert_eq!(last["items"].as_array().unwrap().len(), 3);
+        let direct = read(json!({"service":"QQ"}), "", 0);
+        assert_eq!(direct["matchedMessages"], n - 52);
+        assert_eq!(direct["items"][0]["aliasId"], account);
+        let disabled = read(json!({"status":"DISABLED"}), "", 0);
+        assert_eq!(disabled["totalAddresses"], 1);
+        assert_eq!(disabled["items"][0]["aliasId"], "f51");
+        let empty = read(json!({"service":"ICLOUD"}), "", 0);
+        assert_eq!(empty["matchedMessages"], 0);
+        assert_eq!(empty["batchAddresses"], 53);
+        assert!(empty["items"].as_array().unwrap().is_empty());
+        assert!(empty.get("firstPage").is_none());
+        let no_links = read(json!({"match":{"linked":true,"ids":[]}}), "", 0);
+        assert_eq!(no_links["totalAddresses"], 0);
+        assert_eq!(no_links["available"], n);
+        assert_eq!(no_links["batchAddresses"], 53);
+        assert_eq!(
+            read(json!({"match":{"linked":false,"ids":[]}}), "", 50),
+            read(json!({}), "", 50)
+        );
+        assert_eq!(read(json!({}), "", 50)["items"][2]["aliasId"], account);
+    }
+    let filter = json!({"service":"DUCK"});
+    let reader = Mailbox::open(dir.path(), false, |_| {}).unwrap();
+    let other_window = |filters: Value| {
+        call(
+            &reader,
+            json!({
+                "action":"receiptAddresses","jobId":"filtered","filters":filters,"offset":50
+            }),
+        )
+    };
+    let other_key = json!({"pageKey":other_window(filter.clone())["pageKey"]});
+    let before = read(filter.clone(), "", 0);
+    let key = json!({"pageKey":before["pageKey"]});
+    assert_eq!(other_window(key.clone())["scope"], "expired");
+    assert_eq!(
+        other_window(other_key.clone())["items"][0]["aliasId"],
+        "f51"
+    );
+    m.db()
+        .unwrap()
+        .execute("UPDATE mail_address SET deleted_at=2 WHERE id='f01'", [])
+        .unwrap();
+    assert_eq!(read(key.clone(), "", 50)["scope"], "expired");
+    assert_eq!(other_window(other_key)["scope"], "expired");
+    assert_eq!(other_window(filter.clone())["items"][0]["aliasId"], "f52");
+    let after = read(filter, "", 50);
+    assert_eq!(after["totalAddresses"], 51);
+    assert_eq!(after["items"][0]["aliasId"], "f52");
+    assert_eq!(read(key, "", 0)["scope"], "expired");
+    call(&m, json!({"action":"releaseJobDetail","jobId":"filtered"}));
+    assert_eq!(
+        read(json!({"pageKey":after["pageKey"]}), "", 0)["scope"],
+        "expired"
+    );
+    for invalid in [
+        json!({"status":"removed"}),
+        json!({"service":"UNKNOWN"}),
+        json!({"owner":"other"}),
+        json!({"pageKey":"old","status":"ACTIVE"}),
+        json!({"match":{"linked":false,"ids":[], "known": (0..51).map(|i| i.to_string()).collect::<Vec<_>>()}}),
+    ] {
+        assert!(m
+            .handle(
+                json!({"action":"receiptAddresses","jobId":"filtered","filters":invalid}),
+                &NoFiles
+            )
+            .is_err());
+    }
+}
+
+#[test]
 fn receipt_scope_pages_both_lists_and_rejects_unfinished_or_unrelated_jobs() {
     let (_dir, m, account, alias) = setup();
     let db = m.db().unwrap();

@@ -82,7 +82,9 @@ fn receipt_scope_upgrade_preserves_v11_mail_and_login_state() {
         "新建的收件索引须包含未读统计字段"
     );
     assert_eq!(
-        crate::receive::receipt_addresses(&db, "old", "", 0, 50, false).unwrap(),
+        crate::receive::ReceiptPages::default()
+            .query(&db, serde_json::from_value(json!({"jobId":"old"})).unwrap())
+            .unwrap(),
         json!({"scope":"legacy"})
     );
     assert!(db
