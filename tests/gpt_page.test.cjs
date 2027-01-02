@@ -63,9 +63,15 @@ async function page(size = 41, { listen, preferences = new Map() } = {}) {
     status: "pending", trial: {}, token: {}
   }));
   const queries = [];
+  // 测试中的名单标记可读，正式页面只接收摘要。名单不受操作类型和手动排除影响。
+  function members({filter,query=""}) {
+    const term = query.trim().toLowerCase();
+    return rows.filter(a => window.GptModel.selectable(a) && (!filter || filter === a.status) &&
+      (!term || [a.email,a.note].some(v => v?.toLowerCase().includes(term)))).map(a=>a.id);
+  }
   const api = {
     subscriptionActivity:()=>lanes(0,0,0,0,{},0),
-    list({query="",filter=null,page=1,locate,reportIds}={}) {
+    list({query="",filter=null,page=1,locate,reportIds,reviewIds,reviewScope}={}) {
       if (reportIds) {
         assert.ok(reportIds.length>0 && reportIds.length<=20);
         assert.equal(query,"");
@@ -81,7 +87,21 @@ async function page(size = 41, { listen, preferences = new Map() } = {}) {
       const pages = Math.max(1, Math.ceil(all.length / 20));
       if (locate) page = Math.floor(all.findIndex(a => a.id === locate)/20)+1;
       page = Math.min(pages,Math.max(1,page));
-      return { accounts:structuredClone(all.slice((page-1)*20,page*20)), total:rows.length,
+      const accounts=structuredClone(all.slice((page-1)*20,page*20));
+      const reviewed=reviewIds?.map(id=>all.find(a=>a.id===id)).filter(a=>a && !accounts.some(b=>b.id===a.id) &&
+        !a.damaged && !["retired","officialDisabled"].includes(a.status) && !a.logoutUnsaved && !a.retirementUnsaved &&
+        !(a.hasSession && a.token?.value===false)).map(({id,email,status,hasSession,renewable,expiresAt})=>
+          ({id,email,status,hasSession,renewable,expiresAt}));
+      let scopeReview;
+      if (reviewScope) {
+        const ids=members(reviewScope.all ? {} : {filter,query});
+        const old=new Set(reviewScope.roster.split(","));
+        if (ids.every(id=>old.has(id))) {
+          scopeReview={roster:ids.join(","),total:ids.filter(id=>!reviewScope.excluded.includes(id)).length,
+            removed:reviewScope.excluded.filter(id=>!ids.includes(id))};
+        }
+      }
+      return {accounts,reviewed,scopeReview,total:rows.length,
         matched:all.length, damaged:rows.filter(a=>a.damaged).length, page, pages, readOnly:false };
     },
     contains: ({email}) => rows.some(a => a.email === email.toLowerCase()),
@@ -92,6 +112,10 @@ async function page(size = 41, { listen, preferences = new Map() } = {}) {
       assert.equal(command,"gpt_command");
       calls.push(request.action);
       if (request.action === "list") queries.push({...request});
+      if (request.action === "batchPreview" && !request.scope.ids) {
+        const roster=members(request.scope).join(",");
+        return {roster,...await api.batchPreview(request)};
+      }
       return api[request.action](request);
     }}
   }};
@@ -3099,6 +3123,214 @@ test("批量按钮常驻，未选择时禁用，试用结论并列且只按失�
   assert.equal(p.calls.filter(a=>a==="run").length,1);
 });
 
+// 用确定的公开编号模拟本地快照，检查界面不会按相同的行数替换勾选。
+async function rangeFixture(mode = "filtered") {
+  const p = await page(50);
+  p.rows[0].status = p.rows[1].status = "retired";
+  const keys = all => p.rows.filter(a => (all || a.status === "pending") &&
+    !["retired","officialDisabled"].includes(a.status)).map(a => a.id);
+  p.api.batchPreview = ({scope}) => {
+    const ids = keys(!scope.filter);
+    return {total:ids.filter(id => !scope.excluded?.includes(id)).length,roster:ids.join(","),
+      revision:"fixture",missingCredentials:0,needsLogin:0,concurrency:3};
+  };
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  p.click("scope-"+mode);await tick();
+  assert.match(p.count,/已选 48 个/);
+  return p;
+}
+
+test("跨页全选保护 · 全库全选时隐藏页停用，表头、翻页及确认数字一致",async()=>{
+  const p = await rangeFixture("all");
+  p.rows[0].status="available"; // 新名单有筛选外的账号，不能自动选入。
+  await p.gp.refresh();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.match(p.toasts.at(-1),/重新勾选/);
+  p.click("scope-all");await tick();
+  assert.match(p.count,/已选 49 个/);
+  p.rows[0].status="officialDisabled";
+  await p.gp.refresh();
+  assert.match(p.count,/已选 48 个/);
+  p.click("next");await tick();
+  assert.match(p.count,/已选 48 个/);
+  p.click("batch-token");await tick();
+  assert.match(p.node(".gp-dialog").innerHTML,/已选 <b>48<\/b>/);
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,3);
+  p.gp.close();
+});
+
+test("跨页全选保护 · 全选只取名单和数量，打开确认框再单独读取对应摘要",async()=>{
+  const p=await page(30);
+  const calls=[];
+  p.api.batchPreview=({rosterOnly,kind})=>{
+    calls.push(rosterOnly ? "roster" : kind);
+    return rosterOnly ? {total:30} : {total:30,needsLogin:1,revision:"fixture",concurrency:3};
+  };
+  p.click("scope-all");await tick();
+  p.click("next");await tick();
+  assert.deepEqual(calls,["roster"]);
+  assert.match(p.count,/已选 30 个/);
+  p.click("batch-trial");await tick();
+  assert.deepEqual(calls,["roster","trial"]);
+  assert.match(p.node(".gp-dialog").innerHTML,/已选 <b>30<\/b>/);
+  p.gp.close();
+});
+
+test("名单预览 · 跨页确认先显示核对进度，完成前禁止提交，同一窗口更新结果",async()=>{
+  for (const kind of ["token","trial","login"]) {
+    const p=await rangeFixture("all"), dialog=p.node(".gp-dialog");
+    let finish,opens=0;
+    dialog.showModal=()=>{opens++;dialog.open=true;};
+    const before=p.api.batchPreview;
+    p.api.batchPreview=q=>new Promise(resolve=>{finish=()=>resolve(before(q));});
+    p.click("batch-"+kind);
+    assert.equal(dialog.open,true);
+    assert.match(dialog.innerHTML,/正在核对账号名单/);
+    assert.match(dialog.innerHTML,/已勾选 <b>48<\/b>/);
+    assert.match(dialog.innerHTML,/type="submit"[^>]* disabled/);
+    assert.doesNotMatch(dialog.innerHTML,/id="gp-proxy"/);
+    p.submit();p.click("batch-"+kind);await tick();
+    assert.ok(!p.calls.includes("runScope"));
+    assert.equal(p.calls.filter(c=>c==="batchPreview").length,2);
+    finish();await tick();
+    assert.equal(opens,1);
+    assert.match(dialog.innerHTML,/已选 <b>48<\/b>/);
+    assert.match(dialog.innerHTML,/id="gp-proxy"/);
+    assert.doesNotMatch(dialog.innerHTML,/正在核对|type="submit"[^>]* disabled/);
+    p.gp.close();
+  }
+});
+
+test("名单预览 · 关闭、改选或离开后，迟到的成功和失败不能打开旧确认框",async()=>{
+  for (const action of ["close","change","leave"]) for (const fail of [true,false]) {
+    const p=await rangeFixture(), dialog=p.node(".gp-dialog");
+    const before=p.api.batchPreview;
+    let finish;
+    p.api.batchPreview=q=>new Promise((resolve,reject)=>{
+      finish=()=>fail ? reject("过期的预览失败") : resolve(before(q));
+    });
+    p.click("batch-token");assert.equal(dialog.open,true);
+    if (action==="leave") p.gp.close();
+    else if (action==="change") p.events.change({target:{id:"gp-all",checked:false,matches:()=>false}});
+    else p.click("close");
+    finish();await tick();
+    assert.equal(dialog.open,false);
+    assert.ok(!p.calls.includes("runScope"));
+    assert.equal(p.toasts.length,0);
+    if (action==="close") assert.match(p.count,/已选 48 个/);
+    if (action!=="leave") p.gp.close();
+  }
+});
+
+test("名单预览 · 核对失败可恢复，手动选中 Token 和试用沿用即时确认",async()=>{
+  const p=await rangeFixture(), dialog=p.node(".gp-dialog");
+  p.api.batchPreview=()=>{throw "名单暂时不可用";};
+  p.click("batch-trial");await tick();
+  assert.equal(dialog.open,false);
+  assert.match(p.count,/已选 48 个/);
+  assert.equal(p.node("#gp-actions [data-act=batch-trial]").disabled,false);
+  assert.equal(p.toasts.length,1);
+  p.gp.close();
+  const m=await page(2);
+  Object.assign(m.rows[1],{status:"available",hasSession:true,renewable:true});
+  await m.gp.refresh();m.select("a1");
+  for(const kind of ["token","trial"]) {
+    m.click("batch-"+kind);
+    assert.match(m.node(".gp-dialog").innerHTML,/已选择 1 个账号/);
+    assert.ok(!m.calls.includes("batchPreview"));
+    m.click("close");
+  }
+  m.gp.close();
+});
+
+test("跨页全选保护 · 手动排除后移出筛选，其他页移出时分别计数，不能多扣",async()=>{
+  const p = await rangeFixture();
+  p.events.change({target:{dataset:{pick:"a48"},checked:false,matches:()=>false}});
+  p.click("next");await tick();
+  p.rows[48].status="available";
+  await p.gp.refresh();
+  assert.match(p.count,/已选 47 个/);
+  p.rows[3].status="retired";
+  await p.gp.refresh();
+  assert.match(p.count,/已选 46 个/);
+  assert.deepEqual([...p.queries.at(-1).reviewScope.excluded],[]);
+  p.click("batch-trial");await tick();
+  assert.match(p.node(".gp-dialog").innerHTML,/已选 <b>46<\/b>/);
+  p.gp.close();
+});
+
+test("跨页全选保护 · 空范围和无效的复核总数不会保留旧勾选",async()=>{
+  for(const empty of [true,false]) {
+    const p = await rangeFixture();
+    if (empty) {
+      p.api.batchPreview=()=>({total:0});
+      p.click("scope-all");await tick();
+    } else {
+      const list=p.api.list;
+      p.api.list=q=>({...list(q),scopeReview:{roster:q.reviewScope.roster,total:49}});
+      await p.gp.refresh();
+    }
+    assert.doesNotMatch(p.count,/已选/);
+    assert.equal(p.node("#gp-all").checked,false);
+    assert.equal(p.node("#gp-actions [data-act=batch-token]").disabled,true);
+    p.gp.close();
+  }
+});
+
+test("跨页全选保护 · 新增、等量替换和缩量换人均不能自动勾选，旧确认框随之作废",async()=>{
+  for(const remove of [0,1,2]) {
+    const p = await rangeFixture();
+    p.click("batch-login");await tick();
+    assert.ok(p.node(".gp-dialog").open);
+    for(let i=0;i<remove;i++) p.rows[2+i].status="available";
+    p.rows.push({...p.rows[49],id:"fresh",email:"fresh@example.test"});
+    p.click("next");await tick();
+    assert.doesNotMatch(p.count,/已选/);
+    assert.equal(p.node(".gp-dialog").open,false);
+    assert.equal(p.node("#gp-all").checked,false);
+    assert.match(p.toasts.at(-1),/重新勾选/);
+    p.click("prev");await tick();
+    assert.doesNotMatch(p.card("fresh"),/data-pick="fresh"[^>]* checked/);
+    assert.ok(!p.calls.includes("runScope"));
+    p.gp.close();
+  }
+});
+
+test("跨页全选保护 · 再次打开确认前即使总数不变也要比较原始范围，不使用任务版本代替",async()=>{
+  for(const kind of ["token","trial","login"]) {
+    const p=await rangeFixture();
+    p.rows[3].status="officialDisabled";
+    p.rows[1].status="pending";
+    p.click("batch-"+kind);await tick();
+    assert.equal(p.node(".gp-dialog").open,false);
+    assert.doesNotMatch(p.count,/已选/);
+    assert.ok(!p.calls.includes("runScope"));
+    assert.match(p.toasts.at(-1),/重新勾选/);
+    p.gp.close();
+  }
+});
+
+test("跨页全选保护 · 复核失败只清空选区，普通换页不携带复核，旧响应不影响新选择",async()=>{
+  const p=await rangeFixture();
+  const list=p.api.list;
+  let finish;
+  p.api.list=q=>new Promise(resolve=>{finish=()=>resolve({...list(q),scopeReview:null});});
+  const pending=p.gp.refresh();
+  p.api.list=list;
+  p.events.change({target:{value:"",matches:()=>true}});await tick();
+  p.select("a49");
+  finish();await pending;
+  assert.match(p.count,/已选 1 个/);
+  assert.equal(p.queries.at(-1).reviewScope,undefined);
+  p.click("scope-all");await tick();
+  p.api.list=q=>({...list(q),scopeReview:null});
+  await p.gp.refresh();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.match(p.records,/data-id="a49"/);
+  assert.match(p.toasts.at(-1),/重新勾选/);
+  p.gp.close();
+});
+
 test("跨页全选区分筛选和全库，取消表头复选框清空所有页",async()=>{
   const p=await page(42);
   for (const row of p.rows.slice(0,21)) Object.assign(row,{status:"available",hasSession:true,renewable:true});
@@ -3174,6 +3406,55 @@ test("跨页检查提交范围快照，使用全局汇总并分开读取失败�
   p.gp.close();
 });
 
+test("批量登录 · 手动勾选和跨页全选共用确认与汇总，已有会话仍可提交",async()=>{
+  for (const scoped of [false,true]) {
+    const p=await page(scoped ? 43 : 2);
+    Object.assign(p.rows[0],{status:"available",hasSession:true,hasPassword:true,hasMfa:true});
+    await p.gp.refresh();
+    const total=scoped ? 43 : 2;
+    const previews=[];
+    p.api.batchPreview=args=>{
+      previews.push(args);
+      return {total,needsLogin:0,missingCredentials:1,revision:"login-scope",concurrency:3};
+    };
+    let request,finish;
+    p.api.runScope=args=>new Promise(resolve=>{request=args;finish=resolve;});
+    if (scoped) {p.click("scope-all");await tick();}
+    else {p.select("a0");p.select("a1");}
+    p.click("batch-login");await tick();
+    const view=p.node(".gp-dialog").innerHTML;
+    assert.match(view,/预计登录<\/span><b>(42|1)</);
+    assert.match(view,/缺密码或 2FA，计入跳过<\/span><b>1/);
+    assert.match(view,/并发数 <b>3/);
+    assert.match(view,scoped ? /跨所有页/ : /手动勾选的账号/);
+    assert.equal(previews.at(-1).kind,"login");
+    p.submit();await tick();
+    assert.equal(request.kind,"login");
+    assert.equal(request.revision,"login-scope");
+    assert.deepEqual(JSON.parse(JSON.stringify(request.scope)),scoped ? {excluded:[]} : {ids:["a0","a1"]});
+    assert.ok(!p.calls.includes("run"));
+    const summary={total,processed:2,counts:{yes:1,no:0,invalid:0,official:0,skip:1,failed:0,cancelled:0},
+      plans:{token:1,missing:0,renewed:0},skipped:{login:0,credentials:1}};
+    p.events.progress({payload:{taskId:request.taskId,stage:"summary",summary}});
+    assert.match(p.report,/登录成功/);
+    assert.match(p.totals,/1 个账号缺少登录资料，已跳过/);
+    assert.doesNotMatch(p.records,/等待开始|正在登录 GPT|正在验证 2FA/);
+    if (scoped) assert.match(p.count,/已选 43 个/);
+    finish({summary,cancelled:false});await tick();
+    p.gp.close();
+  }
+});
+
+test("批量登录 · 缺登录凭据时保留确认信息，提交入口不可用",async()=>{
+  const p=await page(1);
+  p.api.batchPreview=()=>({total:1,needsLogin:0,missingCredentials:1,revision:"no-credentials",concurrency:3});
+  p.select("a0");p.click("batch-login");await tick();
+  assert.match(p.node(".gp-dialog").innerHTML,/<button type="submit" class="gp-primary" disabled>开始登录/);
+  p.submit();await tick();
+  assert.ok(!p.calls.includes("runScope"));
+  p.gp.close();
+});
+
 // 桌面端只返回合成的汇总和当前页。通过实际页面入口切换视图，不访问真实账号。
 async function scopePage(size,kind="token") {
   const p=await page(size);
@@ -3181,7 +3462,7 @@ async function scopePage(size,kind="token") {
   await p.gp.refresh();
   let taskId,finish;
   const failures=[];
-  p.api.batchPreview=()=>({total:size,needsLogin:0,revision:"fixture",concurrency:2});
+  p.api.batchPreview=()=>({total:size,needsLogin:0,missingCredentials:0,revision:"fixture",concurrency:2});
   p.api.runScope=r=>new Promise(resolve=>{taskId=r.taskId;finish=resolve;});
   p.api.dismissScopeReport=()=>null;
   p.api.scopeFailureMember=({id})=>failures.includes(id);
@@ -3201,6 +3482,497 @@ async function scopePage(size,kind="token") {
   p.finish=async counts=>{finish({summary:summary(counts),cancelled:false});await tick();};
   return p;
 }
+
+// 只提供本地列表和汇总回执，核对用户看到及再次确认的具体选择。
+async function manualSelectionPage(size=48,filter="pending") {
+  const p=await page(size);
+  p.events.change({target:{value:filter,matches:()=>true}});
+  await tick();
+  const previews=[];
+  p.api.batchPreview=({scope})=>{
+    previews.push(Array.from(scope.ids));
+    return {total:scope.ids.length,needsLogin:0,missingCredentials:0,revision:"demo",concurrency:3};
+  };
+  p.select("a"+(size-1));
+  p.click("next");await tick();
+  p.select("a"+(size-21));
+  p.click("batch-login");await tick();
+  p.complete=async counts=>{
+    p.api.runScope=()=>({summary:{total:2,processed:2,counts:{yes:0,no:0,official:0,invalid:0,failed:0,
+      skip:0,cancelled:0,...counts},skipped:{credentials:0,login:0},plans:{}},cancelled:false});
+    p.submit();await tick();
+  };
+  p.previews=previews;
+  return p;
+}
+
+test("登录界面 · 登录错误关闭后切换失败视图、重进和重开均保持关闭，新事件仍显示",async()=>{
+  const p=await scopePage(2,"login"),a=p.rows[1];
+  Object.assign(a,{loginError:"模拟登录失败",loginAttemptedAt:10000});
+  p.failures.push(a.id);await p.finish({yes:1});
+  assert.match(p.card(a.id),/模拟登录失败/);
+  p.click("dismiss-issue",a.id);
+  p.click("batch-failures");await tick();
+  assert.match(p.totals,/失败 1/);
+  assert.doesNotMatch(p.card(a.id),/原始错误|模拟登录失败/);
+  p.click("batch-back");await tick();
+  assert.doesNotMatch(p.card(a.id),/模拟登录失败/);
+  p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/模拟登录失败/);
+  const marks=p.sandbox.displayStore.getItem("cg_gpt_dismissed_v1");
+  assert.doesNotMatch(marks,/模拟登录失败|example.test/);
+  p.gp.close();
+  const q=await page(2,{preferences:new Map([["cg_gpt_dismissed_v1",marks]])});
+  Object.assign(q.rows[1],a);await q.gp.refresh();
+  assert.doesNotMatch(q.card(a.id),/模拟登录失败/);
+  q.rows[1].loginAttemptedAt++;
+  await q.gp.refresh();
+  assert.match(q.card(a.id),/模拟登录失败/);
+  q.gp.close();
+});
+
+async function noticePreferences({unified=true,failFirst=false}={}) {
+  const key="cg_gpt_dismissed_v1",writes=[],local=new Map(),toasts=[];
+  let release;
+  const delay = new Promise(resolve=>{release=resolve;});
+  const sandbox=vm.createContext({
+    window:{MailModel:{addressKey:x=>x},__TAURI__:{core:{async invoke(name,data) {
+      if(name==="storage_bootstrap") return {unified,preferences:{}};
+      assert.equal(name,"storage_preferences");
+      writes.push({...data.values});
+      if(writes.length===1){
+        await delay;
+        if(failFirst) throw Error("模拟写入失败");
+      }
+    }}}},
+    localStorage:{getItem:k=>local.get(k),setItem:(k,v)=>local.set(k,String(v))},
+    showToast:msg=>toasts.push(msg),
+  });
+  const script=file=>readFileSync(join(__dirname,"..","ui",file+".js"),"utf8");
+  for (const name of ["preferences","gpt-model","gpt-notices"]) vm.runInContext(script(name),sandbox);
+  const prefs=sandbox.displayStore=sandbox.window.AppPreferences;
+  await prefs.ready;
+  const app=script("app");
+  vm.runInContext(app.slice(app.indexOf("async function saveDisplayPref("),app.indexOf("function onMasterVisible(")),sandbox);
+  const state={active:true};
+  const view=()=>sandbox.window.createGptNotices({state});
+  return {key,writes,release,prefs,view,notices:view(),state,toasts,
+    saved:()=>JSON.parse(prefs.getItem(key)||"[]")};
+}
+
+test("关闭偏好队列 · 连续关闭合并写入，离开和迁移前一次 flush 保证末次修改不丢",async()=>{
+  const p=await noticePreferences();
+  p.notices.dismissSubscription("one","mark");
+  await tick();
+  assert.equal(p.writes.length,1);
+  for(let n=0;n<20;n++){
+    const a={id:"row"+n,token:{error:"模拟错误",attemptedAt:321}};
+    p.notices.dismissCheck(a,{},{kind:"token",stamp:321});
+    assert.ok(p.notices.hidden(a,{},{kind:"token",stamp:321}));
+  }
+  p.notices.subscriptionFinished("one");
+  p.state.active=false;
+  const other=p.prefs.setItem("cg_privacy","1");
+  p.prefs.freeze(true);
+  let done=false;
+  const flushed=p.prefs.flush().then(()=>{done=true;});
+  await tick();assert.equal(done,false);
+  p.release();await flushed;await other;
+  assert.ok(p.writes.length<=3);
+  assert.equal(p.prefs.snapshot().cg_privacy,"1");
+  assert.deepEqual(p.saved(),Array.from({length:20},(_,i)=>["token:row"+i,321]));
+  assert.equal(p.view().subscriptionHidden("one","mark"),false);
+  assert.ok(p.view().hidden({id:"row19"},{},{kind:"token",stamp:321}));
+  assert.equal(p.view().hidden({id:"row19"},{},{kind:"token",stamp:322}),false);
+  assert.deepEqual(p.toasts,[]);
+});
+
+test("关闭偏好队列 · 首次写入失败不阻塞新记录，只读标记不会落盘",async()=>{
+  const p=await noticePreferences({failFirst:true});
+  p.notices.dismissSubscription("a","one");await tick();
+  p.notices.dismissSubscription("b","second");
+  p.notices.dismissSubscription("b","latest");
+  p.state.readOnly=true;
+  p.notices.dismissSubscription("readonly","never");
+  p.release();await tick();await p.prefs.flush();
+  assert.equal(p.writes.length,2);
+  assert.deepEqual(p.saved(),[["subscription:a","one"],["subscription:b","latest"]]);
+  assert.equal(p.toasts.length,1);
+});
+
+test("关闭偏好队列 · 转为只读后同一账号的新提示不能覆盖已经接受的关闭记录",async()=>{
+  const p=await noticePreferences();
+  p.notices.dismissSubscription("a","one");await tick();
+  p.notices.dismissSubscription("b","before");
+  p.state.readOnly=true;
+  p.notices.dismissSubscription("b","temporary");
+  assert.ok(p.notices.subscriptionHidden("b","temporary"));
+  p.release();await p.prefs.flush();
+  assert.deepEqual(p.saved(),[["subscription:a","one"],["subscription:b","before"]]);
+  assert.ok(p.view().subscriptionHidden("b","before"));
+});
+
+test("关闭偏好队列 · 同轮多次修改只序列化一次，本地同步偏好立即可读",async()=>{
+  for(const unified of [true,false]){
+    const p=await noticePreferences({unified});
+    p.notices.dismissSubscription("a","first");
+    p.notices.dismissSubscription("b","second");
+    p.notices.dismissSubscription("a","latest");
+    p.notices.dismissSubscription("a","latest");
+    p.release();
+    if(unified) await p.prefs.flush();
+    assert.deepEqual(p.saved(),[["subscription:a","latest"],["subscription:b","second"]]);
+    assert.equal(p.writes.length,unified?1:0);
+  }
+});
+
+test("关闭错误 · 同页多条过期标记只清理一次，保留页外、同秒和中断中的标记",async()=>{
+  const key="cg_gpt_dismissed_v1";
+  const keep=[["login:a0",90],["login:a23",91],["login:a22",92],["subscription:a24","sub"]];
+  const saved=[...keep,["login:a24",101],["token:a24",102],["trial:a24",103]];
+  const p=await page(25,{preferences:new Map([[key,JSON.stringify(saved)]])});
+  let writes=0;
+  const save=p.sandbox.saveDisplayPref;
+  p.sandbox.saveDisplayPref=(k,v)=>{if(k===key) writes++;save(k,v);};
+  Object.assign(p.rows[24],{loginAttemptedAt:101,loginError:"已关闭的错误"});
+  await p.gp.refresh();
+  assert.doesNotMatch(p.card("a24"),/已关闭的错误/);
+  Object.assign(p.rows[24],{loginAttemptedAt:110,loginError:"后来的错误",
+    token:{attemptedAt:105,checkedAt:105,value:true},trial:{attemptedAt:105,error:"新的试用错误"}});
+  Object.assign(p.rows[23],{loginAttemptedAt:91,loginError:"同秒旧错误"});
+  Object.assign(p.rows[22],{loginAttemptedAt:120,loginInterrupted:true});
+  await p.gp.refresh();
+  assert.match(p.card("a24"),/后来的错误/);
+  assert.doesNotMatch(p.card("a23"),/同秒旧错误/);
+  assert.deepEqual(JSON.parse(p.sandbox.displayStore.getItem(key)),keep);
+  await p.gp.refresh();
+  assert.equal(writes,1);
+  p.gp.close();
+});
+
+test("登录界面 · 单条新事件与上一次同秒同文案也应显示，关闭后重进不重弹",async()=>{
+  const p=await page(1),a=p.rows[0];
+  Object.assign(a,{hasPassword:true,hasMfa:true,loginAttemptedAt:120,loginError:"相同错误"});
+  await p.gp.refresh();p.click("dismiss-issue",a.id);
+  p.api.run=()=>({rows:[{id:a.id,outcome:"failed",recordedAt:120,text:a.loginError}]});
+  p.click("login",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/相同错误/);
+  p.click("dismiss-report",a.id);p.gp.close();await p.open();
+  assert.doesNotMatch(p.card(a.id),/相同错误/);
+  p.gp.close();
+});
+
+test("登录界面 · 同秒范围失败只重显本批再次失败的卡片，不重显跳过的旧错误",async()=>{
+  const p=await scopePage(2,"login");
+  const stamp=Math.floor(Date.now()/1000)+1;
+  for (const a of p.rows) Object.assign(a,{loginError:"同秒错误",loginAttemptedAt:stamp});
+  p.failures.push("a0","a1");await p.finish({});
+  for (const a of p.rows) p.click("dismiss-issue",a.id);
+  p.failures.pop();
+  p.click("batch-login");await tick();p.submit();await tick();
+  await p.finish({skip:1});await tick();
+  assert.match(p.card("a0"),/同秒错误/);
+  assert.doesNotMatch(p.card("a1"),/同秒错误/);
+  const n=p.calls.filter(c=>c==="scopeFailureMember").length;
+  await p.gp.refresh();
+  assert.equal(p.calls.filter(c=>c==="scopeFailureMember").length,n);
+  p.click("dismiss-batch");await tick();
+  assert.match(p.card("a0"),/同秒错误/);
+  assert.doesNotMatch(p.card("a1"),/同秒错误/);
+  p.gp.close();
+});
+
+test("登录界面 · 仅按中断标识识别进行中的本地记录，同文案错误仍可见",async()=>{
+  const p=await scopePage(2,"login");
+  const stamp=Math.floor(Date.now()/1000);
+  Object.assign(p.rows[0],{loginAttemptedAt:stamp,loginError:"上次登录中断"});
+  Object.assign(p.rows[1],{loginAttemptedAt:stamp,loginError:"中断提示已改名",loginInterrupted:true});
+  await p.gp.refresh();
+  assert.match(p.card("a0"),/上次登录中断/);
+  assert.doesNotMatch(p.card("a1"),/中断提示已改名/);
+  await p.finish({failed:2});
+  assert.match(p.card("a1"),/中断提示已改名/);
+  p.gp.close();
+});
+
+test("登录界面 · 确认提示已有会话，汇总四列将跳过独立列出，缺资料卡片说明原因",async()=>{
+  const p=await page(2);
+  Object.assign(p.rows[0],{hasSession:true,hasPassword:true,hasMfa:true});
+  Object.assign(p.rows[1],{hasPassword:true,hasMfa:false});
+  await p.gp.refresh();p.select("a0");p.select("a1");
+  p.api.batchPreview=()=>({total:2,missingCredentials:1,existingSessions:1,revision:"example",concurrency:3});
+  p.api.runScope=()=>({summary:{total:2,processed:2,counts:{yes:1,skip:1,failed:0,official:0,cancelled:0},
+    skipped:{credentials:1},plans:{}}});
+  p.click("batch-login");await tick();
+  assert.match(p.node(".gp-dialog").innerHTML,/1 个账号已有会话/);
+  p.submit();await tick();
+  assert.match(p.totals,/登录成功 1\s*官方禁用 0\s*已跳过 1\s*失败 0/);
+  assert.equal((p.report.match(/data-stat="skip"/g)||[]).length,1);
+  assert.match(p.card("a1"),/缺少 2FA 密钥/);
+  assert.doesNotMatch(p.card("a0"),/缺少 2FA 密钥/);
+  p.gp.close();
+});
+
+test("登录界面 · 失败列表单独恢复显示重新登录成功，保留原始报告",async()=>{
+  const p=await scopePage(2,"login"),a=p.rows[1];
+  p.failures.push(a.id);await p.finish({yes:1});
+  p.click("batch-failures");await tick();
+  p.api.run=()=>({rows:[{id:a.id,outcome:"yes",text:"登录成功"}]});
+  p.click("login",a.id);p.submit();await tick();
+  assert.match(p.card(a.id),/重新登录成功/);
+  assert.doesNotMatch(p.card(a.id),/单独检查已通过/);
+  assert.match(p.card(a.id),/原始错误-a1/);
+  assert.match(p.totals,/失败 1/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 取消本页只撤销本页，跨页全选的取消仍然清空整个范围",async()=>{
+  const p=await page(49);
+  const all=checked=>p.events.change({target:{id:"gp-all",checked,matches:()=>false}});
+  p.select("a48");p.click("next");await tick();all(true);
+  assert.match(p.count,/已选 21 个（含其他页 1 个）/);
+  all(false);
+  assert.match(p.count,/已选 1 个（含其他页 1 个）/);
+  p.click("prev");await tick();
+  assert.match(p.card("a48"),/data-pick="a48"[^>]*checked/);
+  p.api.batchPreview=()=>({total:49,needsLogin:0});
+  p.click("scope-all");await tick();all(false);
+  assert.doesNotMatch(p.count,/已选/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 预览必须带原状态和搜索词，匹配数没变也不能确认移出的 ID",async()=>{
+  const p=await page(50);
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  await p.search("work");
+  p.select("a49");
+  p.rows[49].status="available";
+  p.rows[0].note="work";
+  p.click("next");await tick();p.select("a28");
+  let received;
+  p.api.batchPreview=({scope})=>{
+    received=JSON.parse(JSON.stringify(scope));
+    const total=scope.ids.filter(id=>p.rows.some(a=>a.id===id&&(!scope.filter||a.status===scope.filter))).length;
+    return {total,missingCredentials:0,concurrency:3};
+  };
+  p.click("batch-login");await tick();
+  assert.deepEqual(received,{ids:["a49","a28"],filter:"pending",query:"work"});
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.doesNotMatch(p.count,/已选/);
+  assert.ok(!p.calls.includes("runScope"));
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 空选时刷新也不能在旧页临时勾选并打开确认框",async()=>{
+  const p=await page(24),list=p.api.list;
+  let release;
+  p.api.list=q=>new Promise(resolve=>{release=()=>resolve(list(q));});
+  const pending=p.gp.refresh();
+  p.select("a23");p.click("batch-login");
+  assert.equal(p.node("#gp-all").disabled,true);
+  assert.ok(!p.calls.includes("batchPreview"));
+  p.rows[23].status="retired";
+  release();await pending;
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node("#gp-all").disabled,false);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 本地核对期间不能打开旧名单的确认框，核对完成恢复入口",async()=>{
+  const p=await page(46);
+  p.events.change({target:{value:"pending",matches:()=>true}});await tick();
+  p.select("a45");p.click("next");await tick();p.select("a25");
+  let resume;
+  const list=p.api.list;
+  p.api.list=q=>new Promise(resolve=>{resume=()=>{p.api.list=list;resolve(list(q));};});
+  p.api.batchPreview=({scope})=>({total:scope.ids.length,missingCredentials:0,concurrency:3});
+  p.rows[45].status="available";
+  const wait=p.gp.refresh();await tick();
+  const b=p.node("#gp-actions [data-act=batch-login]");
+  assert.equal(b.disabled,true);
+  p.click("batch-login");await tick();
+  assert.ok(!p.calls.includes("batchPreview"));
+  resume();await wait;
+  assert.equal(b.disabled,false);
+  assert.match(p.count,/已选 1 个/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 连续点击只读取一次预览，过期答复不能覆盖新选择",async()=>{
+  const p=await page(4),waiters=[];
+  p.select("a3");
+  p.api.batchPreview=()=>new Promise(resolve=>waiters.push(resolve));
+  p.click("batch-login");p.click("batch-login");await tick();
+  assert.equal(waiters.length,1);
+  p.select("a1");p.click("batch-login");await tick();
+  assert.equal(waiters.length,2);
+  waiters[1]({total:2,missingCredentials:0,concurrency:3});await tick();
+  waiters[0]({total:1,missingCredentials:0,concurrency:3});await tick();
+  assert.match(p.node(".gp-dialog").innerHTML,/已选 <b>2<\/b>/);
+  assert.ok(!p.calls.includes("runScope"));
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 刷新前的预览迟到不能重新打开弹窗，未变的勾选继续保留",async()=>{
+  const p=await page(2);
+  p.select("a0");
+  let resolve;
+  p.api.batchPreview=()=>new Promise(done=>{resolve=done;});
+  p.click("batch-login");await tick();
+  await p.gp.refresh();
+  resolve({total:1,missingCredentials:0,concurrency:3});await tick();
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.match(p.count,/已选 1 个/);
+  assert.equal(p.node("#gp-actions [data-act=batch-login]").disabled,false);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 移出筛选与移到上一页不能混淆，确认必须保留原来的 ID",async()=>{
+  const p=await manualSelectionPage();
+  assert.deepEqual(p.previews,[["a47","a27"]]);
+  Object.assign(p.rows[47],{status:"available",hasSession:true});
+  p.rows[27].loginError="模拟超时";
+  await p.complete({yes:1,failed:1});
+  assert.match(p.count,/已选 1 个（含其他页 1 个）/);
+  p.click("batch-login");await tick();
+  assert.deepEqual(p.previews.at(-1),["a27"]);
+  p.click("close");p.click("prev");await tick();
+  assert.match(p.count,/已选 1 个$/);
+  assert.match(p.card("a27"),/data-pick="a27"[^>]*checked/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 前页官方禁用后立即撤选，不能等翻回第一页",async()=>{
+  const p=await manualSelectionPage(21,"");
+  p.rows[20].status="officialDisabled";
+  await p.complete({official:1,failed:1});
+  assert.match(p.count,/已选 1 个$/);
+  p.click("batch-login");await tick();
+  assert.deepEqual(p.previews.at(-1),["a0"]);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 无法核对其他页时清除选择，保留列表和本批报告",async()=>{
+  const p=await manualSelectionPage();
+  const list=p.api.list;
+  p.api.list=q=>{const d=list(q);delete d.reviewed;return d;};
+  p.rows[47].status="available";
+  await p.complete({yes:1,failed:1});
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node("#gp-actions [data-act=batch-login]").disabled,true);
+  assert.match(p.records,/data-id="a26"/);
+  assert.match(p.totals,/失败 1/);
+  assert.match(p.toasts.at(-1),/重新勾选/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 仅一次读取核对全部手选项，当前页不重复返回，普通翻页不附带名单",async()=>{
+  const p=await page(64);
+  for (const i of [0,1]) {
+    p.events.change({target:{id:"gp-all",checked:true,matches:()=>false}});
+    p.click("next");await tick();
+  }
+  p.select("a22");
+  assert.ok(!p.queries.some(q=>q.reportIds || q.reviewIds));
+  p.rows[61].status="retired";
+  p.rows[42].status="officialDisabled";
+  const before=p.queries.length;
+  await p.gp.refresh();
+  assert.equal(p.queries.length-before,1);
+  const last=p.queries.at(-1);
+  assert.deepEqual(Array.from(last.reviewIds),[...p.rows.slice(24).reverse().map(a=>a.id),"a22"]);
+  const check=p.api.list(last).reviewed;
+  assert.equal(check.length,38);
+  assert.ok(!check.some(a=>a.id==="a22"));
+  assert.match(p.count,/已选 39 个（含其他页 38 个）/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 全选范围统计中不能用旧名单确认，重复点击不再查一次",async()=>{
+  const p=await page(48);
+  let finish;
+  p.select("a47");
+  p.api.batchPreview=()=>new Promise(resolve=>{finish=resolve;});
+  p.click("scope-all");p.click("scope-all");
+  p.click("batch-login");p.click("batch-trial");
+  assert.equal(p.calls.filter(c=>c==="batchPreview").length,1);
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.equal(p.node("#gp-actions [data-act=batch-login]").disabled,true);
+  finish({total:48});await tick();
+  assert.match(p.count,/已选 48 个可选账号/);
+  assert.equal(p.node("#gp-actions [data-act=batch-login]").disabled,false);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 全选统计期间改变勾选时，旧预览的错误不能干扰新选择",async()=>{
+  const p=await page(48);
+  let reject;
+  p.api.batchPreview=()=>new Promise((_,fail)=>{reject=fail;});
+  p.click("scope-all");p.select("a47");
+  reject("旧统计失败");await tick();
+  assert.equal(p.toasts.length,0);
+  assert.match(p.count,/已选 1 个$/);
+  assert.equal(p.node("#gp-actions [data-act=batch-login]").disabled,false);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 切换筛选后迟到的核对结果不能恢复旧选择或撤掉新选择",async()=>{
+  const p=await manualSelectionPage(),list=p.api.list;
+  let reject;
+  p.api.list=q=>q.reviewIds ? new Promise((_,fail)=>{reject=fail;}) : list(q);
+  p.rows[47].status="available";
+  await p.complete({yes:1,failed:1});
+  assert.ok(reject);
+  p.events.change({target:{value:"available",matches:()=>true}});
+  await tick();p.select("a47");
+  reject("过期");await tick();
+  assert.match(p.count,/已选 1 个$/);
+  assert.equal(p.toasts.length,0);
+  p.click("batch-login");await tick();
+  assert.deepEqual(p.previews.at(-1),["a47"]);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 预览与勾选范围不一致时阻止按旧范围确认",async()=>{
+  const p=await page(2);
+  p.api.batchPreview=()=>({total:1,missingCredentials:0,concurrency:3});
+  p.select("a0");p.select("a1");
+  p.click("batch-login");await tick();
+  assert.doesNotMatch(p.count,/已选/);
+  assert.equal(p.node(".gp-dialog").open,false);
+  assert.match(p.toasts.at(-1),/重新勾选/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 名单变化但匹配数未变时，重新确认不得带入离开筛选的页外账号",async()=>{
+  const p=await manualSelectionPage();
+  p.rows[47].status="available";
+  p.rows.push({...p.rows[46],id:"replacement",email:"replacement@example.test"});
+  p.api.runScope=()=>{throw "batch_scope_changed";};
+  p.submit();await tick();
+  assert.match(p.node("#gp-error").textContent,/已变化/);
+  assert.deepEqual(p.previews.at(-1),["a27"]);
+  assert.match(p.count,/已选 1 个$/);
+  p.gp.close();
+});
+
+test("手动跨页勾选 · 失败视图名单变化后取消二次确认，原页和勾选仍一致",async()=>{
+  const p=await scopePage(24);
+  p.failures.push(...p.rows.map(a=>a.id));
+  await p.finish({});
+  p.click("batch-failures");await tick();p.click("next");await tick();
+  p.select("a20");
+  p.api.batchPreview=({scope})=>({total:scope.ids.length,missingCredentials:0,revision:"changed",concurrency:3});
+  p.api.runScope=()=>{throw "batch_scope_changed";};
+  p.click("batch-login");await tick();p.submit();await tick();
+  assert.match(p.node("#gp-error").textContent,/已变化/);
+  p.click("close");await tick();
+  assert.equal(p.node("#gp-scope").hidden,false);
+  assert.match(p.pager,/2 \/ 2/);
+  assert.match(p.count,/本页可选 4 · 已选 1/);
+  assert.match(p.card("a20"),/data-pick="a20"[^>]*checked/);
+  p.gp.close();
+});
 
 test("范围报告 · 完成先显示汇总，慢列表确认前即使关闭汇总也不能操作旧卡片",async()=>{
   for(const kind of ["token","trial"]){

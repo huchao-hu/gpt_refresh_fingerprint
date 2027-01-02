@@ -19,7 +19,7 @@
     return `<div class="gs-setting" id="gs-limit-setting" data-search="并发 上限 同时 运行 进度 成功 确认 积压 逾期 排队 剩余任务 待写入 写入保护 内存">
       ${row("gs-limit","自动刷新并发数","speed",concurrency,"跟随全局和单独设置间隔的账号共用。")}
       ${row("gs-manual-limit","手动刷新并发数","hand",manualConcurrency,"与自动刷新分开计算，满额后按点击顺序排队。")}
-      ${row("gs-batch-check-limit","批量检查并发数","safe",batchCheckConcurrency,"批量检查 Token 和试用资格共用。")}
+      ${row("gs-batch-check-limit","批量操作并发数","safe",batchCheckConcurrency,"批量登录、Token 检查和试用资格检查共用。")}
       <div class="gs-monitor">
         <div class="gs-pair gs-status-line">
           <div id="gs-running" role="status">${header(null,{saved:concurrency,manualSaved:manualConcurrency},"正在读取")}</div>

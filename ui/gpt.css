@@ -75,25 +75,28 @@
 .gp-scope-counts span { font-size: 12px; color: var(--text-secondary); }
 .gp-scope-counts b { font-size: 16px; color: var(--text-primary); }
 #panel-gpt #gp-actions .gp-task { flex: 1 0 auto; padding-inline: 12px; }
-/* 桌面最小窗口展开侧栏后仍保持一行。优先收窄搜索框和间距，保留所有按钮文字。 */
-@container gpt (635px < width <= 900px) {
+#panel-gpt :is(.gp-summary .gp-session-warning,.gp-skip-hint) { color: var(--gp-warn); }
+/* 三个批量按钮常驻时优先保留搜索输入空间。桌面最小窗口展开侧栏后仍保持一行。 */
+@container gpt (635px < width <= 1010px) {
   .gp-toolbar { gap: 6px; }
   #panel-gpt .gp-toolbar > :is(.gp-search, .gp-switch, #gp-actions, .gs-toolbar) { gap: inherit; }
-  .gp-toolbar select { width: 104px; }
+  .gp-toolbar select { width: 106px; }
   #panel-gpt .gp-toolbar button:not(.gs-gear), #panel-gpt #gp-actions .gp-task { padding-inline: 8px; gap: 4px; }
 }
-@container gpt (635px < width <= 810px) {
-  .gp-toolbar { gap: 5px; }
-  #panel-gpt .gp-toolbar :is(.gp-search, select) { padding-inline: 6px; }
-  .gp-toolbar select { width: 90px; }
-  #panel-gpt .gp-toolbar button:not(.gs-gear), #panel-gpt #gp-actions .gp-task { font-size: 12px; padding-inline: 6px; }
-  #panel-gpt .gp-toolbar .gp-switch svg { display: none; }
+@container gpt (635px < width <= 920px) {
+  #panel-gpt .gp-toolbar .gp-switch { gap: 2px; }
+  #panel-gpt .gp-toolbar .gp-switch button {
+    width: 32px; font-size: 0; gap: 0; padding-inline: 0; justify-content: center;
+  }
+  #panel-gpt .gp-toolbar .gp-switch svg { width: 15px; height: 15px; }
 }
-@container gpt (635px < width <= 710px) {
+@container gpt (635px < width <= 840px) {
   .gp-toolbar { gap: 4px; }
-  #panel-gpt .gp-search svg { display: none; }
-  #panel-gpt #gp-actions .gp-task { padding-inline: 5px; gap: 3px; }
-  #panel-gpt .gp-toolbar button:not(.gs-gear) svg { width: 14px; height: 14px; }
+  #panel-gpt .gp-toolbar :is(.gp-search, select) { padding-inline: 6px; }
+  .gp-toolbar select { width: 88px; }
+  #panel-gpt .gp-toolbar .gp-switch button { width: 29px; }
+  #panel-gpt .gp-toolbar :is([data-act=add],#gp-actions .gp-task) { padding-inline: 6px; font-size: 12px; }
+  #panel-gpt .gp-toolbar :is([data-act=add],#gp-actions .gp-task) svg, #panel-gpt .gp-search svg { display: none; }
   #panel-gpt .gp-search input:placeholder-shown::-webkit-search-cancel-button { display: none; }
 }
 @container gpt (max-width: 635px) {
@@ -154,7 +157,8 @@
 .gp-batch[data-phase=done] progress::-webkit-progress-value { background: #4dd5c5; }
 .gp-batch-stats { display: grid; grid-template-columns: 2fr 1.08fr 1fr 1fr; align-items: stretch; padding: 10px 14px; }
 .gp-outcomes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
-.gp-batch[data-kind=token] .gp-outcomes { grid-template-columns: 1fr; }
+.gp-batch:is([data-kind=token],[data-kind=login]) .gp-outcomes { grid-template-columns: 1fr; }
+.gp-figure-skip { color: var(--text-secondary); }
 .gp-figure { gap: 7px; min-width: 0; padding-left: 12px; border-left: 1px solid var(--ct-line); }
 .gp-figure-no { color: #b8d9ff; }
 .gp-figure-invalid { color: var(--negative); }
@@ -178,6 +182,7 @@
 }
 .gp-batch-extra b { color: var(--text-primary); font-weight: 600; }
 .gp-batch-extra .gp-remaining { margin-left: auto; }
+.gp-batch-extra:not(:has(> :not([hidden]))) { display: none; }
 .gp-batch .gp-run-error { margin: 0; padding: 6px 14px 10px; }
 @container gpt (max-width: 865px) {
   #panel-gpt .gp-figure { flex-direction: column; justify-content: center; align-items: flex-start; gap: 4px; }
@@ -193,6 +198,17 @@
   .gp-batch-stats > .gp-figure { padding-left: 0; border-left: 0; }
   #panel-gpt .gp-batch-stats > button[data-act=batch-failures] { padding-inline: 5px; }
   #panel-gpt .gp-selection { gap: 6px 10px; padding-block: 8px; }
+}
+/* 登录单列跳过，数字较长时允许在列内换行，不挤压相邻统计。 */
+.gp-batch[data-kind=login] .gp-batch-stats { grid-template-columns: repeat(4,minmax(0,1fr)); gap: 6px; }
+#panel-gpt .gp-batch[data-kind=login] :is(.gp-figure,button[data-act=batch-failures]) {
+  display: flex; flex-flow: row wrap; align-items: center; justify-content: center; gap: 4px 8px;
+}
+#panel-gpt .gp-batch[data-kind=login] .gp-figure { padding: 0; }
+.gp-batch[data-kind=login] .gp-batch-extra { padding-block: 7px; }
+@container gpt (max-width: 585px) {
+  .gp-batch[data-kind=login] .gp-batch-stats { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .gp-batch[data-kind=login] .gp-outcomes { grid-column: auto; padding: 0; border: 0; }
 }
 @container gpt (max-width: 375px) {
   #panel-gpt .gp-batch-stats span svg { display: none; }
@@ -221,6 +237,7 @@
 .gp-card:has(.gp-alert) { contain-intrinsic-block-size: auto 304px; }
 .gp-card:hover { border-color: var(--ct-border-hover); }
 .gp-card:has(input:checked) { border-color: var(--ct-primary); background: var(--gp-soft); }
+.gp-card:not(:has([data-pick]:checked)) .gp-skip-hint { display: none; }
 .gp-card header, .gp-title > div, .gp-card footer { display: flex; align-items: center; gap: 9px; min-width: 0; }
 .gp-card header { min-height: 49px; }
 .gp-avatar {
@@ -388,7 +405,7 @@
 }
 #panel-gpt .gp-task[aria-busy] { opacity: 1; cursor: progress; }
 @media (prefers-reduced-motion: no-preference) {
-  #panel-gpt .gp-task[aria-busy] svg { animation: gp-spin .85s linear infinite; }
+  #panel-gpt :is(.gp-task[aria-busy],.gp-checking) svg { animation: gp-spin .85s linear infinite; }
 }
 @keyframes gp-spin { to { transform: rotate(1turn); } }
 .gp-list .gp-card { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 9px 18px; align-items: center; }
@@ -504,6 +521,7 @@
 #gp-error { margin-top: 10px; }
 .gp-summary, .gp-review { background: var(--gp-inset); border-radius: 10px; padding: 12px; }
 .gp-summary { margin-bottom: 15px; overflow-wrap: anywhere; }
+.gp-checking { display: flex; align-items: center; gap: 8px; color: var(--gp-blue); margin-top: 12px; }
 .gp-repair { margin-bottom: 15px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--ct-border); }
 .gp-repair summary { cursor: pointer; color: var(--gp-blue); }
 .gp-repair summary:focus-visible { outline: 2px solid var(--ct-primary); outline-offset: 2px; }

@@ -70,8 +70,9 @@
     const current = a?.status || "pending";
     const context = a ? M.resultContext(a,state) : {};
     const hint = current === "pending" ? "Token 校验通过后自动转为「可用」" : "此账号已通过 Token 校验";
-    const login = context.activeKind === "login" ? {text:"登录中",tone:"info"} :
-      a?.loginError ? {text:a.loginCancelled ? "已取消" : "登录失败",tone:"warn"} :
+    const loggingIn = context.activeKind === "login";
+    const login = loggingIn && !state.report?.batch ? {text:"登录中",tone:"info"} :
+      a?.loginError && !loggingIn ? {text:a.loginCancelled ? "已取消" : "登录失败",tone:"warn"} :
       a?.hasSession ? {text:"已登录",tone:"ok"} : {text:"待登录",tone:"info"};
     function check(kind) {
       if (!a) return {text:kind === "token" ? "未检查" : "未查询"};
@@ -291,7 +292,7 @@
     const showHistory = history && !history.dismissed && !state.notices?.historyHidden(a.id,batch);
     if (!persistent && history?.recoveredAt && !history.dismissed &&
         (!report || (confirmed === batch.kind && !M.blocked(row)))) {
-      const title = history.ineligible ? "已确认无资格" : "单独检查已通过";
+      const title = batch.kind === "login" ? "重新登录成功" : history.ineligible ? "已确认无资格" : "单独检查已通过";
       return notice(title,showHistory ? historyText(batch.kind,history,privacy) : "",
         {tone:"success",stamp:history.recoveredAt,close:"dismiss-recovery"});
     }
@@ -325,6 +326,10 @@
     const {stage,row} = context;
     const email = address(a,privacy), link = linked(state,a.email);
     const locked = M.loginOnly(a) || a.logoutUnsaved, noAction = M.actionsLocked(state) || !M.selectable(a);
+    // 汇总只有跳过数量。卡片说明当前缺失的资料，不从总数推断某行的历史结果。
+    const showMissing = !privacy && !locked && !state.failureView && state.batchReport?.kind === "login" &&
+      state.batchReport.skipped.credentials && (a.hasPassword === false || a.hasMfa === false);
+    const missing = showMissing && (a.hasPassword ? "缺少 2FA 密钥" : a.hasMfa ? "缺少登录密码" : "缺少登录密码和 2FA 密钥");
     const planNote = a.planError && !stage ? [
       row?.planSource === "missing" ? "" : safeText(a.planError,privacy,"套餐未获取"),
       a.planAt ? "套餐确认时间 " + time(a.planAt) : ""
@@ -348,6 +353,7 @@
       <div class="gp-results">
         ${result(a,"token",context)}${result(a,"trial",context)}
         ${accountNotice(a,state,context)}
+        ${missing ? `<small class="gp-skip-hint">${missing}，批量登录会跳过此账号。</small>` : ""}
         ${planNote ? `<small class="gp-plan-note">${esc(planNote)}</small>` : ""}
       </div>
       ${window.GptSubscriptionView.row(a,state)}

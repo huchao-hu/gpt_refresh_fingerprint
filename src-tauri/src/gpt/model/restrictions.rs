@@ -56,6 +56,12 @@ pub(super) struct Changes {
 }
 
 impl Changes {
+    pub(super) fn unavailable_for_selection(&self, id: &str) -> bool {
+        self.pending.contains_key(id)
+            || self.isolated.contains(id)
+            || self.logout.get(id).is_some_and(|r| r.accepted)
+    }
+
     pub(super) fn empty(&self) -> bool {
         self.logout.is_empty() && self.pending.is_empty() && self.isolated.is_empty()
     }
@@ -87,11 +93,16 @@ impl Changes {
 pub(in crate::gpt) struct Restrictions {
     changes: Mutex<Changes>,
     search: super::storage::SearchCount,
+    roster: super::storage::RosterCache,
 }
 
 impl Restrictions {
     fn changes(&self) -> MutexGuard<'_, Changes> {
         self.changes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn preview_roster(&self, path: &Path, scope: BatchScope) -> R<serde_json::Value> {
+        self.roster.preview(path, scope, &self.changes())
     }
 
     pub fn batch_selection(
@@ -101,7 +112,14 @@ impl Restrictions {
         kind: Kind,
         collect: bool,
     ) -> R<ScopeSelection> {
-        Database::batch_selection(path, scope, kind, &self.changes(), collect)
+        Database::batch_selection(
+            path,
+            scope,
+            kind,
+            &self.changes(),
+            collect,
+            Some(&self.roster),
+        )
     }
 
     pub fn save(
@@ -271,14 +289,21 @@ impl Restrictions {
             .then_some(&self.search);
         if changes.restored && changes.empty() {
             drop(changes);
-            return if search.is_none() {
+            return if search.is_none() && query.review_scope.is_none() {
                 Database::page(path, query, read_only)
             } else {
-                Database::page_in_scope(path, query, read_only, None, search)
+                Database::page_in_scope(path, query, read_only, None, search, Some(&self.roster))
             };
         }
         // 冷启动时让待办和第一页共用连接、事务与快照。
-        let mut page = Database::page_in_scope(path, query, read_only, Some(&mut changes), search)?;
+        let mut page = Database::page_in_scope(
+            path,
+            query,
+            read_only,
+            Some(&mut changes),
+            search,
+            Some(&self.roster),
+        )?;
         if changes.empty() {
             return Ok(page);
         }

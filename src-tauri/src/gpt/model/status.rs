@@ -97,6 +97,30 @@ pub(in crate::gpt) struct History {
 
 // 本地预写记录使用固定标记。序列化时再生成提示，普通错误即便文案相同也不会被误判。
 const INCOMPLETE_CHECK: &str = "gpt:check_interrupted";
+const INCOMPLETE_LOGIN: &str = "gpt:login_interrupted";
+
+pub(super) fn serialize_login_error<S: serde::Serializer>(
+    error: &str,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LoginError<'a> {
+        login_error: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        login_interrupted: bool,
+    }
+    let login_interrupted = error == INCOMPLETE_LOGIN;
+    LoginError {
+        login_error: if login_interrupted {
+            "上次登录中断"
+        } else {
+            error
+        },
+        login_interrupted,
+    }
+    .serialize(s)
+}
 
 fn serialize_check_error<S: serde::Serializer>(error: &str, s: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
@@ -185,7 +209,7 @@ impl Account {
     }
     pub fn begin(&mut self, kind: Kind) {
         match kind {
-            Kind::Login => self.set_login_error(&"上次登录中断".into()),
+            Kind::Login => self.set_login_error(&INCOMPLETE_LOGIN.into()),
             Kind::Token => self.info.token.begin(),
             Kind::Trial => self.info.trial.begin(),
         }
@@ -277,6 +301,19 @@ impl Kind {
                 || token == Some(false)
                 || (self == Self::Trial && !renewable && expires <= now()))
     }
+}
+
+#[test]
+fn display_login_interruption_is_distinct_from_error_text() {
+    let mut a = Account::default();
+    a.begin(Kind::Login);
+    let pending = serde_json::json!(&a.info);
+    assert_eq!(pending["loginInterrupted"], true);
+    assert_eq!(pending["loginError"], "上次登录中断");
+    a.set_login_error(&"上次登录中断".into());
+    let failed = serde_json::json!(&a.info);
+    assert_eq!(failed["loginError"], pending["loginError"]);
+    assert!(failed.get("loginInterrupted").is_none());
 }
 
 #[test]

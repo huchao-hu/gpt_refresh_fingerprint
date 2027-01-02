@@ -3,7 +3,7 @@ window.createGptPage = function (core) {
   "use strict";
   const {state, find, draw, message, pageSize} = core;
   const M = window.GptModel;
-  const notices = state.notices = window.createGptNotices(state);
+  const notices = state.notices = window.createGptNotices(core);
   const searchDelay = 100;
   let readVersion = 0, pendingRead, searchTimer, recheckQueued = false;
   // 从事件到列表确认之间的临时保护，与可关闭的报告分开。
@@ -41,43 +41,40 @@ window.createGptPage = function (core) {
   }
   function setScopeTotal(total) {
     const scope = state.scope;
-    if (total <= scope.excluded.size) resetSelection();
+    if (total <= 0) resetSelection();
     else scope.total = total;
   }
   function reconcileScope(report) {
     if (!state.scope) return;
     const {counts,skipped} = report;
-    // 每次从原始总数结算，重复通知不多扣。需登录仍属于可选范围。
-    const removed = counts.invalid + counts.official + counts.skip - skipped.login;
-    const total = report.total - removed + state.scope.excluded.size;
+    // 每次从原始总数结算，重复通知不多扣。需登录或缺登录资料的账号仍可勾选。
+    const removed = counts.invalid + counts.official + counts.skip - skipped.login - (skipped.credentials || 0);
+    const total = report.total - removed;
     if (total === state.scope.total) return;
     setScopeTotal(total);
     if (state.active && state.busy) core.selection(state.items,state.matched);
   }
-  // 表头会另扣手动排除项。已移出筛选的排除项仍保留原勾选意图，但不能重复扣减。
-  function reconcilePageSelection(accounts,visible,request,matched,pages) {
+  function invalidateScope() {
+    resetSelection();
+    core.toast("可选账号名单已变化或无法核对，请重新勾选",true);
+  }
+  // 本页无法推断其他页还有多少可选项。核对结果和分页来自同一份只读快照。
+  function reviewScope(data,request) {
     const scope = state.scope;
-    if (!scope || state.busy || (scope.mode === "all" && (request.filter || request.query.trim()))) return;
-    const report = state.report;
-    if (scope.excluded.size && report?.anchor && matched < state.matched &&
-        report.anchor.page === state.page && report.anchor.filter === request.filter &&
-        report.anchor.query === request.query) {
-      const id = report.ids[0];
-      if (scope.excluded.has(id) && find(id) && !visible.has(id)) (scope.outside ??= new Set()).add(id);
+    if (!scope || !request.reviewScope || state.busy) return;
+    const review = data.scopeReview;
+    const limit = request.reviewScope.all ? data.total : data.matched;
+    const removed = review?.removed ?? [];
+    if (!Number.isSafeInteger(review?.total) || review.total < 0 || review.total > limit ||
+        (review.total && (typeof review.roster !== "string" || !review.roster)) ||
+        !Array.isArray(removed) || removed.some(id => !scope.excluded.has(id))) return invalidateScope();
+    if (review.roster !== scope.roster || review.total !== scope.total || removed.length) {
+      // 移出原范围的排除项已不在分母里，此后翻页也不应再扣减。
+      for (const id of removed) scope.excluded.delete(id);
+      state.selectionVersion++;
+      scope.roster = review.roster;
+      setScopeTotal(review.total);
     }
-    let unavailable = 0, selected = 0;
-    for (const a of accounts) {
-      if (M.selectable(a)) {
-        scope.outside?.delete(a.id);
-        if (!scope.excluded.has(a.id)) selected++;
-      } else {
-        unavailable++;
-        if (scope.excluded.has(a.id)) (scope.outside ??= new Set()).add(a.id);
-      }
-    }
-    if (pages === 1) return setScopeTotal(selected + scope.excluded.size);
-    const limit = matched - Math.max(scope.unavailable,unavailable) + (scope.outside?.size || 0);
-    setScopeTotal(Math.min(scope.total,limit));
   }
   // 临时失败列表有自己的页码。进出时清空选择，避免把另一视图的账号带进来。
   function leaveFailures() {
@@ -102,21 +99,10 @@ window.createGptPage = function (core) {
     const {email,note,method,sms,payment,plan,planAt,token,trial,loginAt,refreshedAt,expiresAt} = a;
     return {damaged:true,email,note,method,sms,payment,plan,planAt,token,trial,loginAt,refreshedAt,expiresAt};
   }
-  // 登录提示沿用当前卡片的生命周期，检查提示按账号、检查类型和本次尝试记录。
   function dismissIssue(a) {
     const context = M.resultContext(a,state);
     const issue = M.lastIssue(a,context);
-    if (!issue) return;
-    if (issue.kind !== "login") return notices.dismissCheck(a,context,issue);
-    a.dismissedIssue = {kind:issue.kind,stamp:issue.stamp,pending:!!context.report?.syncing};
-  }
-  function keepDismissed(a) {
-    const previous = find(a.id)?.dismissedIssue;
-    if (previous?.kind !== "login") return;
-    const issue = M.lastIssue(a,M.resultContext(a,state));
-    if (issue?.kind === previous.kind && (previous.pending || previous.stamp === issue.stamp)) {
-      a.dismissedIssue = {kind:issue.kind,stamp:issue.stamp};
-    }
+    if (issue) notices.dismissCheck(a,context,issue);
   }
   function applyRestriction(a, row) {
     if (M.official(row)) {
@@ -166,7 +152,33 @@ window.createGptPage = function (core) {
     }
     return true;
   }
-  function replacePage(data, request, scopeFailures) {
+  // 仅在手动选择需复核时附带 ID。普通翻页和按筛选范围全选都不传名单。
+  function needsReview(request) {
+    if (state.busy || state.scope || request.reportIds || !state.selected.size) return false;
+    if (request.recheck) return true;
+    if (state.syncingBatch) return !!request.filter || !state.report || state.report.scope;
+    return !state.loading && !!state.matched;
+  }
+  function verifyPicks(data, visible) {
+    // 只有实际存在页外勾选时才需要附加结果。单页已包含全部匹配项。
+    let reviewed;
+    for (const id of state.selected.keys()) {
+      if (visible.has(id)) continue;
+      if (data.pages > 1 && !reviewed) {
+        if (!Array.isArray(data.reviewed)) {
+          resetSelection();
+          core.toast("无法核对跨页选择，已清空，请重新勾选",true);
+          return;
+        }
+        reviewed = new Map();
+        for (const a of data.reviewed) if (a) reviewed.set(a.id,a);
+      }
+      const a = reviewed?.get(id);
+      if (!M.selectable(a) || unsaved.has(id) || isolated.has(id)) state.selected.delete(id);
+      else state.selected.set(id,M.picked(a));
+    }
+  }
+  function replacePage(data, request, scopeFailures, reviewVersion) {
     const {accounts,total,damaged} = data;
     let {matched,page,pages} = data;
     if (!Array.isArray(accounts) || accounts.length > pageSize ||
@@ -197,15 +209,15 @@ window.createGptPage = function (core) {
         }));
       }
     }
-    // 同一页刷新时剔除不再命中的选择。页码变化不应清掉其他页的选择。
+    // 失败列表按固定 ID 读取，普通列表的页外选择由 verifyPicks 核对。
+    const before = state.selected.size;
     const visible = new Set(accounts.map(a => a.id));
     const damagedEmails = new Set();
     let unreadable = 0;
     if (!matched && (!total || state.scope?.mode !== "all")) resetSelection();
+    else if (request.reviewIds && reviewVersion === state.selectionVersion) verifyPicks(data,visible);
     else if (request.reportIds) {
       for (const id of request.reportIds) if (!visible.has(id)) state.selected.delete(id);
-    } else if (state.total === total && matched < state.matched) {
-      for (const a of state.items) if (!visible.has(a.id)) state.selected.delete(a.id);
     }
     for (const [index,a] of accounts.entries()) {
       const row = M.reportEntry(a.id,state);
@@ -227,7 +239,6 @@ window.createGptPage = function (core) {
         if (a.officialUnsaved || a.retirementUnsaved || persisted ||
             (pending?.reason === "invalidSessionUnsaved" && M.loginOnly(a))) unsaved.delete(a.id);
         else applyRestriction(a,pending);
-        keepDismissed(a);
         if (!M.selectable(a)) state.selected.delete(a.id);
         else if (state.selected.has(a.id)) state.selected.set(a.id,M.picked(a));
       }
@@ -240,8 +251,9 @@ window.createGptPage = function (core) {
     if (damagedEmails.size) {
       for (const [id,item] of state.selected) if (damagedEmails.has(item.email)) state.selected.delete(id);
     }
+    if (before !== state.selected.size) state.selectionVersion++;
     notices.confirm(accounts);
-    reconcilePageSelection(accounts,visible,request,matched,pages);
+    if (reviewVersion === state.selectionVersion) reviewScope(data,request);
     state.logoutCount = data.logoutCount || 0;
     state.subscriptions = data.subscriptions || null;
     Object.assign(state,{items:accounts,total,matched,damaged:damaged+unreadable,page,pages});
@@ -336,6 +348,13 @@ window.createGptPage = function (core) {
     current.progress = false;
     current.request = request;
     current.scopeFailureId = scopeFailureId;
+    // 核对已选范围时锁住勾选和旧确认框，防止回读把本地刚修改的排除项覆盖。
+    if ((recheck || (state.scope && !state.busy && !state.loading)) && !current.reviewing) {
+      state.selectionVersion++;
+      current.reviewing = true;
+      core.selection(state.items,state.matched);
+      if (core.dialogs.draft?.batch) core.dialogs.sync();
+    }
     if (state.loading && !current.timer) {
       current.timer = setTimeout(() => {
         if (pendingRead !== current || !state.loading || !state.active) return;
@@ -381,11 +400,17 @@ window.createGptPage = function (core) {
             }
             request = {...request,page:1,reportIds:scopeFailures.rows.map(row => row.id)};
           }
+          const reviewVersion = state.selectionVersion;
+          if (state.scope && !state.busy && !request.reportIds) {
+            const {mode,roster,excluded} = state.scope;
+            request = {...request,reviewScope:{all:mode==="all",roster,excluded:[...excluded]}};
+          }
+          if (needsReview(request)) request = {...request,reviewIds:[...state.selected.keys()]};
           const data = await core.dialogs.subscriptions.readList(request);
           if (seq !== readVersion || pendingRead !== current) continue;
           if (data.readOnly && !state.locked) { resetSelection(); core.dialogs.dismiss(true); }
           state.locked = data.readOnly;
-          replacePage(data,request,scopeFailures);
+          replacePage(data,request,scopeFailures,reviewVersion);
           timing = data.timing;
           state.error = "";
         } catch (err) {
@@ -395,6 +420,7 @@ window.createGptPage = function (core) {
           resetSelection();
           if (!["edit","settings"].includes(core.dialogs.draft?.type) && !core.dialogs.sessions.hasResult) core.dialogs.dismiss(true);
         }
+        current.reviewing = false;
         state.loading = false;
         state.syncingBatch = false;
         if (state.report) state.report.syncing = false;
@@ -422,9 +448,10 @@ window.createGptPage = function (core) {
   }
   return {
     changePage, refresh, refreshProgress, retryRead, search, submitSearch, close, resetSelection, reconcileScope, dismissIssue, restrictActions,
-    toggleFailures, leaveFailures, supersede,
+    toggleFailures, leaveFailures, supersede, invalidateScope,
     get slow() { return !!pendingRead?.slow; },
     get version() { return readVersion; },
     get pending() { return !!pendingRead || !!searchTimer; },
+    get reviewing() { return !!pendingRead?.reviewing; },
   };
 };

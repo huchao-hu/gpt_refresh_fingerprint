@@ -3,13 +3,24 @@ use super::{
     open, record::SummaryColumns, sql_error, start, task, Database, Kind, OpenMode, Row,
     SkipReason, Stage, R,
 };
-use crate::gpt::model::{restrictions::Changes, AccountList, PageQuery, Status};
+use crate::gpt::model::{restrictions::Changes, AccountList, PageQuery, ReviewedPick, Status};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, ToSql};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
+
+#[path = "page/blocks.rs"]
+mod blocks;
+#[path = "page/preview.rs"]
+mod preview;
+#[path = "page/revision.rs"]
+mod revision;
+#[path = "page/roster.rs"]
+mod roster;
+#[path = "page/versions.rs"]
+mod versions;
+pub(in crate::gpt::model) use roster::{RosterCache, ScopeCheck, ScopeReview};
 
 pub(in crate::gpt) const PAGE_SIZE: usize = 20;
 
@@ -21,13 +32,96 @@ pub(in crate::gpt) struct BatchScope {
     filter: Option<Status>,
     #[serde(default)]
     excluded: Vec<String>,
+    ids: Option<Vec<String>>,
+}
+
+impl BatchScope {
+    fn whole_range(&self) -> bool {
+        self.ids.is_none() && self.excluded.is_empty()
+    }
 }
 
 pub(in crate::gpt) struct ScopeSelection {
     pub total: usize,
     pub needs_login: usize,
+    pub missing_credentials: usize,
+    pub existing_sessions: usize,
     pub revision: String,
     pub ids: Vec<String>,
+    pub roster: Option<String>,
+}
+
+#[test]
+fn selection_review_uses_page_snapshot_and_only_public_offscreen_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("review.sqlite3");
+    let db = open(&path, OpenMode::CreateIfMissing).unwrap().unwrap();
+    let scope = PageScope {
+        filter: Some("pending"),
+        query: "example",
+        ..Default::default()
+    };
+    let (source, args) = scope.bind_picked(&"[\"a1\"]");
+    let sql =
+        format!("EXPLAIN QUERY PLAN SELECT id,email {source} AND state IN ('pending','available')");
+    let plan = db
+        .prepare(&sql)
+        .unwrap()
+        .query_map(params_from_iter(args), |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(plan.iter().any(|line| line.contains("(id=?)")), "{plan:?}");
+    db.execute_batch(
+        "WITH RECURSIVE items(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM items WHERE n<600)
+         INSERT INTO accounts(id,email,note_key,note)
+         SELECT 'a'||n,'a'||n||'@example.test','example','Example' FROM items;
+         UPDATE accounts SET status='retired' WHERE id='a1';
+         UPDATE accounts SET status='officialDisabled' WHERE id='a2';
+         UPDATE accounts SET status='available',session='AAAA' WHERE id='a3';
+         UPDATE accounts SET session='AAAA',token_value=0 WHERE id='a4';
+         UPDATE accounts SET note_key='home',note='Home' WHERE id='a5';",
+    )
+    .unwrap();
+    let mut ids = (1..=600).map(|i| format!("a{i}")).collect::<Vec<_>>();
+    ids.push("removed".into());
+    let mut changes = Changes::default();
+    changes.isolated.insert("a6".into());
+    let req = serde_json::from_value(serde_json::json!({
+        "page":1,"filter":"pending","query":" EXAMPLE ","reviewIds":ids
+    }))
+    .unwrap();
+    let result =
+        Database::page_in_scope(&path, req, false, Some(&mut changes), None, None).unwrap();
+    let data = serde_json::to_value(result).unwrap();
+    let reviewed = data["reviewed"].as_array().unwrap();
+    assert_eq!(data["accounts"].as_array().unwrap().len(), 20);
+    assert_eq!(reviewed.len(), 600 - 20 - 5);
+    for item in reviewed {
+        let n: usize = item["id"].as_str().unwrap()[1..].parse().unwrap();
+        assert!(n <= 580 && ![1, 2, 3, 4, 6].contains(&n));
+        assert!(item.as_object().unwrap().keys().all(|key| matches!(
+            key.as_str(),
+            "id" | "email" | "status" | "hasSession" | "renewable" | "expiresAt"
+        )));
+    }
+    let req = serde_json::from_value(serde_json::json!({
+        "page":1,"query":"home","reviewIds":["a5","a7"]
+    }))
+    .unwrap();
+    let page = serde_json::to_value(Database::page(&path, req, false).unwrap()).unwrap();
+    assert_eq!(page["reviewed"], serde_json::json!([]));
+    assert_eq!(page["accounts"][0]["id"], "a5");
+
+    let query = |value| serde_json::from_value::<PageQuery>(value).unwrap();
+    let req = query(serde_json::json!({"reviewIds":["a8"],"reportIds":["a8"]}));
+    assert!(Database::page(&path, req, false).is_err());
+    let req = query(serde_json::json!({"reviewIds":["a8"]}));
+    assert!(Database::page(&path, req, true).unwrap().reviewed.is_none());
+    let req = query(serde_json::json!({"reviewIds":["a8",""]}));
+    let listed = Database::page(&path, req, false).unwrap();
+    assert!(listed.reviewed.is_none());
+    assert_eq!(listed.accounts.len(), PAGE_SIZE);
 }
 
 // 报告只传当前页编号。固定小表为外层，按账号唯一索引读取公开摘要。
@@ -191,6 +285,7 @@ fn search_page(
     args: &[&dyn ToSql],
     first: bool,
     known: Option<usize>,
+    total: usize,
 ) -> rusqlite::Result<(usize, Vec<i64>)> {
     let mut keys = Vec::new();
     if first {
@@ -204,7 +299,20 @@ fn search_page(
         if keys.len() <= PAGE_SIZE {
             return Ok((keys.len(), keys));
         }
+        drop(rows);
+        let boundary = keys[PAGE_SIZE];
         keys.truncate(PAGE_SIZE);
+        // 找满一页已扫过半库时，从第 21 个主键之后继续计数，空洞不影响结果。
+        // 密集命中沿用原有覆盖索引计数，避免给每一行再加范围比较。
+        let visited = stmt.get_status(rusqlite::StatementStatus::FullscanStep);
+        if known.is_none() && visited > 0 && (visited as usize) > total / 2 {
+            let remaining: usize = conn.query_row(
+                &format!("SELECT count(*) {scope} AND seq < ?"),
+                params_from_iter(args.iter().copied().chain([&boundary as &dyn ToSql])),
+                |row| row.get(0),
+            )?;
+            return Ok((PAGE_SIZE + 1 + remaining, keys));
+        }
     }
     let matched = match known {
         Some(n) => n,
@@ -244,6 +352,49 @@ struct PageScope<'a> {
 }
 
 impl PageScope<'_> {
+    fn append_search<'a>(&'a self, scope: &mut String, args: &mut Vec<&'a dyn ToSql>) {
+        if self.query.is_empty() {
+            return;
+        }
+        scope.push_str(if args.is_empty() { " WHERE " } else { " AND " });
+        scope.push_str("(instr(email, ?) OR instr(note_key, ?))");
+        args.extend([&self.query as &dyn ToSql, &self.query]);
+    }
+
+    // 手动勾选必须同时满足原始 ID 和筛选条件。只收窄范围，绝不补入新匹配的行。
+    fn bind_picked<'a>(&'a self, ids: &'a dyn ToSql) -> (String, Vec<&'a dyn ToSql>) {
+        // 与报告翻页一样固定小表为外层，避免 SQLite 先扫描同一状态的所有账号。
+        let mut scope = "FROM (SELECT value AS picked_id FROM json_each(?)) AS p
+            CROSS JOIN accounts AS a WHERE a.id=p.picked_id"
+            .to_owned();
+        let mut args: Vec<&dyn ToSql> = vec![ids];
+        if self.filter.is_some() {
+            scope.push_str(" AND state=?");
+            args.push(&self.filter);
+        }
+        self.append_search(&mut scope, &mut args);
+        (scope, args)
+    }
+
+    // 只为无筛选的界面预览选择访问路径。候选占多数时按主键倒序一次读完，
+    // 避免两个状态索引结果再做临时排序。计数只供选路，绝不作为勾选结果。
+    fn bind_preview(&self, db: &Connection) -> (String, Vec<&dyn ToSql>) {
+        let (mut source, args) = self.bind();
+        if args.is_empty()
+            && db
+                .query_row(
+                    "SELECT sum(n) FILTER (WHERE state IN ('pending','available')) * 2 >= sum(n)
+             FROM account_counts",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        {
+            source.push_str(" NOT INDEXED");
+        }
+        (source, args)
+    }
+
     fn bind(&self) -> (String, Vec<&dyn ToSql>) {
         let mut args: Vec<&dyn ToSql> = Vec::with_capacity(
             5 + usize::from(self.added.is_some()) + usize::from(self.removed.is_some()),
@@ -270,15 +421,7 @@ impl PageScope<'_> {
                 args.push(ids);
             }
         }
-        if search {
-            scope.push_str(if self.filter.is_some() {
-                " AND "
-            } else {
-                " WHERE "
-            });
-            scope.push_str("(instr(email, ?) OR instr(note_key, ?))");
-            args.extend([&self.query as &dyn ToSql, &self.query]);
-        }
+        self.append_search(&mut scope, &mut args);
         (scope, args)
     }
 }
@@ -405,6 +548,8 @@ fn repeated_search_reuses_empty_and_short_pages_but_reloads_visible_fields() {
         };
         let mut list = AccountList {
             timing: None,
+            reviewed: None,
+            scope_review: None,
             logout_count: 0,
             read_only: false,
             subscriptions: None,
@@ -445,6 +590,68 @@ fn repeated_search_reuses_empty_and_short_pages_but_reloads_visible_fields() {
     let (last, _) = read("example", 1, None);
     assert_eq!(last.matched, 1999);
     assert!(matches!(&last.accounts[0],Row::Normal{info,..} if info.id=="1999"));
+}
+
+#[test]
+fn sparse_first_search_counts_unvisited_keys_only_and_preserves_filters() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(super::SCHEMA).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE x(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM x WHERE n<4000)
+         INSERT INTO accounts(seq,id,email,note_key,status)
+         SELECT n*3,n,n||'@example.test',CASE WHEN n<=23 THEN '%_rare' ELSE '' END,
+                CASE WHEN n=1 THEN 'retired' ELSE 'pending' END FROM x;",
+    )
+    .unwrap();
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counter = steps.clone();
+    db.progress_handler(
+        100,
+        Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    );
+    // 序号有空洞、最新的命中在表尾，并有尚未落库的状态变化。
+    let mut s = PageScope {
+        query: "%_rare",
+        filter: Some("pending"),
+        added: Some("[3]".into()),
+        removed: None,
+    };
+    for count in [23, 22, 21, 20, 0] {
+        let removed: Vec<_> = (count + 1..=23).map(|i| i * 3).collect();
+        s.removed = Adjustments::json(&removed).unwrap();
+        if count == 0 {
+            s.added = None;
+        }
+        let (scope, args) = s.bind();
+        let read = |first, known| {
+            steps.store(0, Ordering::Relaxed);
+            let result = search_page(&db, &scope, &args, first, known, 4000).unwrap();
+            (result, steps.load(Ordering::Relaxed))
+        };
+        let ((total, _), full) = read(false, None);
+        let ((matched, keys), cold) = read(true, None);
+        assert_eq!(total, count as usize);
+        assert_eq!(matched, total);
+        assert_eq!(
+            keys,
+            (1..=count)
+                .rev()
+                .take(PAGE_SIZE)
+                .map(|i| i * 3)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(read(true, Some(total)).0, (total, keys));
+        assert!(
+            cold * 4 < full * 5,
+            "初次分页不应重复扫描已访问的区间 cold={cold} full={full}"
+        );
+    }
 }
 
 #[test]
@@ -523,6 +730,113 @@ fn outer_page_lookup_does_not_rescan_the_directory() {
     }
 }
 
+fn invalid_id(id: &str) -> bool {
+    id.is_empty() || id.len() > 128
+}
+
+#[test]
+fn preview_display_avoids_sort_for_dense_scope_and_keeps_sparse_lookup() {
+    use rusqlite::StatementStatus;
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(super::SCHEMA).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE a(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM a WHERE i<1000)
+         INSERT INTO accounts(id,email,note_key) SELECT i,i||'@example.test','' FROM a;",
+    )
+    .unwrap();
+    let scan = |count: usize| {
+        let predicate = PageScope::default();
+        let (source, args) = predicate.bind_preview(&db);
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT {},seq {source} WHERE state IN ('pending','available') ORDER BY seq DESC",
+                task::CHECK_FIELDS
+            ))
+            .unwrap();
+        let mut rows = stmt.query(params_from_iter(args)).unwrap();
+        for expected in (1..=count).rev() {
+            assert_eq!(
+                rows.next()
+                    .unwrap()
+                    .unwrap()
+                    .get::<_, usize>("seq")
+                    .unwrap(),
+                expected
+            );
+        }
+        assert!(rows.next().unwrap().is_none());
+        drop(rows);
+        if count == 1000 {
+            assert_eq!(
+                stmt.get_status(StatementStatus::Sort),
+                0,
+                "全范围预览不应额外排序"
+            );
+        } else {
+            assert!(
+                stmt.get_status(StatementStatus::FullscanStep) < 10,
+                "少数可选时保留状态索引"
+            );
+        }
+    };
+    scan(1000);
+    db.execute("UPDATE accounts SET status='retired' WHERE seq>3", [])
+        .unwrap();
+    scan(3);
+}
+
+#[test]
+fn preview_display_matches_existing_revision_and_rejects_corrupt_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.sqlite");
+    let db = open(&path, OpenMode::CreateIfMissing).unwrap().unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE a(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM a WHERE i<45)
+         INSERT INTO accounts(id,email,note_key) SELECT 'p'||i,i||'@example.test','example' FROM a;
+         UPDATE accounts SET note=CAST(x'ff' AS TEXT) WHERE seq=2;
+         UPDATE accounts SET official_reason=CAST(x'80' AS TEXT) WHERE seq=3;
+         UPDATE accounts SET status='retired' WHERE seq=4;
+         UPDATE accounts SET status='officialDisabled' WHERE seq=5;
+         UPDATE accounts SET session='AAAA', token_value=0 WHERE seq=6;
+         UPDATE accounts SET session='AAAA',token_value=1 WHERE seq IN(7,8);
+         UPDATE accounts SET password='AAAA',mfa='AAAA' WHERE seq IN(7,9);",
+    )
+    .unwrap();
+    let scope = serde_json::json!({"excluded":["p8"]});
+    for kind in [Kind::Token, Kind::Trial, Kind::Login] {
+        let plan = |collect| {
+            Database::batch_selection(
+                &path,
+                serde_json::from_value(scope.clone()).unwrap(),
+                kind,
+                &Changes::default(),
+                collect,
+                None,
+            )
+            .unwrap()
+        };
+        let display = plan(false);
+        let check = plan(true);
+        assert_eq!(display.total, 39);
+        assert_eq!(display.total, check.total);
+        assert_eq!(display.revision, check.revision);
+        assert_eq!(display.needs_login, check.needs_login);
+        assert_eq!(display.missing_credentials, check.missing_credentials);
+        assert_eq!(display.existing_sessions, usize::from(kind == Kind::Login));
+        assert!(display.ids.is_empty());
+        let cache = RosterCache::default();
+        let all = cache
+            .preview(
+                &path,
+                serde_json::from_value(serde_json::json!({})).unwrap(),
+                &Changes::default(),
+            )
+            .unwrap();
+        assert_eq!(all["roster"], display.roster.unwrap());
+        assert_eq!(all["total"], 40);
+    }
+}
+
 impl Database {
     /// 使用列表的筛选语句，只读取编号和任务预检字段。
     pub(in crate::gpt::model) fn batch_selection(
@@ -531,80 +845,140 @@ impl Database {
         kind: Kind,
         changes: &Changes,
         collect: bool,
+        cache: Option<&RosterCache>,
     ) -> R<ScopeSelection> {
         let _stage = start(Stage::Selection);
-        let mut digest = Sha256::new();
         let mut result = ScopeSelection {
             total: 0,
             needs_login: 0,
+            missing_credentials: 0,
+            existing_sessions: 0,
             revision: String::new(),
             ids: Vec::new(),
+            roster: None,
         };
-        if kind == Kind::Login
-            || scope
-                .excluded
-                .iter()
-                .any(|id| id.is_empty() || id.len() > 128)
+        if scope.excluded.iter().any(|id| invalid_id(id))
+            || scope.ids.as_ref().is_some_and(|ids| {
+                ids.is_empty()
+                    || ids.iter().any(|id| invalid_id(id))
+                    || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+            })
         {
-            return Err("批量检查范围无效".into());
+            return Err("批量操作范围无效".into());
         }
-        if let Some(db) = open(path, OpenMode::ReadOnly)? {
+        let mut db = open(path, OpenMode::ReadOnly)?;
+        // 缓存命中时不分配完整核对用的缓冲区。提交始终独立读取并核对实际名单。
+        if !collect && changes.empty() {
+            if let Some(plan) = db
+                .as_mut()
+                .zip(cache)
+                .and_then(|(db, c)| c.confirmation(db, &scope, kind))
+            {
+                return Ok(plan);
+            }
+        }
+        let mut digest = revision::Revision::new(kind, false);
+        if let Some(db) = db {
             let excluded: HashSet<&str> = scope
                 .excluded
                 .iter()
                 .map(String::as_str)
                 .chain(changes.targets().map(|(id, _)| id))
                 .collect();
+            // 仅全选预览生成与操作类型无关的显示标记，原有提交校验独立保留。
+            let mut roster = (!collect && scope.ids.is_none()).then(blocks::Names::default);
             let query = scope.query.trim().to_lowercase();
             let predicate = PageScope {
                 query: &query,
                 filter: scope.filter.map(Status::key),
                 ..Default::default()
             };
-            let (source, args) = predicate.bind();
+            let picked = scope
+                .ids
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|_| "批量操作范围无效")?;
+            let (source, args) = if let Some(ids) = &picked {
+                predicate.bind_picked(ids)
+            } else if !collect {
+                predicate.bind_preview(&db)
+            } else {
+                predicate.bind()
+            };
             let conjunction = if args.is_empty() { "WHERE" } else { "AND" };
+            let position = if scope.ids.is_none() { ",seq" } else { "" };
             let sql = format!(
-                "SELECT {} {source} {conjunction} state IN ('pending','available') ORDER BY seq DESC",
+                "SELECT {}{position} {source} {conjunction} state IN ('pending','available') ORDER BY seq DESC",
                 task::CHECK_FIELDS,
             );
             let mut stmt = db.prepare(&sql).map_err(sql_error)?;
+            let preview = (!collect)
+                .then(|| task::CheckColumns::bind(&stmt))
+                .transpose()
+                .map_err(sql_error)?;
+            let id_column = stmt.column_index("id").map_err(sql_error)?;
+            let revision_column = stmt.column_index("revision").map_err(sql_error)?;
+            let position = scope.ids.is_none().then(|| stmt.column_count() - 1);
             let mut rows = stmt.query(params_from_iter(args)).map_err(sql_error)?;
             while let Some(row) = rows.next().map_err(sql_error)? {
-                let Some(id) = row.get_ref("id").ok().and_then(|id| id.as_str().ok()) else {
+                let Some(id) = row.get_ref(id_column).ok().and_then(|id| id.as_str().ok()) else {
                     continue;
                 };
-                if id.is_empty()
-                    || id.len() > 128
-                    || excluded.contains(id)
-                    || (row.get::<_, bool>("has_session").map_err(sql_error)?
-                        && row
-                            .get::<_, Option<bool>>("token_value")
-                            .map_err(sql_error)?
-                            == Some(false))
+                let omitted = excluded.contains(id);
+                if invalid_id(id)
+                    || (omitted && (roster.is_none() || changes.unavailable_for_selection(id)))
                 {
                     continue;
                 }
-                let skip = match task::selection(row, kind).map_err(sql_error)? {
-                    None => false,
-                    Some(SkipReason::LoginRequired) => true,
+                let reason = match &preview {
+                    Some(cols) => task::scoped_selection_at(row, kind, cols),
+                    None => task::scoped_selection(row, kind),
+                };
+                let skip = match reason.map_err(sql_error)? {
+                    None => 0,
+                    Some(SkipReason::LoginRequired) => 1,
+                    Some(SkipReason::MissingCredentials) => 2,
                     Some(_) => continue,
                 };
+                // 名单标记覆盖原始范围。计数和确认校验值只覆盖仍勾选的行。
+                let seq = position
+                    .map(|i| row.get::<_, i64>(i))
+                    .transpose()
+                    .map_err(sql_error)?;
+                if let (Some(hash), Some(seq)) = (&mut roster, seq) {
+                    hash.push(seq, id);
+                }
+                if omitted {
+                    continue;
+                }
+                result.needs_login += usize::from(skip == 1);
+                result.missing_credentials += usize::from(skip == 2);
                 result.total += 1;
-                result.needs_login += usize::from(skip);
-                digest.update((id.len() as u64).to_le_bytes());
-                digest.update(id.as_bytes());
-                digest.update([u8::from(skip)]);
-                if collect && !skip {
+                let account_revision = if kind == Kind::Login {
+                    // 确认框只提示可能被替换的本地会话数，沿用当前行的布尔摘要。
+                    if let Some(cols) = &preview {
+                        if skip == 0 && row.get::<_, bool>(cols.has_session).map_err(sql_error)? {
+                            result.existing_sessions += 1;
+                        }
+                    }
+                    Some(row.get::<_, u64>(revision_column).map_err(sql_error)?)
+                } else {
+                    None
+                };
+                digest.push(seq, id, skip, account_revision);
+                if collect && skip == 0 {
                     result.ids.push(id.to_owned());
                 }
             }
+            result.roster = roster.map(blocks::Names::finish);
         }
-        result.revision = format!("{:x}", digest.finalize());
+        result.revision = digest.finish().hex();
         Ok(result)
     }
 
     pub(in crate::gpt) fn page(path: &Path, request: PageQuery, read_only: bool) -> R<AccountList> {
-        Self::page_in_scope(path, request, read_only, None, None)
+        Self::page_in_scope(path, request, read_only, None, None, None)
     }
 
     pub(in crate::gpt::model) fn page_in_scope(
@@ -613,9 +987,12 @@ impl Database {
         read_only: bool,
         mut pending: Option<&mut Changes>,
         search: Option<&SearchCount>,
+        cache: Option<&RosterCache>,
     ) -> R<AccountList> {
         if let Some(ids) = &request.report_ids {
             if ids.is_empty()
+                || request.review_ids.is_some()
+                || request.review_scope.is_some()
                 || ids.len() > PAGE_SIZE
                 || request.page > 1
                 || request.filter.is_some()
@@ -624,13 +1001,15 @@ impl Database {
                 || ids
                     .iter()
                     .enumerate()
-                    .any(|(i, id)| id.is_empty() || id.len() > 128 || ids[..i].contains(id))
+                    .any(|(i, id)| invalid_id(id) || ids[..i].contains(id))
             {
                 return Err("报告分页条件无效".into());
             }
         }
         let mut result = AccountList {
             timing: request.timing.take(),
+            reviewed: None,
+            scope_review: None,
             logout_count: 0,
             read_only,
             subscriptions: None,
@@ -650,6 +1029,11 @@ impl Database {
         }
         let pending = pending.as_deref().filter(|changes| !changes.empty());
         let search = if pending.is_none() { search } else { None };
+        if let (Some(check), Some(cache)) = (request.review_scope.take(), cache) {
+            if !read_only && request.review_ids.is_none() {
+                result.scope_review = cache.review(&txn, check, &request, pending);
+            }
+        }
         result
             .load(&txn, request, pending, search)
             .map_err(sql_error)?;
@@ -697,10 +1081,12 @@ fn batch_scope_crosses_pages_and_detects_replacement_at_the_same_count() {
                 query: " OFFICE  ".into(),
                 filter,
                 excluded: vec!["a24".into()],
+                ids: None,
             },
             kind,
             &Changes::default(),
             collect,
+            None,
         )
         .unwrap()
     };
@@ -729,7 +1115,162 @@ fn batch_scope_crosses_pages_and_detects_replacement_at_the_same_count() {
     assert_ne!(replacement.revision, expired.revision);
 }
 
+#[test]
+fn batch_login_includes_saved_sessions_and_checks_credentials_again_before_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("accounts.sqlite3");
+    let db = open(&path, OpenMode::CreateIfMissing).unwrap().unwrap();
+    for n in 0..22 {
+        db.execute(
+            "INSERT INTO accounts(id,email,note_key,password,mfa) VALUES (?1,?2,'office','AAAA','AAAA')",
+            params![format!("a{n}"), format!("account{n}@example.test")],
+        )
+        .unwrap();
+    }
+    db.execute_batch(
+        "UPDATE accounts SET status='available',session='AAAA',token_value=1 WHERE id='a0';
+         INSERT INTO accounts(id,email,note_key,status,password,mfa,session,token_value) VALUES
+         ('missing','missing@example.test','office','pending','AAAA','','',NULL),
+         ('retired','retired@example.test','office','retired','AAAA','AAAA','',NULL),
+         ('disabled','disabled@example.test','office','officialDisabled','AAAA','AAAA','',NULL),
+         ('invalid','invalid@example.test','office','pending','AAAA','AAAA','AAAA',0),
+         ('damaged','invalid-address','office','pending','AAAA','AAAA','',NULL);",
+    )
+    .unwrap();
+
+    let read = |scope: serde_json::Value, collect| {
+        Database::batch_selection(
+            &path,
+            serde_json::from_value(scope).unwrap(),
+            Kind::Login,
+            &Changes::default(),
+            collect,
+            None,
+        )
+        .unwrap()
+    };
+    let filtered = read(
+        serde_json::json!({"query":"office","excluded":["a21"]}),
+        true,
+    );
+    assert_eq!((filtered.total, filtered.missing_credentials), (22, 1));
+    assert_eq!(filtered.ids.len(), 21);
+    assert!(filtered.ids.iter().any(|id| id == "a0"));
+
+    let picked =
+        serde_json::json!({"ids":["a0","a1","missing","retired","disabled","damaged","invalid"]});
+    let preview = read(picked.clone(), false);
+    let queued = read(picked.clone(), true);
+    assert!(preview.ids.is_empty());
+    assert_eq!(preview.existing_sessions, 1);
+    assert_eq!(
+        read(serde_json::json!({"excluded":["a0"]}), false).existing_sessions,
+        0
+    );
+    assert_eq!(preview.revision, queued.revision);
+    assert_eq!(
+        (queued.total, queued.needs_login, queued.missing_credentials),
+        (3, 0, 1)
+    );
+    assert_eq!(queued.ids, ["a1", "a0"]);
+
+    // 手动跨页勾选只能缩小到原筛选内的账号，数量相同的替补项也不能被加入。
+    let guarded =
+        serde_json::json!({"ids":["a0","a1","other"],"filter":"pending","query":" OFFICE "});
+    let original = read(guarded.clone(), false);
+    assert_eq!(original.total, 1);
+    assert_eq!(read(guarded.clone(), true).ids, ["a1"]);
+    db.execute("UPDATE accounts SET note_key='home' WHERE id='a1'", [])
+        .unwrap();
+    let changed = read(guarded, false);
+    assert_eq!(changed.total, 0);
+    assert_ne!(original.revision, changed.revision);
+
+    db.execute("UPDATE accounts SET revision=revision+1 WHERE id='a0'", [])
+        .unwrap();
+    assert_ne!(read(picked, false).revision, preview.revision);
+    db.execute("UPDATE accounts SET status='retired' WHERE id='a1'", [])
+        .unwrap();
+    for (id, reason) in [
+        ("a1", SkipReason::Retired),
+        ("missing", SkipReason::MissingCredentials),
+    ] {
+        let result = Database::begin_batch_login(&path, id, |_| -> R<()> {
+            panic!("跳过的账号不应读取凭据")
+        });
+        assert!(matches!(result, Ok(Err(actual)) if actual == reason));
+        let attempted: Option<u64> = db
+            .query_row(
+                "SELECT login_attempted_at FROM accounts WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempted, None);
+    }
+}
+
 impl AccountList {
+    fn review_picks(
+        &self,
+        conn: &Connection,
+        scope: &PageScope<'_>,
+        mut ids: Vec<String>,
+        pending: Option<&Changes>,
+    ) -> rusqlite::Result<Vec<ReviewedPick>> {
+        if ids.iter().any(|id| invalid_id(id)) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        if self.pages == 1 {
+            return Ok(Vec::new());
+        }
+        let visible: HashSet<_> = self
+            .accounts
+            .iter()
+            .filter_map(|row| match row {
+                Row::Normal { info, .. } => Some(info.id.as_str()),
+                Row::Isolated(_) => None,
+            })
+            .collect();
+        ids.retain(|id| {
+            !visible.contains(id.as_str())
+                && !pending.is_some_and(|p| p.unavailable_for_selection(id))
+        });
+        let mut result = Vec::with_capacity(ids.len());
+        // 限制临时 JSON 参数的大小，分组沿用本页事务，不再打开数据库或装配订阅。
+        const REVIEW_CHUNK: usize = 512;
+        for part in ids.chunks(REVIEW_CHUNK) {
+            let keys = serde_json::to_string(part).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let (source, args) = scope.bind_picked(&keys);
+            let sql = format!(
+                "SELECT {} {source} AND state IN ('pending','available')",
+                task::CHECK_FIELDS
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(args))?;
+            while let Some(row) = rows.next()? {
+                let Some(status) = super::record::status(row)? else {
+                    continue;
+                };
+                let has_session: bool = row.get("has_session")?;
+                if (has_session && row.get::<_, Option<bool>>("token_value")? == Some(false))
+                    || !super::record::readable_details(row)?
+                {
+                    continue;
+                }
+                result.push(ReviewedPick {
+                    id: row.get("id")?,
+                    email: row.get("email")?,
+                    status,
+                    has_session,
+                    renewable: row.get("renewable")?,
+                    expires_at: row.get("expires_at")?,
+                });
+            }
+        }
+        Ok(result)
+    }
+
     fn load(
         &mut self,
         conn: &Connection,
@@ -798,12 +1339,20 @@ impl AccountList {
         };
         let (scope, mut args) = predicate.bind();
         let first_search = !query.is_empty() && request.page <= 1;
-        let (matched, keys) = if args.is_empty() {
+        // 本次复核与页面共用同一个事务。只复用完全相同筛选条件下的搜索位置，
+        // 不用勾选数量代替搜索数量，不缓存页面展示数据。
+        let reviewed_keys = self
+            .scope_review
+            .as_ref()
+            .and_then(|v| v.page_keys.as_deref());
+        let (matched, keys) = if let Some(visible) = reviewed_keys {
+            (visible.len(), Vec::new())
+        } else if args.is_empty() {
             (self.total, Vec::new())
         } else if query.is_empty() {
             (filtered, Vec::new())
         } else {
-            let read = |known| search_page(conn, &scope, &args, first_search, known);
+            let read = |known| search_page(conn, &scope, &args, first_search, known, self.total);
             match search {
                 Some(cache) => cache.get_or_read(conn, &query, filter, first_search, read)?,
                 None => read(None)?,
@@ -836,10 +1385,11 @@ impl AccountList {
             ("DESC", start_at)
         };
         let key_list;
-        let sql = if first_search {
+        let sql = if first_search || reviewed_keys.is_some() {
             // 只绑定已查出的本页主键，不把第 21 条作为账号摘要传到前端。
-            let visible = keys
-                .get(..limit)
+            let visible = reviewed_keys
+                .unwrap_or(&keys)
+                .get(start_at..start_at + limit)
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             key_list = serde_json::to_string(visible).map_err(|_| rusqlite::Error::InvalidQuery)?;
             args.clear();
@@ -864,6 +1414,10 @@ impl AccountList {
         }
         if self.accounts.len() != limit {
             return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        if let Some(ids) = request.review_ids.filter(|_| !self.read_only) {
+            // 共用本页查询条件和快照。核对失败时保留当前页，前端撤销旧选择。
+            self.reviewed = self.review_picks(conn, &predicate, ids, pending).ok();
         }
         Ok(())
     }

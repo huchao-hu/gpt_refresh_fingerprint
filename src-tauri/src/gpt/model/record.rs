@@ -35,7 +35,10 @@ pub(super) fn status(row: &SqlRow<'_>) -> rusqlite::Result<Option<Status>> {
     status_at(row, "state")
 }
 
-fn status_at(row: &SqlRow<'_>, col: impl rusqlite::RowIndex) -> rusqlite::Result<Option<Status>> {
+pub(super) fn status_at(
+    row: &SqlRow<'_>,
+    col: impl rusqlite::RowIndex,
+) -> rusqlite::Result<Option<Status>> {
     Ok(match row.get_ref(col)?.as_str()? {
         "pending" => Some(Status::Pending),
         "available" => Some(Status::Available),
@@ -45,26 +48,36 @@ fn status_at(row: &SqlRow<'_>, col: impl rusqlite::RowIndex) -> rusqlite::Result
     })
 }
 
-// 旧勾选和旧弹窗也必须遵守单行隔离。直接借用 SQLite 的文本，无需构造整份摘要。
+pub(super) const DETAIL_FIELDS: [&str; 11] = [
+    "email",
+    "note",
+    "method",
+    "sms",
+    "payment",
+    "login_error",
+    "token_error",
+    "trial_error",
+    "plan",
+    "plan_source",
+    "plan_error",
+];
+
 pub(super) fn readable_details(row: &SqlRow<'_>) -> rusqlite::Result<bool> {
-    for name in [
-        "email",
-        "note",
-        "method",
-        "sms",
-        "payment",
-        "login_error",
-        "token_error",
-        "trial_error",
-        "plan",
-        "plan_source",
-        "plan_error",
-    ] {
-        if row.get_ref(name)?.as_str().is_err() {
+    readable_details_at(row, &DETAIL_FIELDS, "official_reason")
+}
+
+// 按列名读取单条记录和按列号核对预览，使用同一套逐字段隔离规则。
+pub(super) fn readable_details_at<I: rusqlite::RowIndex + Copy>(
+    row: &SqlRow<'_>,
+    fields: &[I],
+    official_reason: I,
+) -> rusqlite::Result<bool> {
+    for &col in fields {
+        if row.get_ref(col)?.as_str().is_err() {
             return Ok(false);
         }
     }
-    Ok(row.get_ref("official_reason")?.as_str_or_null().is_ok())
+    Ok(row.get_ref(official_reason)?.as_str_or_null().is_ok())
 }
 
 // 按名称绑定一次，整页复用列号。视图与完整记录列顺序不同，不能硬编码下标。

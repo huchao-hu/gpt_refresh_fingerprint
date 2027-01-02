@@ -1,7 +1,7 @@
 //! 批次内共享并发设置。只准备有空位的账号，网络等待不占用数据库线程。
 use super::{
-    check_account, model, report::FailureRow, valid_proxy, AppRuntimeState, Database, Kind,
-    Outcome, Progress, Reason, Reply, ReportRow, Task, TaskFailure, TaskResult, R,
+    check_account, model, report::FailureRows, valid_proxy, AppRuntimeState, Database, Kind,
+    LoginInput, Outcome, Progress, Reason, Reply, ReportRow, Task, TaskFailure, TaskResult, R,
 };
 use futures_util::{future::select, future::Either, stream::FuturesUnordered, StreamExt};
 use model::{BatchScope, ScopeSelection, SkipReason, PAGE_SIZE};
@@ -33,8 +33,7 @@ struct Job {
 
 struct Prepared {
     job: Job,
-    pending: model::PendingTask,
-    session: model::Session,
+    account: model::Prepared<LoginInput>,
 }
 
 struct Completed(usize, ReportRow);
@@ -80,15 +79,8 @@ impl Batch {
                 let skip = self.app.gpt.restrictions.skip(&job.id).unwrap_or(skip);
                 return Err(job.complete(Ok(TaskResult::skipped(skip))));
             }
-            match self.task().prepare(&job.id) {
-                Ok(Ok(prepared)) => match prepared.old {
-                    Some(session) => Ok(Prepared {
-                        job,
-                        pending: prepared.pending,
-                        session,
-                    }),
-                    None => Err(job.complete(Err("请先登录 GPT".into()))),
-                },
+            match self.task().prepare(&job.id, self.kind == Kind::Login) {
+                Ok(Ok(account)) => Ok(Prepared { job, account }),
                 Ok(Err(skip)) => Err(job.complete(Ok(TaskResult::skipped(skip)))),
                 Err(error) => Err(job.complete(Err(error))),
             }
@@ -104,12 +96,27 @@ impl Batch {
         })
     }
 
-    async fn check(self: Arc<Self>, prepared: Prepared) -> Completed {
-        let Prepared {
-            job,
-            pending,
-            mut session,
-        } = prepared;
+    async fn execute(self: Arc<Self>, prepared: Prepared) -> Completed {
+        let Prepared { job, account } = prepared;
+        let id = job.id.clone();
+        let result = if self.kind == Kind::Login {
+            // 登录客户端使用同步入口，每个队列空位只提交一个后台登录。
+            tauri::async_runtime::spawn_blocking(move || self.task().login_prepared(&id, account))
+                .await
+                .unwrap_or_else(|_| Err(INTERRUPTED.into()))
+        } else {
+            self.check(id, account).await
+        };
+        job.complete(result)
+    }
+
+    async fn check(
+        self: Arc<Self>,
+        id: String,
+        account: model::Prepared<LoginInput>,
+    ) -> R<TaskResult> {
+        let pending = account.pending;
+        let mut session = account.old.ok_or("请先登录 GPT")?;
         let checked = check_account(
             self.kind,
             self.proxy.trim(),
@@ -119,13 +126,11 @@ impl Batch {
             |_| {},
         )
         .await;
-        let id = job.id.clone();
-        let result = tauri::async_runtime::spawn_blocking(move || {
+        tauri::async_runtime::spawn_blocking(move || {
             self.task().finish_check(&id, pending, session, checked)
         })
         .await
-        .unwrap_or_else(|_| Err(INTERRUPTED.into()));
-        job.complete(result)
+        .unwrap_or_else(|_| Err(INTERRUPTED.into()))
     }
 }
 
@@ -193,6 +198,7 @@ struct Plans {
 #[derive(Default, Serialize, Clone, Copy)]
 struct Skipped {
     login: usize,
+    credentials: usize,
 }
 
 #[derive(Default, Serialize, Clone, Copy)]
@@ -211,7 +217,9 @@ impl Summary {
         match row.outcome {
             Outcome::Skip => {
                 self.counts.skip += 1;
-                self.skipped.login += usize::from(row.reason.is_none());
+                self.skipped.login += usize::from(kind != Kind::Login && row.reason.is_none());
+                self.skipped.credentials +=
+                    usize::from(matches!(row.reason, Some(Reason::MissingCredentials)));
             }
             Outcome::Cancelled => self.counts.cancelled += 1,
             _ if matches!(
@@ -287,7 +295,7 @@ pub(crate) struct ScopeReport {
 
 struct Failures {
     task_id: u64,
-    rows: Vec<FailureRow>,
+    rows: FailureRows,
     finished: bool,
 }
 
@@ -305,7 +313,7 @@ impl Reports {
         self.with(|report| {
             report.replace(Failures {
                 task_id,
-                rows: Vec::new(),
+                rows: FailureRows::default(),
                 finished: false,
             })
         });
@@ -317,8 +325,7 @@ impl Reports {
                 .as_mut()
                 .filter(|r| r.task_id == task_id && !r.finished)
             {
-                let failure = FailureRow::from_report(row.1, report.rows.last());
-                report.rows.push(failure);
+                report.rows.push(row.1);
             }
         });
     }
@@ -345,7 +352,7 @@ impl Reports {
             let pages = total.div_ceil(PAGE_SIZE).max(1);
             let page = page.min(pages);
             let start = (page - 1) * PAGE_SIZE;
-            let rows = report.rows[start..(start + PAGE_SIZE).min(total)].to_vec();
+            let rows = report.rows.page(start..(start + PAGE_SIZE).min(total));
             Ok::<_, &str>((rows, total, page, pages))
         })?;
         Ok(json!({ "rows": rows, "total": total, "page": page, "pages": pages }))
@@ -359,9 +366,9 @@ impl Reports {
     // 仅在单项操作覆盖旧提示时核对，避免把整批失败编号常驻到前端。
     pub fn contains(&self, task_id: u64, id: &str) -> bool {
         self.with(|report| {
-            report.as_ref().is_some_and(|r| {
-                r.task_id == task_id && r.finished && r.rows.iter().any(|row| row.id == id)
-            })
+            report
+                .as_ref()
+                .is_some_and(|r| r.task_id == task_id && r.finished && r.rows.contains(id))
         })
     }
 }
@@ -374,7 +381,9 @@ pub(super) fn preview(app: &AppRuntimeState, scope: BatchScope, kind: Kind) -> R
             .batch_selection(path, scope, kind, false)?;
         let concurrency = model::subscriptions::check_concurrency(path)?;
         Ok(json!({
-            "total": plan.total, "needsLogin": plan.needs_login,
+            "total": plan.total, "needsLogin": plan.needs_login, "roster":plan.roster,
+            "missingCredentials": plan.missing_credentials,
+            "existingSessions": plan.existing_sessions,
             "revision": format!("{concurrency}:{}",plan.revision), "concurrency":concurrency,
         }))
     })
@@ -389,8 +398,9 @@ pub(super) async fn run(
     selection: Selection,
 ) -> R<Reply> {
     app.primary()?;
-    if kind == Kind::Login {
-        return Err("批量检查类型无效".into());
+    let is_scope = matches!(&selection, Selection::Scope { .. });
+    if kind == Kind::Login && !is_scope {
+        return Err("批量登录需要先确认账号范围".into());
     }
     if !proxy.trim().is_empty() && !valid_proxy(proxy.trim()) {
         return Err("代理地址格式无效".into());
@@ -402,7 +412,6 @@ pub(super) async fn run(
         kind,
         task_id,
     });
-    let is_scope = matches!(&selection, Selection::Scope { .. });
     let source = app.clone();
     let (ids, skips, limit, pre_skipped, total) = tauri::async_runtime::spawn_blocking(move || {
         if !source.gpt.restrictions.restored() {
@@ -419,14 +428,16 @@ pub(super) async fn run(
                     }
                     let skips = Database::selection(path, &ids, kind)?;
                     let total = ids.len();
-                    Ok((ids, skips, limit, 0, total))
+                    Ok((ids, skips, limit, Skipped::default(), total))
                 }
                 Selection::Scope { scope, revision } => {
                     let ScopeSelection {
                         ids,
                         total,
                         needs_login,
+                        missing_credentials,
                         revision: current,
+                        ..
                     } = source
                         .gpt
                         .restrictions
@@ -437,7 +448,14 @@ pub(super) async fn run(
                     if total == 0 {
                         return Err("请选择有效账号".into());
                     }
-                    Ok((ids, Vec::new(), limit, needs_login, total))
+                    if kind == Kind::Login && ids.is_empty() {
+                        return Err("没有可登录的账号，请先保存密码和 2FA 密钥".into());
+                    }
+                    let skipped = Skipped {
+                        login: needs_login,
+                        credentials: missing_credentials,
+                    };
+                    Ok((ids, Vec::new(), limit, skipped, total))
                 }
             }
         })
@@ -452,7 +470,7 @@ pub(super) async fn run(
     });
     let stopped = || batch.task().stopped();
     let prepare = |job| batch.clone().prepare(job);
-    let check = |input| batch.clone().check(input);
+    let execute = |input| batch.clone().execute(input);
     if is_scope {
         let reports = &app.gpt.batch_reports;
         reports.start(task_id);
@@ -461,9 +479,9 @@ pub(super) async fn run(
             ..Default::default()
         };
         if !stopped() {
-            summary.skipped.login = pre_skipped;
-            summary.counts.skip = pre_skipped;
-            summary.processed = pre_skipped;
+            summary.skipped = pre_skipped;
+            summary.counts.skip = pre_skipped.login + pre_skipped.credentials;
+            summary.processed = summary.counts.skip;
         }
         let publish = |summary, changed_ids| {
             let _ = window.emit_to(
@@ -480,7 +498,7 @@ pub(super) async fn run(
         let mut changes = ViewChanges::default();
         publish(summary, changes.take());
         let mut last = Instant::now();
-        schedule(jobs, limit, stopped, prepare, check, |done| {
+        schedule(jobs, limit, stopped, prepare, execute, |done| {
             changes.record(&done.1.id);
             if summary.record(kind, &done.1.result) {
                 reports.record(task_id, done);
@@ -497,7 +515,7 @@ pub(super) async fn run(
     }
 
     let mut rows = Vec::with_capacity(total);
-    schedule(jobs, limit, stopped, prepare, check, |done| {
+    schedule(jobs, limit, stopped, prepare, execute, |done| {
         let row = &done.1;
         let _ = window.emit_to(
             "main",
@@ -593,6 +611,51 @@ mod tests {
         reports.start(43);
         reports.dismiss(43, false);
         assert!(reports.page(43, 1).is_err());
+    }
+
+    #[test]
+    fn report_preserves_exact_ids_and_messages_across_blocks() {
+        let reports = Reports::default();
+        reports.start(7);
+        let count = 535;
+        let message = |i: usize| match i {
+            256 => "长错误🙂".repeat(7000),
+            257 => String::new(),
+            _ => format!("第 {} 类错误", i % 5),
+        };
+        for i in 0..count {
+            reports.record(
+                7,
+                Completed(
+                    i,
+                    ReportRow {
+                        id: format!("本地-{i}"),
+                        result: TaskResult::new(Outcome::Failed, message(i)),
+                    },
+                ),
+            );
+        }
+        reports.finish(7);
+        for id in ["本地-0", "本地-255", "本地-256", "本地-534"] {
+            assert!(reports.contains(7, id));
+        }
+        for id in ["", "本地-", "1本地-2", "本地-535"] {
+            assert!(!reports.contains(7, id));
+        }
+        let mut i = 0;
+        for page in 1..=count.div_ceil(PAGE_SIZE) {
+            let data = reports.page(7, page).unwrap();
+            for row in data["rows"].as_array().unwrap() {
+                assert_eq!(row["id"], format!("本地-{i}"));
+                assert_eq!(row["text"], message(i));
+                i += 1;
+            }
+        }
+        assert_eq!(i, count);
+        assert_eq!(
+            reports.page(7, usize::MAX).unwrap()["page"],
+            count.div_ceil(PAGE_SIZE)
+        );
     }
 
     #[test]

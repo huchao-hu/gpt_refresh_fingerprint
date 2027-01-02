@@ -16,6 +16,7 @@ mod task_result;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpt) enum SkipReason {
     LoginRequired,
+    MissingCredentials,
     Retired,
     OfficialDisabled,
     Damaged,
@@ -37,20 +38,62 @@ pub(in crate::gpt) struct Prepared<T> {
 // 预检只借用资料文本检查 UTF-8，不构造摘要，不取凭据。缺少编号仍须在整批开始前报错。
 pub(super) const CHECK_FIELDS: &str = "id,state,has_session,token_value,renewable,expires_at,
     email,note,method,sms,payment,login_error,token_error,trial_error,official_reason,
-    plan,plan_source,plan_error";
+    plan,plan_source,plan_error,has_password,has_mfa,revision";
 
 fn prepare_check(db: &Connection) -> rusqlite::Result<rusqlite::Statement<'_>> {
     db.prepare(&format!("SELECT {CHECK_FIELDS} FROM accounts WHERE id=?1"))
 }
-const TASK: &str = "SELECT id,email,state,revision,has_session,note,method,sms,payment,
+const TASK: &str =
+    "SELECT id,email,state,revision,has_session,has_password,has_mfa,note,method,sms,payment,
     expires_at,renewable,token_value,session,login_error,token_error,trial_error,official_reason,
     plan,plan_source,plan_error,plan_at,
     CASE WHEN ?2 THEN password END AS password, CASE WHEN ?2 THEN mfa END AS mfa
     FROM accounts WHERE id=?1";
 
+// 单条读取沿用列名。确认框只在准备 SQL 后绑定一次，列顺序变化也能安全读取。
+macro_rules! check_columns {
+    ($($field:ident),+) => {
+        pub(super) struct CheckColumns<I> {
+            $(pub(super) $field: I,)+
+            details: [I; record::DETAIL_FIELDS.len()],
+        }
+        const NAMED: CheckColumns<&str> = CheckColumns {
+            $($field: stringify!($field),)+
+            details: record::DETAIL_FIELDS,
+        };
+        impl CheckColumns<usize> {
+            pub(super) fn bind(stmt: &rusqlite::Statement<'_>) -> rusqlite::Result<Self> {
+                let mut details = [0; record::DETAIL_FIELDS.len()];
+                for (slot, name) in details.iter_mut().zip(record::DETAIL_FIELDS) {
+                    *slot = stmt.column_index(name)?;
+                }
+                Ok(Self { $($field: stmt.column_index(NAMED.$field)?,)+ details })
+            }
+        }
+    };
+}
+check_columns!(
+    state,
+    has_session,
+    token_value,
+    renewable,
+    expires_at,
+    has_password,
+    has_mfa,
+    official_reason
+);
+
 pub(super) fn selection(row: &Row<'_>, kind: Kind) -> rusqlite::Result<Option<SkipReason>> {
-    let status = record::status(row)?;
-    if status.is_none() || !record::readable_details(row)? {
+    selection_at(row, kind, &NAMED)
+}
+
+fn selection_at<I: rusqlite::RowIndex + Copy>(
+    row: &Row<'_>,
+    kind: Kind,
+    cols: &CheckColumns<I>,
+) -> rusqlite::Result<Option<SkipReason>> {
+    let status = record::status_at(row, cols.state)?;
+    if status.is_none() || !record::readable_details_at(row, &cols.details, cols.official_reason)? {
         return Ok(Some(SkipReason::Damaged));
     }
     if kind != Kind::Login && status.is_some_and(Status::login_only) {
@@ -61,14 +104,42 @@ pub(super) fn selection(row: &Row<'_>, kind: Kind) -> rusqlite::Result<Option<Sk
         }));
     }
     if kind.should_skip(
-        row.get("has_session")?,
-        row.get("token_value")?,
-        row.get("renewable")?,
-        row.get("expires_at")?,
+        row.get(cols.has_session)?,
+        row.get(cols.token_value)?,
+        row.get(cols.renewable)?,
+        row.get(cols.expires_at)?,
     ) {
         Ok(Some(SkipReason::LoginRequired))
     } else {
         Ok(None)
+    }
+}
+
+// 批量操作沿用列表可勾选的状态。批量登录允许已有会话，凭据不全时只计入跳过。
+pub(super) fn scoped_selection(row: &Row<'_>, kind: Kind) -> rusqlite::Result<Option<SkipReason>> {
+    scoped_selection_at(row, kind, &NAMED)
+}
+
+pub(super) fn scoped_selection_at<I: rusqlite::RowIndex + Copy>(
+    row: &Row<'_>,
+    kind: Kind,
+    cols: &CheckColumns<I>,
+) -> rusqlite::Result<Option<SkipReason>> {
+    if row.get::<_, bool>(cols.has_session)?
+        && row.get::<_, Option<bool>>(cols.token_value)? == Some(false)
+    {
+        return Ok(Some(SkipReason::Retired));
+    }
+    if kind != Kind::Login {
+        return selection_at(row, kind, cols);
+    }
+    match selection_at(row, Kind::Token, cols)? {
+        None | Some(SkipReason::LoginRequired) => {
+            let complete =
+                row.get::<_, bool>(cols.has_password)? && row.get::<_, bool>(cols.has_mfa)?;
+            Ok((!complete).then_some(SkipReason::MissingCredentials))
+        }
+        restricted => Ok(restricted),
     }
 }
 
@@ -159,6 +230,24 @@ impl Database {
         kind: Kind,
         input: impl FnOnce(&Account) -> R<T>,
     ) -> R<Result<Prepared<T>, SkipReason>> {
+        Self::begin(path, id, kind, false, input)
+    }
+
+    pub(in crate::gpt) fn begin_batch_login<T>(
+        path: &Path,
+        id: &str,
+        input: impl FnOnce(&Account) -> R<T>,
+    ) -> R<Result<Prepared<T>, SkipReason>> {
+        Self::begin(path, id, Kind::Login, true, input)
+    }
+
+    fn begin<T>(
+        path: &Path,
+        id: &str,
+        kind: Kind,
+        batch_login: bool,
+        input: impl FnOnce(&Account) -> R<T>,
+    ) -> R<Result<Prepared<T>, SkipReason>> {
         let mut conn = open(path, OpenMode::UpdateExisting)?.ok_or(NOT_FOUND)?;
         let txn = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -171,7 +260,13 @@ impl Database {
                 .map_err(sql_error)?;
             let row = rows.next().map_err(sql_error)?.ok_or(NOT_FOUND)?;
             // 预检与真正执行可能相隔很久。先重读该行状态，跳过时不解密、不写开始记录。
-            if let Some(reason) = selection(row, kind).map_err(sql_error)? {
+            let skip = if batch_login {
+                scoped_selection(row, kind)
+            } else {
+                selection(row, kind)
+            }
+            .map_err(sql_error)?;
+            if let Some(reason) = skip {
                 return Ok(Err(reason));
             }
             let account = task_account(row, kind == Kind::Login).map_err(|_| ISOLATED)?;

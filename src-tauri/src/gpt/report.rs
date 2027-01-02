@@ -3,7 +3,9 @@ use super::{model::SkipReason, Kind, OfficialRejection, TaskFailure, CANCELED};
 use serde::Serialize;
 use std::borrow::Cow;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+
+mod failures;
+pub(super) use failures::FailureRows;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +20,7 @@ pub(super) enum Outcome {
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Reason {
+    MissingCredentials,
     Retired,
     OfficialDisabled,
     OfficialUnsaved,
@@ -32,37 +35,6 @@ pub(crate) struct ReportRow {
     pub(super) id: String,
     #[serde(flatten)]
     pub(super) result: TaskResult,
-}
-
-// 范围报告只留卡片需要的错误信息。相邻的相同提示共用文本，不建立额外的全局缓存。
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct FailureRow {
-    pub(super) id: String,
-    outcome: Outcome,
-    #[serde(serialize_with = "str::serialize")]
-    text: Arc<str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<Reason>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recorded_at: Option<NonZeroU64>,
-}
-
-impl FailureRow {
-    pub(super) fn from_report(row: ReportRow, previous: Option<&Self>) -> Self {
-        let result = row.result;
-        let text = match previous {
-            Some(prev) if prev.text.as_ref() == result.text => Arc::clone(&prev.text),
-            _ => Arc::from(result.text.as_ref()),
-        };
-        Self {
-            id: row.id,
-            outcome: result.outcome,
-            text,
-            reason: result.reason,
-            recorded_at: result.recorded_at,
-        }
-    }
 }
 
 #[derive(Clone, Serialize)]
@@ -126,6 +98,8 @@ impl TaskResult {
     pub fn skipped(reason: SkipReason) -> Self {
         match reason {
             SkipReason::LoginRequired => Self::new(Outcome::Skip, "需登录，已跳过"),
+            SkipReason::MissingCredentials => Self::new(Outcome::Skip, "缺密码或 2FA，已跳过")
+                .with_reason(Reason::MissingCredentials),
             SkipReason::Retired => {
                 Self::new(Outcome::Skip, "账号已停用，已跳过").with_reason(Reason::Retired)
             }

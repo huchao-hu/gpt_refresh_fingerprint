@@ -41,6 +41,10 @@ pub(super) struct PageQuery {
     locate: Option<String>,
     #[serde(rename = "reportIds")]
     report_ids: Option<Vec<String>>,
+    #[serde(rename = "reviewIds")]
+    review_ids: Option<Vec<String>>,
+    #[serde(rename = "reviewScope")]
+    review_scope: Option<storage::ScopeCheck>,
     recheck: bool,
 }
 
@@ -94,6 +98,7 @@ pub(super) struct Summary {
     pub sms: String,
     pub payment: String,
     pub login_at: u64,
+    #[serde(flatten, serialize_with = "status::serialize_login_error")]
     pub login_error: String,
     pub login_cancelled: bool,
     pub expires_at: u64,
@@ -163,6 +168,18 @@ struct Confirmation {
     value: Option<bool>,
 }
 
+// 页外勾选只需要显示标识和按钮条件，不向窗口复制账号详情、历史错误或订阅。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReviewedPick {
+    id: String,
+    email: String,
+    status: Status,
+    has_session: bool,
+    renewable: bool,
+    expires_at: u64,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AccountList {
@@ -173,6 +190,10 @@ pub(crate) struct AccountList {
     #[serde(skip_serializing_if = "Option::is_none")]
     subscriptions: Option<subscriptions::Page>,
     accounts: Vec<Row<Summary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed: Option<Vec<ReviewedPick>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope_review: Option<storage::ScopeReview>,
     total: usize,
     matched: usize,
     damaged: usize,

@@ -20,7 +20,7 @@
   let copyVersion = 0, composing = false;
   const message = err => typeof err === "string" ? err : "操作未完成，请重试";
   const toast = (text, bad = false) => { if (state.active) showToast(text, bad ? "err" : "ok"); };
-  const core = {root, $, state, api, find, draw, selection, syncFailureCount, conceal, message, toast, pageSize,
+  const core = {root, $, state, api, find, draw, selection, batchLocked, previewSelection, syncFailureCount, conceal, message, toast, pageSize,
     scheduleIdleRelease, listen: () => tasks.listen(), get dialogs() { return dialogs; }};
   const page = window.createGptPage(core);
   const tasks = window.createGptTasks(core,page);
@@ -58,8 +58,9 @@
         ${Object.entries(M.labels).map(([v,k]) => `<option value="${v}">${k}</option>`).join("")}
       </select>
       <div class="gp-switch" role="group" aria-label="显示方式">
-        ${btn("grid","卡片","grid")}${btn("list","列表","list")}</div>
-      <div id="gp-actions" role="group" aria-label="批量检查">
+        ${btn("grid","卡片","grid","",false,'title="卡片" aria-label="卡片"')}${btn("list","列表","list","",false,'title="列表" aria-label="列表"')}</div>
+      <div id="gp-actions" role="group" aria-label="批量操作">
+        ${btn("batch-login","批量登录","login","gp-task",true)}
         ${btn("batch-token","批量检查 Token","safe","gp-task",true)}
         ${btn("batch-trial","批量检查试用","gift","gp-task",true)}
       </div>
@@ -101,17 +102,39 @@
     root.querySelectorAll(".gp-switch button").forEach(b => b.setAttribute("aria-pressed",String(b.dataset.act === state.view)));
   }
   function selectedCount() {
-    return state.scope ? Math.max(0,state.scope.total-state.scope.excluded.size) : state.selected.size;
+    return state.scope?.total ?? state.selected.size;
   }
   function selectionLocked() {
-    return M.actionsLocked(state) || state.loading || !!state.error;
+    return M.actionsLocked(state) || page.reviewing || state.loading || !!state.error;
+  }
+  let previewVersion;
+  function batchLocked() {
+    return selectionLocked() || previewVersion === state.selectionVersion;
+  }
+  // 全选统计和确认框共用同一个预览。允许手动改选，失效的成功或失败都不能影响新名单。
+  async function previewSelection(kind,scope,rosterOnly = false) {
+    if (batchLocked()) return;
+    const version = previewVersion = state.selectionVersion;
+    selection(state.items,state.matched);
+    try {
+      const result = await api("batchPreview",{kind,scope,rosterOnly});
+      if (state.active && version === state.selectionVersion && !selectionLocked()) return result;
+    } catch (err) {
+      if (state.active && version === state.selectionVersion) throw err;
+    } finally {
+      if (previewVersion === version) {
+        previewVersion = undefined;
+        if (state.active && version === state.selectionVersion) selection(state.items,state.matched);
+      }
+    }
   }
   function selection(rows, total) {
     rows = rows.filter(M.selectable);
     const all = $("#gp-all"), count = selectedCount(), across = state.scope;
     const here = rows.filter(a => M.isSelected(a,state)).length;
-    all.disabled = (!across && !rows.length && !count) || selectionLocked();
-    all.checked = !!count && (!!across || !rows.length || here === rows.length);
+    const locked = selectionLocked();
+    all.disabled = (!across && !rows.length) || locked;
+    all.checked = !!count && (!!across || (rows.length > 0 && here === rows.length));
     all.indeterminate = !across && !!here && here < rows.length;
     $("#gp-all-label").textContent = across ? (across.mode === "all" ? "全选全部账号" : "全选当前筛选结果") : "全选本页";
     const filtered = !!state.failureView;
@@ -128,13 +151,17 @@
     if (!filtered && state.damaged) $("#gp-count").textContent += ` · 已隔离 ${state.damaged} 个`;
     const range = $(".gp-selection [data-act=scope-menu]");
     range.hidden = filtered || !state.total;
-    range.disabled = selectionLocked();
-    const disabled = !count || selectionLocked();
-    for (const action of ["batch-token","batch-trial"]) $("#gp-actions [data-act="+action+"]").disabled = disabled;
-    root.querySelectorAll("[data-pick]").forEach(el => { el.checked = M.isSelected(find(el.dataset.pick),state); });
+    range.disabled = batchLocked();
+    const disabled = !count || range.disabled;
+    for (const action of ["batch-login","batch-token","batch-trial"]) $("#gp-actions [data-act="+action+"]").disabled = disabled;
+    root.querySelectorAll("[data-pick]").forEach(el => {
+      const a = find(el.dataset.pick);
+      el.checked = M.isSelected(a,state);
+      el.disabled = locked || !M.selectable(a);
+    });
   }
   function openScopeMenu(button) {
-    if (selectionLocked() || state.failureView) return;
+    if (batchLocked() || state.failureView) return;
     const menu = $("#gp-scope-menu");
     if (menu.matches(":popover-open")) { menu.hidePopover(); return; }
     const filtered = !!(state.query.trim() || state.filter);
@@ -153,18 +180,29 @@
     (filtered ? option : all).focus();
   }
   async function selectScope(mode) {
-    if (selectionLocked() || state.failureView || !state.total) return;
+    if (batchLocked() || state.failureView || !state.total) return;
     const version = ++state.selectionVersion;
     const request = mode === "all" ? {} : {query:state.query,filter:state.filter || null};
     const menu = $("#gp-scope-menu");
     menu.hidePopover();
     $(".gp-selection [data-act=scope-menu]").focus();
-    const preview = await api("batchPreview",{kind:"token",scope:request});
-    if (version !== state.selectionVersion || !state.active || selectionLocked()) return;
-    if (!preview.total) { toast("这个范围内没有可勾选的账号"); return; }
+    const preview = await previewSelection("token",request,true);
+    if (!preview || version !== state.selectionVersion || !state.active || batchLocked()) return;
+    if (preview.total === 0) {
+      resetSelection();
+      selection(state.items,state.matched);
+      toast("这个范围内没有可勾选的账号");
+      return;
+    }
+    if (typeof preview.roster !== "string" || !preview.roster ||
+        !Number.isSafeInteger(preview.total) || preview.total < 0 ||
+        preview.total > (mode === "all" ? state.total : state.matched)) {
+      page.invalidateScope();
+      selection(state.items,state.matched);
+      return;
+    }
     resetSelection();
-    const unavailable = Math.max(0,(mode === "filtered" ? state.matched : state.total)-preview.total);
-    state.scope = {mode,request,total:preview.total,unavailable,excluded:new Set()};
+    state.scope = {mode,request,total:preview.total,roster:preview.roster,excluded:new Set()};
     conceal();
     selection(state.items,state.matched);
   }
@@ -391,10 +429,11 @@
     if (Object.hasOwn(actions,cmd)) { connection(cmd,[a.id]); return; }
     if (cmd === "scope-menu") return openScopeMenu(b);
     if (cmd === "scope-filtered" || cmd === "scope-all") return selectScope(cmd.slice(6));
-    if (cmd === "batch-token" || cmd === "batch-trial") {
-      if (selectionLocked() || !selectedCount()) return;
-      return state.scope ? dialogs.connectionScope(cmd.slice(6),state.scope) :
-        connection(cmd.slice(6),[...state.selected.keys()],true);
+    if (cmd === "batch-login" || cmd === "batch-token" || cmd === "batch-trial") {
+      if (batchLocked() || !selectedCount()) return;
+      const kind = cmd.slice(6);
+      return state.scope || kind === "login" ? dialogs.connectionScope(kind,state.scope) :
+        connection(kind,[...state.selected.keys()],true);
     }
     if (cmd === "cancel") return tasks.cancel();
     if (cmd === "dismiss-recovery" && a) {
@@ -474,14 +513,19 @@
     }
     if (selectionLocked() || !(t.id === "gp-all" || t.dataset.pick)) return;
     state.selectionVersion++;
-    if (t.id === "gp-all" && !t.checked) {
+    if (t.id === "gp-all" && !t.checked && state.scope) {
       resetSelection();
     } else {
       for (const a of state.items) {
         if (!M.selectable(a) || (t.id !== "gp-all" && a.id !== t.dataset.pick)) continue;
         if (state.scope) {
-          if (t.checked) state.scope.excluded.delete(a.id);
-          else state.scope.excluded.add(a.id);
+          const {excluded} = state.scope;
+          if (t.checked) {
+            if (excluded.delete(a.id)) state.scope.total++;
+          } else if (!excluded.has(a.id)) {
+            excluded.add(a.id);
+            state.scope.total--;
+          }
         } else if (t.checked) state.selected.set(a.id,M.picked(a));
         else state.selected.delete(a.id);
       }

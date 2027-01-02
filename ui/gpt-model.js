@@ -91,9 +91,11 @@
       (entry?.outcome === "yes" || entry?.outcome === "no") ? r.kind : "";
     const pending = state.busy && r?.batch && r === state.report && !entry &&
       (r.scope || awaitingResult(r,a.id));
-    const checking = pending && a[r.kind]?.interrupted && a[r.kind].attemptedAt >= r.startedAt;
+    const checking = pending && (r.kind === "login" ?
+      a.loginInterrupted && a.loginAttemptedAt >= r.startedAt :
+      a[r.kind]?.interrupted && a[r.kind].attemptedAt >= r.startedAt);
     const activeKind = state.busy && (checking || (state.stageId === a.id && awaitingResult(r,a.id))) ? r.kind : "";
-    return {stage:checking ? r.kind : stage,activeKind,report,row:report && entry,entry,kind:entry && r.kind,
+    return {stage:checking && r.kind !== "login" ? r.kind : stage,activeKind,report,row:report && entry,entry,kind:entry && r.kind,
       issueReport:issueRow(entry) ? r : null,confirmed,privacy:state.privacy};
   }
   // 两项检查独立保留最近一次明确结论。失败时间只用于下方提示。

@@ -546,7 +546,10 @@ async function saveDisplayPref(key, value) {
     displayStore.deferAccountOrder(() => saveDisplayPref(key, value));
     return;
   }
-  try { await displayStore.setItem(key, value); }
+  try {
+    if (typeof value === "function") await displayStore.setLatest(key,value);
+    else await displayStore.setItem(key,value);
+  }
   catch { showToast("界面已更新，但偏好未保存，请重试。", "err"); }
 }
 

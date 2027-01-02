@@ -5,7 +5,7 @@ window.createGptDialogs = function (core, page, run) {
   const M = window.GptModel;
   const {esc, icon, tool, btn, editorHealth, plan, time, fields, actions, address, safeText, details} = window.GptView;
   const {changePage, refresh, resetSelection} = page;
-  let dialog, draft, emailTimer, scopeOpening = 0, saving = false;
+  let dialog, draft, emailTimer, saving = false;
   const editorTimers = new Map();
   const modal = {show, get draft() { return draft; }};
   const sessions = window.createGptSessions(core,page,modal);
@@ -48,6 +48,7 @@ window.createGptDialogs = function (core, page, run) {
     if (draft?.type === "sessions") { sessions.sync(); return; }
     if (draft?.type === "settings") return;
     if (draft?.type === "connect" && draft.batch) {
+      if (page.reviewing) { dismiss(true); return; }
       if (draft.scope ? draft.scope.selection !== state.scope ||
           draft.scope.version !== state.selectionVersion : draft.ids.some(id => !state.selected.has(id))) dismiss(true);
       return;
@@ -84,6 +85,9 @@ window.createGptDialogs = function (core, page, run) {
   }
   function show(type, title, body, footer, data = {}) {
     dismiss(); conceal();
+    return render(type,title,body,footer,data);
+  }
+  function render(type,title,body,footer,data) {
     draft = { type, ...data };
     dialog.dataset.type = type;
     const heading = type === "settings" ? window.GptSubscriptionView.header() :
@@ -93,10 +97,10 @@ window.createGptDialogs = function (core, page, run) {
       <header>${heading}</header>
       <div class="gp-body">${body}<p id="gp-error" role="alert" hidden></p></div>
       <footer>${footer}</footer></form>`;
-    dialog.showModal();
+    if (!dialog.open) dialog.showModal();
     return draft;
   }
-  const submit = title => `<button type="submit" class="gp-primary">${title}</button>`;
+  const submit = (title,disabled = false) => `<button type="submit" class="gp-primary"${disabled ? " disabled" : ""}>${title}</button>`;
   const cancel = () => btn("close","取消");
   function error(text, field) {
     const hint = $("#gp-error");
@@ -181,33 +185,72 @@ window.createGptDialogs = function (core, page, run) {
       <p>留空使用默认网络。${batch ? "本批次共用，" : "仅本次使用，"}结束后清除。</p>`;
   }
   async function connectionScope(kind,selection,changed = false) {
-    if (M.actionsLocked(state) || !selection || state.scope !== selection) return;
-    const opening = ++scopeOpening, version = state.selectionVersion, previous = draft;
-    const request = {...selection.request,excluded:[...selection.excluded]};
-    const preview = await api("batchPreview",{kind,scope:request});
-    if (opening !== scopeOpening || previous !== draft || !state.active || M.actionsLocked(state) ||
-        selection !== state.scope || version !== state.selectionVersion) return;
-    if (preview.total) selection.total = preview.total + selection.excluded.size;
-    else resetSelection();
-    draw();
-    if (!preview.total) { toast("这个范围内没有可勾选的账号"); return; }
+    const login = kind === "login", trial = kind === "trial";
+    if (core.batchLocked() || state.scope !== selection || (!selection && !login)) return;
+    const request = selection ? {...selection.request,excluded:[...selection.excluded]} :
+      {ids:[...state.selected.keys()]};
+    if (!selection && !request.ids.length) return;
+    if (!selection && !state.failureView) {
+      if (state.filter) request.filter = state.filter;
+      if (state.query.trim()) request.query = state.query;
+    }
+    const version = state.selectionVersion;
+    const title = login ? "批量登录" : "批量" + actions[kind].label;
+    const all = selection?.mode === "all";
+    const range = selection ? `${all ? "全部账号" : "当前筛选结果"} · 跨所有页` : "手动勾选的账号";
+    const picked = (selection?.total ?? request.ids.length).toLocaleString("zh-CN");
+    const pending = show("connect",title,`<div class="gp-summary" aria-busy="true">
+      <strong>${range}</strong><p>已勾选 <b>${picked}</b> 个账号</p>
+      <div class="gp-checking" role="status">${icon("refresh")}正在核对账号名单…</div></div>`,
+      cancel()+submit("正在核对…",true),{batch:true,kind,scope:{selection,version,unavailable:true}});
+    let preview;
+    try {
+      preview = await core.previewSelection(kind,request);
+    } catch (err) {
+      if (draft !== pending) return;
+      dismiss(true);
+      throw err;
+    }
+    // 取消、换页或改选后，迟到的结果不能重新打开确认框。
+    if (draft !== pending) return;
+    if (!preview || !state.active || core.batchLocked() ||
+        selection !== state.scope || version !== state.selectionVersion) return dismiss(true);
+    if (!selection && preview.total !== request.ids.length) {
+      dismiss(true);
+      resetSelection();
+      draw();
+      toast("可选账号已变化，请重新勾选");
+      return;
+    }
+    // 不同操作的任务版本不可直接比较。可选名单和手动排除后的计数必须分别一致。
+    if (selection && (preview.roster !== selection.roster || preview.total !== selection.total)) {
+      dismiss(true);
+      page.invalidateScope();
+      draw();
+      return;
+    }
+    if (!preview.total) { dismiss(true); toast("这个范围内没有可勾选的账号"); return; }
     const total = preview.total.toLocaleString("zh-CN");
-    const count = (preview.total-preview.needsLogin).toLocaleString("zh-CN");
-    const skipped = preview.needsLogin.toLocaleString("zh-CN");
-    const trial = kind === "trial", all = selection.mode === "all";
+    const skipped = login ? preview.missingCredentials : preview.needsLogin;
+    const count = preview.total - skipped;
+    const unavailable = login && !count;
+    const sessions = login && preview.existingSessions;
     const outside = all && (state.query.trim() || state.filter) ? "，包含当前筛选之外的账号" : "";
     const body = `<div class="gp-summary">
-      <strong>${all ? "全部账号" : "当前筛选结果"} · 跨所有页</strong>
+      <strong>${range}</strong>
       <p>已选 <b>${total}</b> 个可选账号${outside}。</p>
       <div class="gp-scope-counts">
-        <div><span>预计检查</span><b>${count}</b></div>
-        <div><span>需登录，计入跳过</span><b>${skipped}</b></div>
+        <div><span>${login ? "预计登录" : "预计检查"}</span><b>${count.toLocaleString("zh-CN")}</b></div>
+        <div><span>${login ? "缺密码或 2FA，计入跳过" : "需登录，计入跳过"}</span><b>${skipped.toLocaleString("zh-CN")}</b></div>
       </div>
+      ${sessions ? `<p class="gp-session-warning">其中 ${sessions.toLocaleString("zh-CN")} 个账号已有会话，重新登录成功后将替换本地会话。</p>` : ""}
       <p>按全局设置的并发数 <b>${preview.concurrency.toLocaleString("zh-CN")}</b> 执行。</p>
+      ${unavailable ? "<p>请先为要登录的账号保存密码和 2FA 密钥。</p>" : ""}
     </div>${proxyField(kind,true)}`;
-    show("connect","批量" + actions[kind].label,body,cancel()+submit(trial ? "开始核对试用" : "开始检查"),
-      {ids:[],kind,batch:true,scope:{selection,version,request,preview}});
-    if (changed) error("账号名单或检查条件已变化，请核对后重新确认。");
+    render("connect",title,body,
+      cancel()+submit(login ? "开始登录" : trial ? "开始核对试用" : "开始检查",unavailable),
+      {ids:[],kind,batch:true,scope:{selection,version,request,preview,unavailable}});
+    if (changed) error(login ? "账号名单或登录条件已变化，请核对后重新确认。" : "账号名单或检查条件已变化，请核对后重新确认。");
     $("#gp-proxy").focus();
   }
   function connection(kind,ids,batch = false) {
@@ -292,9 +335,10 @@ window.createGptDialogs = function (core, page, run) {
   }
   async function submitConnection(form) {
     const ctx = draft, {kind,ids,batch,id,scope} = ctx;
+    if (scope?.unavailable) return;
     const input = $("#gp-proxy"), proxy = input.value.trim();
     const a = find(id);
-    if (M.actionsLocked(state) || state.error ||
+    if ((batch ? core.batchLocked() : M.actionsLocked(state) || state.error) ||
         (scope ? state.scope !== scope.selection || state.selectionVersion !== scope.version :
           batch ? ids.some(key => !M.selectable(state.selected.get(key))) :
           !a || ctx.status !== a.status || (kind !== "login" && !M.canCheck(a,kind)))) {

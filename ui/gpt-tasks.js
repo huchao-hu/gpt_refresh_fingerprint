@@ -72,7 +72,13 @@ window.createGptTasks = function (core, page) {
     for (const a of state.items) {
       if (scope ? M.isSelected(a,state) : M.awaitingResult(report,a.id)) delete a.dismissedIssue;
     }
+    // 范围被拒绝时，恢复的是原失败页的选择，不能把失败页的 ID 套到普通列表上。
+    if (scope && state.failureView) {
+      report.previous.view = {failureView:state.failureView,page:state.page,selected:state.selected};
+      state.selected = new Map();
+    }
     const restore = batch && page.leaveFailures();
+    const selectionVersion = state.selectionVersion;
     if (batch) state.batchReport = report;
     state.report = report;
     state.busy = true;
@@ -111,8 +117,14 @@ window.createGptTasks = function (core, page) {
         M.addResult(report,{id:ids[0],outcome:"failed",text:message(e),local:true});
       }
     } finally {
-      if (scopeChanged) Object.assign(state,report.previous);
-      else {
+      if (scopeChanged) {
+        const {report:previous,batchReport,view} = report.previous;
+        Object.assign(state,{report:previous,batchReport});
+        if (view && state.active && state.selectionVersion === selectionVersion) {
+          Object.assign(state,view,{filter:"",query:""});
+          state.selectionVersion++;
+        }
+      } else {
         updateHistory(report);
         if (!scope) M.compactReport(report,state.items);
         if (report.previous) releaseScope(report.previous.batchReport);
@@ -123,17 +135,18 @@ window.createGptTasks = function (core, page) {
       report.refreshTimer = null;
       state.busy = false;
       state.stage = state.stageId = "";
-      // 任务已经终止，先提交提示。账号字段由随后独立返回的列表确认。
+      // 即使名单被拒绝，原勾选也要等列表核对后才能再次确认。
+      if (state.active) state.syncingBatch = batch;
       if (state.active && !scopeChanged) {
         report.syncing = true;
-        state.syncingBatch = batch;
         if (!batch) draw(ids[0]);
         else draw();
       }
-      if (state.active) await refresh();
+      if (state.active && scopeChanged && restore && state.failureView) await page.changePage();
+      else if (state.active) await refresh();
       else core.scheduleIdleRelease?.();
     }
-    return scopeChanged;
+    return scopeChanged && state.active && !state.error;
   }
   function refreshProgress(report) {
     if (report.refreshTimer && report.refreshVersion === page.version) return;

@@ -131,6 +131,7 @@ pub(crate) fn check_transfer(path: &Path) -> R<()> {
 pub(super) struct Runtime {
     tasks: task_control::Tasks,
     batch_reports: batch::Reports,
+    roster_setup: std::sync::Once,
     restrictions: model::Restrictions,
     copy: model::CopySlot,
     activity_sessions: activity_sessions::ActivitySessions,
@@ -238,6 +239,8 @@ enum Request {
     BatchPreview {
         scope: model::BatchScope,
         kind: Kind,
+        #[serde(default, rename = "rosterOnly")]
+        roster_only: bool,
     },
     RunScope {
         #[serde(rename = "taskId")]
@@ -556,7 +559,14 @@ fn handle(
             s.gpt.tasks.cancel(task_id);
             Ok(Value::Null)
         }
-        Request::BatchPreview { scope, kind } => batch::preview(s, scope, kind),
+        Request::BatchPreview { scope, roster_only: true, .. } => {
+            // 仅首次跨页全选尝试安装变更标记。失败时仍可完整核对，读名单时不持有独占锁。
+            s.gpt.roster_setup.call_once(|| {
+                let _ = s.storage.with_gpt(Database::prepare_roster);
+            });
+            s.storage.with_gpt_snapshot(|path| s.gpt.restrictions.preview_roster(path, scope))
+        }
+        Request::BatchPreview { scope, kind, .. } => batch::preview(s, scope, kind),
         Request::ScopeFailures { task_id, page } => s.gpt.batch_reports.page(task_id, page),
         Request::ScopeFailureMember { task_id, id } => {
             Ok(Value::Bool(s.gpt.batch_reports.contains(task_id, &id)))
@@ -565,7 +575,7 @@ fn handle(
             s.gpt.batch_reports.dismiss(task_id, s.gpt.tasks.busy());
             Ok(Value::Null)
         }
-        Request::RunScope { .. } => return Err("跨页检查需由主窗口启动".into()),
+        Request::RunScope { .. } => return Err("批量操作需由主窗口启动".into()),
         Request::Run {
             task_id,
             ids,
@@ -764,17 +774,21 @@ impl Task<'_> {
             .save_invalid(pending, at, |task, edit| self.finish(task, edit))
     }
 
-    fn prepare(&self, id: &str) -> R<Result<model::Prepared<LoginInput>, model::SkipReason>> {
+    fn prepare(
+        &self,
+        id: &str,
+        batch_login: bool,
+    ) -> R<Result<model::Prepared<LoginInput>, model::SkipReason>> {
         self.app.primary()?;
         self.app.storage.with_gpt(|path| {
             let restrictions = &self.app.gpt.restrictions;
             if let Some(reason) = restrictions.skip(id) {
-                if self.kind != Kind::Login || reason == model::SkipReason::Damaged {
+                if batch_login || self.kind != Kind::Login || reason == model::SkipReason::Damaged {
                     return Ok(Err(reason));
                 }
                 restrictions.retry(path, id)?;
             }
-            let prepared = Database::begin_task(path, id, self.kind, |a| {
+            let input = |a: &model::Account| {
                 if self.kind != Kind::Login {
                     return Ok((None, None));
                 }
@@ -782,7 +796,12 @@ impl Task<'_> {
                     zeroize::Zeroizing::new(a.login_field("password", "请先保存登录密码")?);
                 let mfa = zeroize::Zeroizing::new(a.login_field("mfa", "请先保存 2FA 密钥")?);
                 Ok((Some(password), Some(mfa)))
-            })?;
+            };
+            let prepared = if batch_login {
+                Database::begin_batch_login(path, id, input)
+            } else {
+                Database::begin_task(path, id, self.kind, input)
+            }?;
             if matches!(prepared, Err(model::SkipReason::Damaged)) {
                 restrictions.isolate(id);
             }
@@ -791,31 +810,35 @@ impl Task<'_> {
     }
 
     fn run(&self, id: &str) -> R<TaskResult> {
-        let prepared = match self.prepare(id)? {
+        let prepared = match self.prepare(id, false)? {
             Ok(prepared) => prepared,
             Err(reason) => return Ok(TaskResult::skipped(reason)),
         };
-        let pending = prepared.pending;
-        let email = pending.email();
-        let old = prepared.old;
-        if self.kind != Kind::Login {
-            let mut session = old.ok_or("请先登录 GPT")?;
-            let checked = chrome::Client::runtime()?.block_on(check_account(
-                self.kind,
-                self.proxy,
-                email,
-                &mut session,
-                || self.stopped(),
-                |stage| self.stage(id, stage),
-            ));
-            return self.finish_check(id, pending, session, checked);
+        if self.kind == Kind::Login {
+            return self.login_prepared(id, prepared);
         }
+        let pending = prepared.pending;
+        let mut session = prepared.old.ok_or("请先登录 GPT")?;
+        let checked = chrome::Client::runtime()?.block_on(check_account(
+            self.kind,
+            self.proxy,
+            pending.email(),
+            &mut session,
+            || self.stopped(),
+            |stage| self.stage(id, stage),
+        ));
+        self.finish_check(id, pending, session, checked)
+    }
+
+    fn login_prepared(&self, id: &str, prepared: model::Prepared<LoginInput>) -> R<TaskResult> {
+        let pending = prepared.pending;
+        let old = prepared.old;
         let (password, mfa) = prepared.input;
         self.stage(id, "login");
         let login = self.unless_stopped(|| {
             chat::login(
                 self.proxy,
-                email,
+                pending.email(),
                 password.as_ref().map(|s| s.as_str()).unwrap_or_default(),
                 mfa.as_ref().map(|s| s.as_str()).unwrap_or_default(),
                 old.as_ref(),

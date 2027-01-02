@@ -19,6 +19,7 @@ pub(in crate::gpt) mod subscriptions;
 mod task;
 pub(super) use page::SearchCount;
 pub(in crate::gpt) use page::{BatchScope, ScopeSelection, PAGE_SIZE};
+pub(super) use page::{RosterCache, ScopeCheck, ScopeReview};
 use record::{record, write};
 pub(in crate::gpt) use task::{PendingTask, Prepared, SkipReason};
 
